@@ -1,0 +1,369 @@
+//! The playlist sidebar, its chapters and bookmarks tab, and the edge handle.
+
+use super::*;
+
+/// The playlist sidebar's state.
+pub(super) struct Sidebar {
+    pub(super) open: bool,
+    /// While frameless, the sidebar stays out until this time.
+    pub(super) reveal_until: f64,
+    /// Index of the playlist row being dragged.
+    pub(super) drag_from: Option<usize>,
+    /// Where it was drawn last frame; nothing while hidden.
+    pub(super) rect: Rect,
+    pub(super) scroll: f32,
+    /// Shows chapters and bookmarks instead of the playlist.
+    pub(super) marks: bool,
+    pub(super) scroll_to_current: bool,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self {
+            open: false,
+            reveal_until: 0.0,
+            drag_from: None,
+            rect: Rect::NOTHING,
+            scroll: 0.0,
+            marks: false,
+            scroll_to_current: false,
+        }
+    }
+}
+
+pub(super) const ROW_H: f32 = 36.0;
+
+pub(super) fn edge_handle_rect(stage: Rect) -> Rect {
+    Rect::from_min_size(
+        pos2(stage.right() - SIDEBAR_HANDLE_W, stage.center().y - 30.0),
+        vec2(SIDEBAR_HANDLE_W, 60.0),
+    )
+}
+
+/// A small tab on the right edge of the video, vertically centered.
+/// Shows "‹" (open playlist) or "›" (close it). Returns true when clicked.
+pub(super) fn draw_edge_handle(ui: &mut egui::Ui, stage: Rect, open: bool, alpha: f32) -> bool {
+    let rect = edge_handle_rect(stage);
+    let resp = ui.interact(rect, ui.scope_id().with("edge_handle_btn"), Sense::click());
+    let p = ui.painter();
+    let hovered = resp.hovered();
+    let radius = egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 };
+    p.rect_filled(rect, radius, theme::scrim(((if hovered { 220.0 } else { 160.0 }) * alpha) as u8));
+    p.rect_stroke(rect, radius, Stroke::new(0.5, theme::accent_alpha((60.0 * alpha) as u8)), StrokeKind::Inside);
+    let c = rect.center();
+    let dir = if open { 1.0 } else { -1.0 };
+    let color = (if hovered { ACCENT } else { TEXT }).gamma_multiply(alpha);
+    let stroke = Stroke::new(1.8, color);
+    p.line_segment([pos2(c.x - dir * 3.5, c.y - 7.0), pos2(c.x + dir * 3.5, c.y)], stroke);
+    p.line_segment([pos2(c.x + dir * 3.5, c.y), pos2(c.x - dir * 3.5, c.y + 7.0)], stroke);
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+pub(super) enum SideAction {
+    Play(usize),
+    Remove(usize),
+    Move(usize, usize),
+    ToggleShuffle,
+    CycleLoop,
+}
+
+impl App {
+    pub(super) fn draw_sidebar(&mut self, ui: &mut egui::Ui, side: Rect, t: f32) {
+        let ctx = ui.ctx().clone();
+        let p = ui.painter_at(side);
+        self.side.rect = side;
+        p.rect_filled(side, 0.0, theme::glass(226));
+        p.line_segment([side.left_top(), side.left_bottom()], Stroke::new(0.5, Color32::from_white_alpha(38)));
+        let a = t.clamp(0.0, 1.0);
+        let left = side.left();
+        let right = left + SIDEBAR_W;
+        let mut action: Option<SideAction> = None;
+
+        // Native macOS segmented control header
+        let hy = side.top() + 26.0;
+        let n = self.playlist.len();
+        let seg = Rect::from_min_size(pos2(left + 12.0, hy - 13.0), vec2(188.0, 26.0));
+        p.rect_filled(seg, 9.0, Color32::from_black_alpha(78));
+        p.rect_stroke(seg, 9.0, Stroke::new(0.5, Color32::from_white_alpha(24)), StrokeKind::Inside);
+        let tabs = [(false, format!("{} · {n}", tr("Playlist"))), (true, format!("{} · {}", tr("Marks"), self.marks.len()))];
+        for (idx, (marks, label)) in tabs.into_iter().enumerate() {
+            let on = self.side.marks == marks;
+            let r = Rect::from_min_size(seg.min + vec2(2.0 + idx as f32 * 92.0, 2.0), vec2(92.0, 22.0));
+            let resp = ui.interact(r, ui.scope_id().with(("side_tab", marks)), Sense::click());
+            if on {
+                p.rect_filled(r, 7.0, Color32::from_white_alpha((52.0 * a) as u8));
+            }
+            p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), if on { Color32::WHITE } else if resp.hovered() { TEXT } else { TEXT_2 });
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.side.marks = marks;
+                self.side.scroll = 0.0;
+            }
+        }
+        if self.side.marks {
+            self.draw_marks(ui, side, a);
+            return;
+        }
+        let loop_mode = self.playlist.loop_mode;
+        let header_btn = |ui: &mut egui::Ui, cx: f32, id: &str, icon: Icon, on: bool| -> bool {
+            let r = Rect::from_center_size(pos2(cx, hy), vec2(28.0, 28.0));
+            let resp = ui.interact(r, ui.scope_id().with(id), Sense::click());
+            let c = if on { ACCENT } else if resp.hovered() { TEXT } else { TEXT_3.lerp_to_gamma(TEXT_2, 0.5) };
+            if resp.hovered() {
+                p.circle_filled(r.center(), 14.0, theme::accent_alpha(16));
+            }
+            icons::draw(&p, icon, r.center(), 14.0, c.gamma_multiply(a));
+            resp.clicked()
+        };
+        let loop_icon = if loop_mode == LoopMode::One { Icon::RepeatOne } else { Icon::Repeat };
+        if header_btn(ui, right - 24.0, "pl_loop", loop_icon, loop_mode != LoopMode::Off) {
+            action = Some(SideAction::CycleLoop);
+        }
+        if header_btn(ui, right - 54.0, "pl_shuffle", Icon::Shuffle, self.playlist.shuffle()) {
+            action = Some(SideAction::ToggleShuffle);
+        }
+
+        // List
+        let list = Rect::from_min_max(pos2(left, side.top() + 48.0), pos2(right, side.bottom() - 34.0));
+        let max_scroll = (n as f32 * ROW_H - list.height()).max(0.0);
+        if self.side.scroll_to_current {
+            if let Some(c) = self.playlist.current {
+                let top = c as f32 * ROW_H;
+                if top < self.side.scroll {
+                    self.side.scroll = top;
+                } else if top + ROW_H > self.side.scroll + list.height() {
+                    self.side.scroll = top + ROW_H - list.height();
+                }
+            }
+            self.side.scroll_to_current = false;
+        }
+        self.side.scroll = self.side.scroll.clamp(0.0, max_scroll);
+        let lp = ui.painter_at(list.intersect(side));
+
+        if n == 0 {
+            lp.text(list.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, tr("Playlist is empty"), FontId::proportional(13.0), TEXT_2.gamma_multiply(a));
+            lp.text(list.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, tr("Drop files or folders to play"), FontId::proportional(11.0), TEXT_3.gamma_multiply(a));
+        }
+
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let dragging = self.side.drag_from.is_some();
+        let drop_index = pointer.map(|p| {
+            (((p.y - list.top() + self.side.scroll) / ROW_H) + 0.5).floor().clamp(0.0, n as f32) as usize
+        });
+
+        // Index column grows with the number of digits (e.g. 20001 items).
+        let idx_w = (n.max(10).to_string().len() as f32 * 7.5 + 14.0).max(30.0);
+        for i in 0..n {
+            let y = list.top() + i as f32 * ROW_H - self.side.scroll;
+            if y + ROW_H < list.top() || y > list.bottom() {
+                continue;
+            }
+            let row = Rect::from_min_size(pos2(left, y), vec2(SIDEBAR_W, ROW_H));
+            let resp = ui.interact(row.intersect(list), ui.scope_id().with(("pl_row", i)), Sense::click_and_drag());
+            let current = self.playlist.current == Some(i);
+            let being_dragged = self.side.drag_from == Some(i);
+
+            if current {
+                lp.rect_filled(row, 0.0, theme::accent_alpha(14));
+                lp.line_segment([row.left_top(), row.left_bottom()], Stroke::new(2.0, ACCENT.gamma_multiply(a)));
+            } else if resp.hovered() && !dragging {
+                lp.rect_filled(row, 0.0, Color32::from_white_alpha(6));
+            }
+            let fade = if being_dragged { 0.4 } else { a };
+            let cy = row.center().y;
+            lp.text(
+                pos2(left + 16.0, cy),
+                Align2::LEFT_CENTER,
+                format!("{:02}", i + 1),
+                FontId::monospace(11.0),
+                (if current { ACCENT } else { TEXT_3 }).gamma_multiply(fade),
+            );
+            let close_rect = Rect::from_center_size(pos2(right - 20.0, cy), vec2(24.0, 24.0));
+            let row_hot = !dragging && (resp.hovered() || ui.rect_contains_pointer(close_rect));
+            let title_w = SIDEBAR_W - 16.0 - idx_w - if row_hot { 34.0 } else { 14.0 };
+            let title = elide(&lp, &self.playlist.items[i].title, FontId::proportional(12.0), title_w);
+            lp.text(
+                pos2(left + 16.0 + idx_w, cy),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(12.0),
+                (if current { TEXT } else { TEXT_2 }).gamma_multiply(fade),
+            );
+
+            if row_hot {
+                let cresp = ui.interact(close_rect, ui.scope_id().with(("pl_rm", i)), Sense::click());
+                icons::draw(&lp, Icon::Close, close_rect.center(), 12.0, if cresp.hovered() { ACCENT } else { TEXT_3 });
+                if cresp.clicked() {
+                    action = Some(SideAction::Remove(i));
+                }
+            }
+
+            if resp.drag_started() {
+                self.side.drag_from = Some(i);
+            } else if resp.clicked() && action.is_none() {
+                action = Some(SideAction::Play(i));
+            }
+            if resp.hovered() || resp.dragged() {
+                ctx.set_cursor_icon(if dragging { CursorIcon::Grabbing } else { CursorIcon::PointingHand });
+            }
+        }
+
+        // Drop indicator and finishing a drag.
+        let released = ctx.input(|i| !i.pointer.primary_down());
+        if let (Some(from), Some(to)) = (self.side.drag_from, drop_index) {
+            let y = list.top() + to as f32 * ROW_H - self.side.scroll;
+            lp.line_segment([pos2(left + 8.0, y), pos2(right - 8.0, y)], Stroke::new(2.0, ACCENT));
+            if released {
+                let target = if to > from { to - 1 } else { to };
+                action = Some(SideAction::Move(from, target));
+                self.side.drag_from = None;
+            }
+        } else if self.side.drag_from.is_some() && released {
+            self.side.drag_from = None;
+        }
+
+        p.text(
+            pos2(left + 16.0, side.bottom() - 17.0),
+            Align2::LEFT_CENTER,
+            tr("Drag to reorder · L to hide"),
+            FontId::proportional(10.0),
+            TEXT_3.gamma_multiply(a),
+        );
+
+        match action {
+            Some(SideAction::Play(i)) => self.play_index(i),
+            Some(SideAction::Move(from, to)) => self.playlist.move_item(from, to),
+            Some(SideAction::Remove(i)) => {
+                if self.playlist.remove(i) {
+                    match self.playlist.current {
+                        Some(c) => self.play_index(c),
+                        None => {
+                            if let Some(pl) = &self.player {
+                                pl.stop();
+                            }
+                        }
+                    }
+                }
+            }
+            Some(SideAction::ToggleShuffle) => {
+                self.tracker.settings.shuffle = !self.tracker.settings.shuffle;
+                self.tracker.save_settings();
+                self.sync_playlist_settings();
+                let on = self.tracker.settings.shuffle;
+                self.show_osd(&ctx, if on { "SHUFFLE  ON" } else { "SHUFFLE  OFF" });
+            }
+            Some(SideAction::CycleLoop) => {
+                let next = self.tracker.settings.loop_mode.cycle();
+                self.tracker.settings.loop_mode = next;
+                self.tracker.save_settings();
+                self.sync_playlist_settings();
+                let label = match next {
+                    LoopMode::Off => "LOOP  OFF",
+                    LoopMode::All => "LOOP  ALL",
+                    LoopMode::One => "LOOP  ONE",
+                };
+                self.show_osd(&ctx, label);
+            }
+            None => {}
+        }
+    }
+
+    /// The sidebar's other tab: chapters and bookmarks in time order.
+    pub(super) fn draw_marks(&mut self, ui: &mut egui::Ui, side: Rect, a: f32) {
+        let ctx = ui.ctx().clone();
+        let left = side.left();
+        let right = left + SIDEBAR_W;
+        let p = ui.painter_at(side);
+        let list = Rect::from_min_max(pos2(left, side.top() + 48.0), pos2(right, side.bottom() - 34.0));
+        let lp = ui.painter_at(list.intersect(side));
+        let rows = self.marks.rows();
+        self.side.scroll = self.side.scroll.clamp(0.0, (rows.len() as f32 * ROW_H - list.height()).max(0.0));
+        if rows.is_empty() {
+            lp.text(list.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, tr("No chapters or bookmarks"), FontId::proportional(13.0), TEXT_2.gamma_multiply(a));
+        }
+        let pos = self.player.as_ref().map_or(0.0, |pl| pl.state.position);
+        let current = marks::current_row(&rows, pos);
+        let mut seek: Option<f64> = None;
+        let mut remove: Option<i64> = None;
+        for (i, row) in rows.iter().enumerate() {
+            let y = list.top() + i as f32 * ROW_H - self.side.scroll;
+            if y + ROW_H < list.top() || y > list.bottom() {
+                continue;
+            }
+            let r = Rect::from_min_size(pos2(left, y), vec2(SIDEBAR_W, ROW_H));
+            let resp = ui.interact(r.intersect(list), ui.scope_id().with(("mark_row", i)), Sense::click());
+            let on = current == Some(i);
+            if on {
+                lp.rect_filled(r, 0.0, theme::accent_alpha(14));
+                lp.line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0, ACCENT.gamma_multiply(a)));
+            } else if resp.hovered() {
+                lp.rect_filled(r, 0.0, Color32::from_white_alpha(6));
+            }
+            let cy = r.center().y;
+            lp.text(pos2(left + 16.0, cy), Align2::LEFT_CENTER, fmt_time(row.time), FontId::monospace(11.0), (if on { ACCENT } else { TEXT_3 }).gamma_multiply(a));
+            let title_x = left + 76.0;
+            let mut title_w = right - title_x - 14.0;
+            if row.bookmark.is_some() {
+                icons::draw(&lp, Icon::StarFilled, pos2(title_x + 6.0, cy), 12.0, BOOKMARK_COLOR.gamma_multiply(a));
+                title_w -= 18.0;
+            }
+            let close = Rect::from_center_size(pos2(right - 20.0, cy), vec2(24.0, 24.0));
+            let hot = row.bookmark.is_some() && (resp.hovered() || ui.rect_contains_pointer(close));
+            if hot {
+                title_w -= 20.0;
+            }
+            let x = if row.bookmark.is_some() { title_x + 18.0 } else { title_x };
+            let title = elide(&lp, &row.title, FontId::proportional(12.0), title_w);
+            lp.text(pos2(x, cy), Align2::LEFT_CENTER, title, FontId::proportional(12.0), (if on { TEXT } else { TEXT_2 }).gamma_multiply(a));
+            if hot {
+                let cresp = ui.interact(close, ui.scope_id().with(("mark_rm", i)), Sense::click());
+                icons::draw(&lp, Icon::Close, close.center(), 12.0, if cresp.hovered() { ACCENT } else { TEXT_3 });
+                if cresp.clicked() {
+                    remove = row.bookmark;
+                }
+            }
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() && remove.is_none() {
+                seek = Some(row.time);
+            }
+        }
+        let hint = tf("{}B to bookmark · G to hide", &[&theme::CMD]);
+        p.text(pos2(left + 16.0, side.bottom() - 17.0), Align2::LEFT_CENTER, hint, FontId::proportional(10.0), TEXT_3.gamma_multiply(a));
+
+        if let (Some(t), Some(pl)) = (seek, &self.player) {
+            pl.seek_to(t, true);
+        }
+        if let (Some(id), Some(store), Some(key)) = (remove, &self.tracker.store, &self.marks.key) {
+            store.remove_bookmark(id);
+            self.marks.bookmarks = store.bookmarks(key);
+        }
+    }
+
+    pub(super) fn toggle_sidebar(&mut self, ctx: &egui::Context) {
+        self.side.open = !self.side.open;
+        self.side.scroll_to_current = self.side.open;
+        self.side.reveal_until = ctx.input(|i| i.time) + HIDE_AFTER;
+        ctx.request_repaint();
+        if !self.side.open {
+            self.side.rect = Rect::NOTHING;
+        }
+    }
+
+    /// Opens the sidebar on the playlist or the marks, or closes it if it's
+    /// already showing that.
+    pub(super) fn show_side(&mut self, ctx: &egui::Context, marks: bool) {
+        if !self.side.open || self.side.marks == marks {
+            self.toggle_sidebar(ctx);
+        } else {
+            self.side.reveal_until = ctx.input(|i| i.time) + HIDE_AFTER;
+        }
+        self.side.marks = marks;
+    }
+}
