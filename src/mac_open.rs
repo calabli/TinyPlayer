@@ -20,7 +20,7 @@ pub fn set_wake(ctx: egui::Context) {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{install, set_titlebar_alpha, set_window_dark};
+pub use imp::{install, set_titlebar_alpha, set_window_dark, system_dark};
 
 #[cfg(not(target_os = "macos"))]
 pub fn install() {}
@@ -111,6 +111,24 @@ mod imp {
             );
         }
         std::mem::forget(handler);
+    }
+
+    /// Whether macOS itself is in Dark Mode. Read from the user's defaults, not
+    /// from the window: `set_window_dark` overrides the window's appearance, so
+    /// that would only report what this app forced.
+    pub fn system_dark() -> Option<bool> {
+        let class = AnyClass::get(c"NSUserDefaults")?;
+        let key = NSString::from_str("AppleInterfaceStyle");
+        // SAFETY: standard Foundation selectors; the string is only read here.
+        unsafe {
+            let defaults: *mut AnyObject = msg_send![class, standardUserDefaults];
+            if defaults.is_null() {
+                return None;
+            }
+            let style: *mut NSString = msg_send![defaults, stringForKey: &*key];
+            // Absent in Light Mode, "Dark" in Dark Mode.
+            Some(!style.is_null() && (*style).to_string() == "Dark")
+        }
     }
 
     /// Forces macOS windows to render a QuickTime-style dark graphite (or light)
@@ -214,6 +232,9 @@ mod imp {
                         let container: *mut AnyObject = msg_send![tb_view, superview];
                         let target = if !container.is_null() { container } else { tb_view };
                         let _: () = msg_send![target, setAlphaValue: f64::from(a)];
+                        // AppKit still sends clicks to a view with alpha 0,
+                        // so the faded buttons are hidden too.
+                        let _: () = msg_send![target, setHidden: a <= 0.01];
                     }
                 }
                 if !bg.is_null() {

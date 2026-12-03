@@ -312,9 +312,17 @@ impl Manager {
             return false;
         }
         self.last_record_try = now;
-        let wait = crate::library::MOVE_WAIT;
         let before = self.unrecorded.len();
-        self.unrecorded.retain(|(id, to, folder)| !lib.record_move(*id, to, *folder, wait));
+        // In order, stopping at the first one the database is still too busy
+        // for: one MOVE_WAIT per try, however many are queued.
+        let mut busy = false;
+        self.unrecorded.retain(|(id, to, folder)| {
+            if busy || !lib.record_move(*id, to, *folder, crate::library::MOVE_WAIT) {
+                busy = true;
+                return true;
+            }
+            false
+        });
         if !self.unrecorded.is_empty() {
             ctx.request_repaint_after_secs(1.0);
         }
@@ -333,10 +341,13 @@ impl Manager {
         let mut changed = self.retry_records(ctx, lib);
         let Some(mover) = &self.mover else { return changed };
         let mut later: Vec<(i64, PathBuf, i64)> = Vec::new();
+        // Once the database turns out busy, the rest wait their turn without
+        // each holding up the window for another MOVE_WAIT.
+        let mut busy = !self.unrecorded.is_empty();
         let mut record = |id: i64, to: PathBuf, folder: i64| {
-            if let Some(lib) = lib
-                && !lib.record_move(id, &to, folder, crate::library::MOVE_WAIT)
-            {
+            let Some(lib) = lib else { return };
+            if busy || !lib.record_move(id, &to, folder, crate::library::MOVE_WAIT) {
+                busy = true;
                 later.push((id, to, folder));
             }
         };
@@ -1410,7 +1421,7 @@ impl Manager {
                         match rename_video(Path::new(&v.path), stem) {
                             Err(e) => *error = Some(e),
                             Ok(to) => {
-                                if !d.lib.record_move(*id, &to, v.folder_id, crate::library::MOVE_WAIT) {
+                                if !self.unrecorded.is_empty() || !d.lib.record_move(*id, &to, v.folder_id, crate::library::MOVE_WAIT) {
                                     self.unrecorded.push((*id, to.clone(), v.folder_id));
                                 }
                                 self.changed = true;

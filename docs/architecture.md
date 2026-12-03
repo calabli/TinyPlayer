@@ -89,9 +89,9 @@
 | `single_instance.rs` | 单实例与多开窗口 |
 | `media_keys.rs` | 系统媒体控制（souvlaki） |
 | `keep_awake.rs` | 播放时阻止休眠（Windows `SetThreadExecutionState`，macOS IOPMAssertion） |
-| `mac_open.rs` | macOS 打开文件的 Apple Event |
+| `mac_open.rs` | macOS 打开文件的 Apple Event；系统标题栏的深色外观与播放时的淡入淡出（淡出后隐藏按钮，避免误点） |
 | `update.rs` | 应用内更新 |
-| `theme.rs` | 配色、字体（内存映射加载系统中文字体）、egui 样式、浅色主题 |
+| `theme.rs` | 配色、字体（内存映射加载系统中文字体）、egui 样式、浅色主题；「跟随系统」时从系统设置读取深浅色（macOS `AppleInterfaceStyle`，Windows `AppsUseLightTheme`），因为播放时会强制窗口外观 |
 | `icons.rs` | 矢量图标 |
 | `i18n.rs` | 界面语言：英文作键，`locales/zh-CN.tsv` 提供中文 |
 

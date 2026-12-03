@@ -80,6 +80,62 @@ pub fn is_light() -> bool {
 }
 
 /// `choice` is the saved setting: "dark", "light" or "system".
+/// The OS's own light/dark choice, for the "system" setting. The window can't
+/// say: `sync_window_theme` forces its appearance during playback, after which
+/// the theme winit reports is the forced one. Read about once a second; None
+/// where the OS can't be asked, and `reported` is used instead.
+pub fn os_theme(reported: Option<egui::Theme>) -> Option<egui::Theme> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Option<bool>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let dark = match *cache {
+        Some((at, dark)) if at.elapsed() < Duration::from_secs(1) => dark,
+        _ => {
+            let dark = os_dark();
+            *cache = Some((Instant::now(), dark));
+            dark
+        }
+    };
+    match dark {
+        Some(true) => Some(egui::Theme::Dark),
+        Some(false) => Some(egui::Theme::Light),
+        None => reported,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn os_dark() -> Option<bool> {
+    crate::mac_open::system_dark()
+}
+
+/// Apps follow `AppsUseLightTheme` (absent means light).
+#[cfg(windows)]
+fn os_dark() -> Option<bool> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut value: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: the buffer is a u32 and `size` says so.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    };
+    Some(status.is_ok() && value == 0)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn os_dark() -> Option<bool> {
+    None
+}
+
 pub fn wants_light(choice: &str, system: Option<egui::Theme>) -> bool {
     match choice {
         "light" => true,

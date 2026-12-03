@@ -92,6 +92,8 @@ pub struct App {
     osd: Option<(String, f64, f64)>,
     seek_preview: Option<f64>,
     shown_title: String,
+    /// The window title last sent to the OS.
+    window_title: String,
     tracker: Tracker,
     /// (saved position, time shown) while asking whether to resume.
     resume_prompt: Option<(f64, f64)>,
@@ -201,7 +203,7 @@ impl App {
         let device_volumes = DeviceVolumes::new(tracker.store.as_ref().map(|s| s.device_volumes()).unwrap_or_default());
         let library_lock = tracker.store.as_ref().and_then(|s| s.get_value(library_lock::SETTING)).filter(|v| !v.is_empty());
         crate::i18n::set_language(&tracker.settings.language);
-        let system = cc.egui_ctx.input(|i| i.raw.system_theme);
+        let system = theme::os_theme(cc.egui_ctx.input(|i| i.raw.system_theme));
         let light = theme::wants_light(&tracker.settings.theme, system);
         theme::apply(&cc.egui_ctx, light);
         // A further window would delete an update the first one has downloaded.
@@ -234,6 +236,7 @@ impl App {
             osd: None,
             seek_preview: None,
             shown_title: String::new(),
+            window_title: "TinyPlayer".into(),
             tracker,
             resume_prompt: None,
             settings_open: false,
@@ -331,7 +334,7 @@ impl App {
 
     /// Follows the setting, and the OS while the setting says "system".
     fn sync_theme(&mut self, ctx: &egui::Context) {
-        let system = ctx.input(|i| i.raw.system_theme);
+        let system = theme::os_theme(ctx.input(|i| i.raw.system_theme));
         let light = theme::wants_light(&self.tracker.settings.theme, system);
         if light != theme::is_light() {
             theme::set_light(ctx, light);
@@ -1603,16 +1606,19 @@ impl eframe::App for App {
         let multi_active = self.multi.on && self.multi.video_count(player) > 0;
         background::set_playing(!s.idle || multi_active || opening || !self.pending_open.is_empty());
 
-        // The window title stays "TinyPlayer"; the file name is shown in the
-        // in-app top bar instead. Still track the media title to detect a
-        // newly loaded file.
+        // The window title shows what's playing, except in private mode,
+        // where the OS (Dock, taskbar, window switchers) only sees
+        // "TinyPlayer".
         let media = if s.idle { String::new() } else { s.title.clone() };
         if media != self.shown_title {
             // New media: show the controls briefly so the user sees what loaded.
             self.last_activity = ctx.input(|i| i.time);
-            let win_title = if media.is_empty() { "TinyPlayer".into() } else { media.clone() };
-            ctx.send_viewport_cmd(ViewportCommand::Title(win_title));
             self.shown_title = media;
+        }
+        let win_title = if self.shown_title.is_empty() || self.tracker.incognito { "TinyPlayer" } else { self.shown_title.as_str() };
+        if win_title != self.window_title {
+            self.window_title = win_title.to_string();
+            ctx.send_viewport_cmd(ViewportCommand::Title(self.window_title.clone()));
         }
 
         // ---- Video ----
@@ -2863,15 +2869,18 @@ enum EmptyAction {
 
 fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], has_library: bool) -> EmptyAction {
     let p = ui.painter().clone();
-    let show_cards = !recent.is_empty();
-    let shelf_h = if show_cards { 148.0 } else { 0.0 };
+    // The "Continue watching" shelf needs room below the card (188) for its
+    // heading and cards (148), plus the gear above and the hint below.
+    const CARD_H: f32 = 188.0;
+    const SHELF_H: f32 = 148.0;
+    const HINT_H: f32 = 36.0;
+    let show_cards = !recent.is_empty() && full.height() >= CARD_H + SHELF_H + HINT_H + 60.0;
+    let shelf_h = if show_cards { SHELF_H } else { 0.0 };
     let c = full.center() - vec2(0.0, shelf_h / 2.0 - 8.0);
-
-    // Settings button, top-right corner pill (native titlebar already shows TinyPlayer).
 
     // Spacious Apple welcome card.
     let card_w = 560.0f32.min(full.width() - 48.0);
-    let frame = Rect::from_center_size(c - vec2(0.0, 12.0), vec2(card_w, 188.0));
+    let frame = Rect::from_center_size(c - vec2(0.0, 12.0), vec2(card_w, CARD_H));
     p.rect_filled(frame, 20.0, theme::panel());
     p.rect_stroke(frame, 20.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
 
@@ -2931,18 +2940,22 @@ fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], has_library
     }
 
     // Apple TV "Up Next" horizontal poster cards shelf.
+    let mut content_bottom = frame.bottom();
     if show_cards {
-        let shelf_w = card_w;
-        let top_y = frame.bottom() + 28.0;
-        p.text(pos2(c.x - shelf_w / 2.0 + 2.0, top_y), Align2::LEFT_CENTER, tr("Continue watching"), FontId::proportional(13.0), theme::text());
-        let shown: Vec<&Entry> = recent.iter().take(3).collect();
-        let cols = 3usize;
+        // As many cards as fit side by side, up to every recent entry.
+        let shelf_w = 900.0f32.min(full.width() - 48.0);
         let gap = 12.0;
-        let item_w = (shelf_w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let cols = (((shelf_w + gap) / (150.0 + gap)).floor() as usize).clamp(1, recent.len());
+        let item_w = ((shelf_w - gap * (cols as f32 - 1.0)) / cols as f32).min(200.0);
+        let row_w = item_w * cols as f32 + gap * (cols as f32 - 1.0);
+        let row_left = c.x - row_w / 2.0;
+        let top_y = frame.bottom() + 28.0;
+        p.text(pos2(row_left + 2.0, top_y), Align2::LEFT_CENTER, tr("Continue watching"), FontId::proportional(13.0), theme::text());
         let thumb_h = 74.0;
         let card_y = top_y + 18.0;
-        for (i, e) in shown.iter().enumerate() {
-            let x = c.x - shelf_w / 2.0 + i as f32 * (item_w + gap);
+        content_bottom = card_y + thumb_h + 40.0;
+        for (i, e) in recent.iter().take(cols).enumerate() {
+            let x = row_left + i as f32 * (item_w + gap);
             let card = Rect::from_min_size(pos2(x, card_y), vec2(item_w, thumb_h + 40.0));
             let thumb = Rect::from_min_size(card.min, vec2(item_w, thumb_h));
             let r = ui.interact(card, ui.scope_id().with(("recent", i)), Sense::click());
@@ -2981,13 +2994,16 @@ fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], has_library
         }
     }
 
-    p.text(
-        pos2(full.center().x, full.bottom() - 18.0),
-        Align2::CENTER_CENTER,
-        tr("Space play/pause · ←/→ seek · ↑/↓ volume · F full screen"),
-        FontId::proportional(11.0),
-        theme::text_3(),
-    );
+    // The shortcut hint only where it doesn't run into the card or shelf.
+    if content_bottom + 8.0 <= full.bottom() - HINT_H {
+        p.text(
+            pos2(full.center().x, full.bottom() - 18.0),
+            Align2::CENTER_CENTER,
+            tr("Space play/pause · ←/→ seek · ↑/↓ volume · F full screen"),
+            FontId::proportional(11.0),
+            theme::text_3(),
+        );
+    }
 
     action
 }

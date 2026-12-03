@@ -210,7 +210,7 @@ For development and testing, point the environment variable `TINYPLAYER_DATA_DIR
 | Against accidents | Under 5 seconds actually watched isn't saved, so opening and closing at once doesn't overwrite the last position |
 | Play counts | +1 after at least 30 seconds or 10% of the length watched, whichever is less; opening again within 30 minutes counts once; real time counts, so speed doesn't matter |
 | Clearing on exit | Clears progress and recently played only; **play counts stay**. It clears again at start, in case a crash skipped it |
-| Private mode | Ctrl/⌘+Shift+P or in settings. Nothing is written to history (play counts included) while it's on; continue watching, recently played and progress are hidden; the system's media controls show TinyPlayer instead of the title; PRIVATE shows at the top. It turns off on restart |
+| Private mode | Ctrl/⌘+Shift+P or in settings. Nothing is written to history (play counts included) while it's on; continue watching, recently played and progress are hidden; the system's media controls and the window title show TinyPlayer instead of the title; PRIVATE shows at the top. It turns off on restart |
 
 Known limit: if the app is killed, up to the last 10 seconds of progress may be lost.
 
