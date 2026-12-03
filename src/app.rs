@@ -2215,8 +2215,8 @@ impl eframe::App for App {
 // ---- Controls --------------------------------------------------------------
 
 impl App {
-    /// Bottom floating HUD island: precision scrubber on top,
-    /// volume & speed on the left, hero transport in the middle, tools on the right.
+    /// Bottom HUD: full-width precision scrubber matching the video player width,
+    /// above a floating obsidian glass control bar (time/volume/speed left, hero transport center, tools right).
     fn draw_controls(&mut self, ui: &mut egui::Ui, chrome: Rect, alpha: f32) {
         let Some(player) = &self.player else { return };
         let s = player.state.clone();
@@ -2225,18 +2225,18 @@ impl App {
         let ctx = ui.ctx().clone();
 
         // Smooth ambient vignette at bottom edge.
-        let vig = Rect::from_min_max(pos2(chrome.left(), chrome.bottom() - 112.0), chrome.max);
-        theme::vertical_gradient(&painter, vig, Color32::TRANSPARENT, theme::scrim((210.0 * alpha) as u8));
+        let vig = Rect::from_min_max(pos2(chrome.left(), chrome.bottom() - 116.0), chrome.max);
+        theme::vertical_gradient(&painter, vig, Color32::TRANSPARENT, theme::scrim((215.0 * alpha) as u8));
 
-        // Centered floating obsidian glass island.
-        let margin_x = if chrome.width() > 640.0 { 20.0 } else { 10.0 };
-        let bar_w = (chrome.width() - margin_x * 2.0).clamp(260.0, 880.0);
-        let bar_h = 66.0;
+        // Floating obsidian glass control bar spanning across the bottom.
+        let margin_x = if chrome.width() > 640.0 { 12.0 } else { 8.0 };
+        let bar_w = (chrome.width() - margin_x * 2.0).max(260.0);
+        let bar_h = 48.0;
         let bar = Rect::from_min_size(
-            pos2(chrome.center().x - bar_w / 2.0, chrome.bottom() - bar_h - 12.0),
+            pos2(chrome.center().x - bar_w / 2.0, chrome.bottom() - bar_h - 10.0),
             vec2(bar_w, bar_h),
         );
-        let bar_radius = 16.0;
+        let bar_radius = 14.0;
         painter.rect_filled(bar, bar_radius, theme::glass((224.0 * alpha) as u8));
         painter.rect_stroke(bar, bar_radius, Stroke::new(1.0, Color32::from_white_alpha((32.0 * alpha) as u8)), StrokeKind::Inside);
 
@@ -2250,19 +2250,10 @@ impl App {
 
         let full_top = chrome.top();
 
-        // ---- Row 1: Inline timecodes + precision scrubber ----
-        let line_y = bar.top() + 17.0;
+        // ---- Full-width precision scrubber matching the video player width ----
+        let line_y = bar.top() - 10.0;
         let cur = self.seek_preview.map_or(s.position, |f| f * s.duration);
-        let cur_g = painter.layout_no_wrap(fmt_time(cur), FontId::monospace(11.0), a(TEXT));
-        let dur_g = painter.layout_no_wrap(fmt_time(s.duration), FontId::monospace(11.0), a(TEXT_2));
-        let cur_w = cur_g.size().x;
-        let dur_w = dur_g.size().x;
-        painter.galley(pos2(bar.left() + 16.0, line_y - cur_g.size().y / 2.0), cur_g, TEXT);
-        painter.galley(pos2(bar.right() - 16.0 - dur_w, line_y - dur_g.size().y / 2.0), dur_g, TEXT_2);
-
-        let track_left = bar.left() + 16.0 + cur_w + 12.0;
-        let track_right = bar.right() - 16.0 - dur_w - 12.0;
-        let track = Rect::from_min_max(pos2(track_left, line_y - 9.0), pos2(track_right.max(track_left + 10.0), line_y + 9.0));
+        let track = Rect::from_min_max(pos2(chrome.left(), line_y - 9.0), pos2(chrome.right(), line_y + 9.0));
         if s.duration > 0.0 && track.width() > 12.0 {
             let tresp = ui.interact(track, ui.scope_id().with("track"), Sense::click_and_drag());
             let hot = tresp.hovered() || tresp.dragged();
@@ -2271,15 +2262,15 @@ impl App {
             let seg = |from: f32, to: f32, c: Color32| {
                 if to > from {
                     let r = Rect::from_min_max(pos2(from, line_y - thick / 2.0), pos2(to, line_y + thick / 2.0));
-                    painter.rect_filled(r, thick / 2.0, a(c));
+                    painter.rect_filled(r, 0.0, a(c));
                 }
             };
             let frac = cur / s.duration;
-            seg(track.left(), track.right(), Color32::from_white_alpha(38));
-            seg(track.left(), at(s.cached_until / s.duration), Color32::from_white_alpha(78));
+            seg(track.left(), track.right(), Color32::from_white_alpha(40));
+            seg(track.left(), at(s.cached_until / s.duration), Color32::from_white_alpha(80));
             if hot {
                 let glow = Rect::from_min_max(pos2(track.left(), line_y - 4.5), pos2(at(frac), line_y + 4.5));
-                painter.rect_filled(glow, 4.5, theme::accent_alpha((44.0 * alpha) as u8));
+                painter.rect_filled(glow, 0.0, theme::accent_alpha((44.0 * alpha) as u8));
             }
             seg(track.left(), at(frac), ACCENT);
             if let Some(a_pos) = self.ab.a {
@@ -2315,7 +2306,7 @@ impl App {
                     };
                     let g = painter.layout_no_wrap(label, FontId::monospace(11.0), TEXT);
                     let x = clamp_inside(at(f), track.left() + g.size().x / 2.0 + 6.0, track.right() - g.size().x / 2.0 - 6.0);
-                    let r = Rect::from_center_size(pos2(x, bar.top() - 16.0), g.size() + vec2(14.0, 8.0));
+                    let r = Rect::from_center_size(pos2(x, line_y - 22.0), g.size() + vec2(14.0, 8.0));
                     painter.rect_filled(r, 8.0, theme::glass(236));
                     painter.rect_stroke(r, 8.0, theme::glass_stroke(), StrokeKind::Inside);
                     painter.galley(r.min + vec2(7.0, 4.0), g, TEXT);
@@ -2341,8 +2332,8 @@ impl App {
             }
         }
 
-        // ---- Row 2: 3-zone controls ----
-        let cy = bar.top() + 45.0;
+        // ---- 3-zone controls inside the floating bar ----
+        let cy = bar.center().y;
         let button = |ui: &mut egui::Ui, center: egui::Pos2, id: &str, icon: Icon, size: f32, enabled: bool| -> bool {
             let rect = Rect::from_center_size(center, vec2(30.0, 30.0));
             let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
@@ -2364,14 +2355,26 @@ impl App {
             enabled && resp.clicked()
         };
 
-        // ---- Left zone: volume capsule + speed pill ----
+        // ---- Left zone: timecode + volume + speed pill ----
         let mut lx = bar.left() + 14.0;
+        let cur_g = painter.layout_no_wrap(fmt_time(cur), FontId::monospace(11.5), a(TEXT));
+        let cur_w = cur_g.size().x;
+        painter.galley(pos2(lx, cy - cur_g.size().y / 2.0), cur_g, TEXT);
+        lx += cur_w;
+        if bar.width() >= 580.0 {
+            let dur_g = painter.layout_no_wrap(format!(" / {}", fmt_time(s.duration)), FontId::monospace(11.5), a(TEXT_2));
+            let dur_w = dur_g.size().x;
+            painter.galley(pos2(lx, cy - dur_g.size().y / 2.0), dur_g, TEXT_2);
+            lx += dur_w;
+        }
+        lx += 12.0;
+
         let vol_icon = if s.muted || s.volume <= 0.0 { Icon::Muted } else { Icon::Volume };
         if button(ui, pos2(lx + 14.0, cy), "mute", vol_icon, 16.0, true) {
             player.toggle_mute();
         }
         lx += 30.0;
-        if bar.width() >= 540.0 {
+        if bar.width() >= 760.0 {
             let vol = Rect::from_min_size(pos2(lx, cy - 10.0), vec2(66.0, 20.0));
             let vresp = ui.interact(vol, ui.scope_id().with("vol"), Sense::click_and_drag());
             let vol_frac = if s.muted { 0.0 } else { (s.volume / 100.0).clamp(0.0, 1.0) as f32 };
@@ -2392,7 +2395,7 @@ impl App {
             }
             lx += 78.0;
         } else {
-            lx += 8.0;
+            lx += 6.0;
         }
 
         // Speed pill
@@ -2421,7 +2424,7 @@ impl App {
 
         // ---- Center zone: hero transport cluster ----
         let cx = bar.center().x;
-        if button(ui, pos2(cx - 72.0, cy), "stop", Icon::Stop, 14.0, true) {
+        if bar.width() >= 540.0 && button(ui, pos2(cx - 72.0, cy), "stop", Icon::Stop, 14.0, true) {
             want_stop = true;
         }
         if button(ui, pos2(cx - 38.0, cy), "prev", Icon::Prev, 15.0, self.playlist.has_prev()) {
