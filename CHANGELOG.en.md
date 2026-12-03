@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.36
+
+- Watch statistics gain All and Custom ranges: pick start and end days on a calendar, or this week, last week, this month, last month, the last 90 days or this year in one click
+- The charts follow the range: over long ranges the bars group by week or month, and the grid below becomes a calendar with one cell per day, plus your usual hours and longest run
+- The Library button, the tags and the Multi-view switch at the top of the player now line up, and Chinese text no longer sits a little high
+
 ## 0.1.35
 
 - New watch statistics (Settings → Statistics): how long you watched each day over the last 7 or 30 days, and at what times. Only how long and when is recorded, never what; private mode isn't counted
