@@ -568,61 +568,30 @@ impl Store {
             .is_ok()
     }
 
-    /// Daily totals for the `2 × days` days up to the local day of `now`
-    /// (the earlier half is for comparing), and hours by weekday for the
-    /// last `days` days.
-    pub fn watch_stats(&self, now: i64, days: u32) -> WatchStats {
-        let mut out = WatchStats { days: Vec::new(), hours: [[0.0; 24]; 7] };
-        if let Ok(mut q) = self.db.prepare(
-            "WITH RECURSIVE d(i, day) AS (
-                 SELECT 0, date(?1, 'unixepoch', 'localtime')
-                 UNION ALL SELECT i + 1, date(day, '-1 day') FROM d WHERE i + 1 < ?2)
-             SELECT d.day, CAST(strftime('%w', d.day) AS INTEGER), COALESCE(SUM(w.secs), 0)
-             FROM d LEFT JOIN watch_time w ON w.day = d.day
-             GROUP BY d.day ORDER BY d.day",
-        ) && let Ok(rows) = q.query_map(params![now, days * 2], |r| {
-            Ok(DayTotal { date: r.get(0)?, weekday: monday_first(r.get(1)?), secs: r.get(2)? })
-        }) {
-            out.days = rows.flatten().collect();
-        }
-        if let Ok(mut q) = self.db.prepare(
-            "SELECT CAST(strftime('%w', day) AS INTEGER), hour, SUM(secs) FROM watch_time
-             WHERE day > date(?1, 'unixepoch', 'localtime', ?2) GROUP BY 1, 2",
-        ) && let Ok(rows) = q.query_map(params![now, format!("-{days} days")], |r| {
-            Ok((monday_first(r.get(0)?), r.get::<_, i64>(1)?, r.get::<_, f64>(2)?))
-        }) {
-            for (wd, hour, secs) in rows.flatten() {
-                if let Some(cell) = out.hours[wd as usize].get_mut(hour as usize) {
-                    *cell += secs;
-                }
-            }
-        }
-        out
+    /// The local date of `at` (unix seconds), "YYYY-MM-DD".
+    pub fn local_date(&self, at: i64) -> Option<String> {
+        self.db.query_row("SELECT date(?1, 'unixepoch', 'localtime')", [at], |r| r.get(0)).ok()
+    }
+
+    /// The first day anything was watched, "YYYY-MM-DD".
+    pub fn first_watch_day(&self) -> Option<String> {
+        self.db.query_row("SELECT MIN(day) FROM watch_time", [], |r| r.get(0)).ok().flatten()
+    }
+
+    /// (day, hour, seconds) for every hour with watch time from `from` to
+    /// `to`, both "YYYY-MM-DD" and included.
+    pub fn watch_rows(&self, from: &str, to: &str) -> Vec<(String, usize, f64)> {
+        let Ok(mut q) = self.db.prepare("SELECT day, hour, secs FROM watch_time WHERE day BETWEEN ?1 AND ?2") else {
+            return Vec::new();
+        };
+        q.query_map(params![from, to], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get(2)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     pub fn clear_watch_time(&self) {
         let _ = self.db.execute("DELETE FROM watch_time", []);
     }
-}
-
-/// SQLite counts weekdays from Sunday; the stats page starts on Monday.
-fn monday_first(sqlite_weekday: i64) -> u8 {
-    ((sqlite_weekday + 6) % 7) as u8
-}
-
-pub struct DayTotal {
-    /// Local date, "YYYY-MM-DD".
-    pub date: String,
-    /// 0 = Monday.
-    pub weekday: u8,
-    pub secs: f64,
-}
-
-pub struct WatchStats {
-    /// Oldest first; the last one is today.
-    pub days: Vec<DayTotal>,
-    /// Seconds by weekday (Monday first) and local hour.
-    pub hours: [[f64; 24]; 7],
 }
 
 #[cfg(test)]
@@ -659,28 +628,24 @@ mod tests {
         let s = mem();
         // Mid-June: no daylight-saving change within the week in any zone.
         let now = 1_781_524_800; // 2026-06-15 12:00 UTC
+        assert_eq!(s.first_watch_day(), None);
         assert!(s.add_watch_time(now, 30.0));
         assert!(s.add_watch_time(now, 45.0));
         assert!(s.add_watch_time(now - 3 * 86_400, 600.0));
         assert!(s.add_watch_time(now - 40 * 86_400, 999.0));
 
-        let st = s.watch_stats(now, 7);
-        assert_eq!(st.days.len(), 14);
-        let today = st.days.last().unwrap();
-        assert_eq!(today.secs, 75.0);
-        assert_eq!(st.days[st.days.len() - 4].secs, 600.0);
-        assert_eq!(st.days.iter().map(|d| d.secs).sum::<f64>(), 675.0);
-        // Consecutive days, weekdays in step.
-        for pair in st.days.windows(2) {
-            assert!(pair[0].date < pair[1].date);
-            assert_eq!((pair[0].weekday + 1) % 7, pair[1].weekday);
-        }
-        let grid: f64 = st.hours.iter().flatten().sum();
-        assert_eq!(grid, 675.0);
-        assert_eq!(st.hours[today.weekday as usize].iter().sum::<f64>(), 75.0);
+        let today = s.local_date(now).unwrap();
+        let earlier = s.local_date(now - 3 * 86_400).unwrap();
+        let first = s.local_date(now - 40 * 86_400).unwrap();
+        assert_eq!(s.first_watch_day().as_deref(), Some(first.as_str()));
+        let rows = s.watch_rows(&earlier, &today);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|r| r.0 == today).map(|r| r.2).sum::<f64>(), 75.0);
+        assert_eq!(rows.iter().map(|r| r.2).sum::<f64>(), 675.0);
+        assert!(rows.iter().all(|r| r.1 < 24));
 
         s.clear_watch_time();
-        assert_eq!(s.watch_stats(now, 7).days.iter().map(|d| d.secs).sum::<f64>(), 0.0);
+        assert!(s.watch_rows(&first, &today).is_empty());
     }
 
     #[test]

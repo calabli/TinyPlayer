@@ -1837,7 +1837,7 @@ impl eframe::App for App {
                 let private = self.tracker.incognito;
                 let plays = if private { 0 } else { self.tracker.current_play_count() };
                 // The multi-view switch sits at the right end; the tags move left.
-                let sw_right = pos2(stage.right() - right_gap, stage.top() + 22.0);
+                let sw_right = pos2(stage.right() - right_gap, stage.top() + TOP_BAR_Y);
                 let (sw_left, flip) = multiview::switch(ui, sw_right, "multi_toggle", false, tr("Multi-view"), alpha, TEXT);
                 if flip {
                     self.multi.enable();
@@ -2700,7 +2700,7 @@ const TITLE_BUTTON_W: f32 = 26.0;
 /// Folder button after the title: shows the playing file in Finder or
 /// Explorer (local files only).
 fn folder_button(ui: &mut egui::Ui, stage: Rect, left: f32, alpha: f32) -> bool {
-    let r = Rect::from_center_size(pos2(left + 16.0, stage.top() + 22.0), vec2(26.0, 26.0));
+    let r = Rect::from_center_size(pos2(left + 16.0, stage.top() + TOP_BAR_Y), vec2(26.0, 26.0));
     let resp = ui.interact(r, ui.scope_id().with("player_reveal"), Sense::click());
     let c = if resp.hovered() { ACCENT } else { TEXT_2 };
     icons::draw(ui.painter(), Icon::Folder, r.center(), 10.0, c.gamma_multiply(alpha));
@@ -2712,7 +2712,7 @@ fn folder_button(ui: &mut egui::Ui, stage: Rect, left: f32, alpha: f32) -> bool 
 
 /// Star right after the title (only for files in the library).
 fn fav_button(ui: &mut egui::Ui, stage: Rect, title_right: f32, fav: bool, alpha: f32) -> bool {
-    let r = Rect::from_center_size(pos2(title_right + 16.0, stage.top() + 24.0), vec2(26.0, 26.0));
+    let r = Rect::from_center_size(pos2(title_right + 16.0, stage.top() + TOP_BAR_Y), vec2(26.0, 26.0));
     let resp = ui.interact(r, ui.scope_id().with("player_fav"), Sense::click());
     let gold = Color32::from_rgb(0xFF, 0xD6, 0x0A);
     let c = if fav { gold } else if resp.hovered() { Color32::WHITE } else { TEXT_2 };
@@ -2756,7 +2756,7 @@ pub(crate) fn draw_frameless_window_controls(ui: &mut egui::Ui, stage: Rect, alp
 
     /// "‹ Library" floating glass pill at the top-left of the player.
 fn back_button(ui: &mut egui::Ui, stage: Rect, alpha: f32) -> bool {
-    let r = Rect::from_min_size(pos2(stage.left() + 12.0, stage.top() + 10.0), vec2(78.0, 28.0));
+    let r = Rect::from_center_size(pos2(stage.left() + 12.0 + 39.0, stage.top() + TOP_BAR_Y), vec2(78.0, 28.0));
     let resp = ui.interact(r, ui.scope_id().with("back_to_library"), Sense::click());
     let p = ui.painter();
     let hovered = resp.hovered();
@@ -2780,6 +2780,10 @@ fn back_button(ui: &mut egui::Ui, stage: Rect, alpha: f32) -> bool {
     resp.clicked()
 }
 
+/// Everything in the player's top bar (back button, title, tags, the
+/// multi-view switch) is centered on this line below the stage's top.
+const TOP_BAR_Y: f32 = 24.0;
+
 #[allow(clippy::too_many_arguments)]
 fn draw_top_bar(
     p: &egui::Painter,
@@ -2795,7 +2799,7 @@ fn draw_top_bar(
     let a = |c: Color32| c.gamma_multiply(alpha);
     let band = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 64.0));
     theme::vertical_gradient(p, band, theme::scrim((140.0 * alpha) as u8), Color32::TRANSPARENT);
-    let y = full.top() + 24.0;
+    let y = full.top() + TOP_BAR_Y;
 
     let mut tags: Vec<(String, bool)> = Vec::new();
     if private {

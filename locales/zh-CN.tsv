@@ -480,8 +480,6 @@ Couldn't prepare the update	无法准备更新
 
 # Statistics page
 Statistics	统计
-Last 7 days	近 7 天
-Last 30 days	近 30 天
 Mon	周一
 Tue	周二
 Wed	周三
@@ -508,3 +506,47 @@ Most in a day: {}	最多一天 {}
 Not watched	没看
 When you watch	什么时候在看
 Most often {}:00–{}:00	最常在 {}:00–{}:00 看
+7 days	7 天
+30 days	30 天
+Custom	自定义
+All time	累计
+Since the first record	按记录以来的天数算
+Days watched	看过的天数
+Total	合计
+Most in a day	最多一天
+Time watched per week	每周播放时长
+Time watched per month	每月播放时长
+Day by day	每天的观看
+Hours	时段
+Now pick the last day	再点一下选结束日
+Done	确定
+{} year {} month	{} 年 {} 月
+Recording since {}, {} days	从 {} 开始记录，共 {} 天
+{} days in all	共 {} 天
+About {} a week	平均每周 {}
+{} days	{} 天
+{}% of days	占 {}%
+Watched on {} days	看了 {} 天
+Most in a week: {}	最多一周 {}
+Most in a month: {}	最多一个月 {}
+Longest run {} days · most often around {}:00	最长连续 {} 天 · 最常在 {} 点
+{}:00–{}:00 · {} in all	{}:00–{}:00 · 共 {}
+{}, {} days	{}，共 {} 天
+This week	本周
+Last week	上周
+This month	本月
+Last month	上个月
+Last 90 days	近 90 天
+This year	今年
+Jan	1月
+Feb	2月
+Mar	3月
+Apr	4月
+May	5月
+Jun	6月
+Jul	7月
+Aug	8月
+Sep	9月
+Oct	10月
+Nov	11月
+Dec	12月

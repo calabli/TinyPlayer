@@ -3,7 +3,7 @@
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use crate::audio_output::DeviceRow;
-use crate::history::{ResumeMode, Settings, Store, WatchStats};
+use crate::history::{ResumeMode, Settings, Store};
 use crate::icons::{self, Icon};
 use crate::i18n::{tf, tr};
 use crate::playlist::LoopMode;
@@ -14,11 +14,7 @@ pub struct PanelState {
     /// Time until which "Clear play stats" is armed for a confirming second click.
     confirm_stats_until: f64,
     page: Page,
-    /// The statistics page's range: 7 or 30 days.
-    watch_days: u32,
-    /// What the statistics page shows, when it was read and for which range.
-    watch: Option<(f64, u32, WatchStats)>,
-    confirm_watch_until: f64,
+    stats: crate::stats_page::StatsState,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -145,7 +141,7 @@ pub fn show(
 
     // ---- Rows ----
     if st.page == Page::Stats {
-        stats_page(ui, &p, panel, nav.right(), st, store, now);
+        crate::stats_page::show(ui, &p, panel, nav.right(), &mut st.stats, store, now);
         return out;
     }
     if st.page == Page::Audio {
@@ -594,13 +590,13 @@ fn forget_button(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, id: egui::Id) ->
     resp.clicked()
 }
 
-struct LinkResp {
-    clicked: bool,
-    left: f32,
+pub(crate) struct LinkResp {
+    pub(crate) clicked: bool,
+    pub(crate) left: f32,
 }
 
 /// Right-aligned text button ending at `right_center`.
-fn text_link(ui: &mut egui::Ui, p: &egui::Painter, right_center: egui::Pos2, id: &str, text: &str, color: Color32) -> LinkResp {
+pub(crate) fn text_link(ui: &mut egui::Ui, p: &egui::Painter, right_center: egui::Pos2, id: &str, text: &str, color: Color32) -> LinkResp {
     let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(12.0), color);
     let rect = Rect::from_min_size(
         pos2(right_center.x - galley.size().x, right_center.y - galley.size().y / 2.0),
@@ -632,7 +628,7 @@ fn toggle(ui: &mut egui::Ui, p: &egui::Painter, row: Rect, id: &str, on: bool, e
 }
 
 /// Native macOS segmented control at the right edge of `row`. Returns the clicked index.
-fn segment(
+pub(crate) fn segment(
     ui: &mut egui::Ui,
     p: &egui::Painter,
     row: Rect,
@@ -676,227 +672,4 @@ fn segment(
         x += w + 2.0;
     }
     clicked
-}
-
-// ---- Statistics page ----
-
-/// The stats page rereads the database this often while it's open.
-const WATCH_REFRESH_SECS: f64 = 5.0;
-const DANGER: Color32 = Color32::from_rgb(0xF8, 0x51, 0x49);
-
-fn weekday_name(i: u8) -> &'static str {
-    tr(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i as usize % 7])
-}
-
-/// "2026-12-03" → "12/3".
-fn short_date(date: &str) -> String {
-    let num = |r: std::ops::Range<usize>| date.get(r).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    format!("{}/{}", num(5..7), num(8..10))
-}
-
-fn watch_duration(secs: f64) -> String {
-    let mins = (secs / 60.0).round() as i64;
-    if secs > 0.0 && mins == 0 {
-        return tr("Under a minute").to_string();
-    }
-    match (mins / 60, mins % 60) {
-        (0, m) => tf("{} min", &[&m]),
-        (h, 0) => tf("{} h", &[&h]),
-        (h, m) => tf("{} h {} min", &[&h, &m]),
-    }
-}
-
-fn stats_page(ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, nav_right: f32, st: &mut PanelState, store: Option<&Store>, now: f64) {
-    if st.watch_days == 0 {
-        st.watch_days = 7;
-    }
-    let left = nav_right + 20.0;
-    let right = panel.right() - 20.0;
-
-    // Range switch, beside the page title.
-    let seg_row = Rect::from_min_max(pos2(left, panel.top() + 10.0), pos2(panel.right() - 44.0, panel.top() + 38.0));
-    let ranges = [7u32, 30];
-    let sel = ranges.iter().position(|d| *d == st.watch_days).unwrap_or(0);
-    if let Some(i) = segment(ui, p, seg_row, "watch_days", &[tr("Last 7 days"), tr("Last 30 days")], sel, true) {
-        st.watch_days = ranges[i];
-    }
-
-    let stale = st.watch.as_ref().is_none_or(|(at, days, _)| *days != st.watch_days || now - at > WATCH_REFRESH_SECS);
-    if stale && let Some(store) = store {
-        crate::watch_time::flush(store);
-        st.watch = Some((now, st.watch_days, store.watch_stats(crate::history::now_secs(), st.watch_days)));
-    }
-    ui.ctx().request_repaint_after_secs(WATCH_REFRESH_SECS as f32);
-
-    // Footer.
-    let fy = panel.bottom() - 20.0;
-    p.text(pos2(left, fy), Align2::LEFT_CENTER, tr("Records how long and when, never what. Private mode isn't counted"), FontId::proportional(11.0), theme::text_3());
-    let armed = now < st.confirm_watch_until;
-    let label = if armed { tr("Click again to confirm") } else { tr("Clear stats") };
-    if text_link(ui, p, pos2(right, fy), "clear_watch", label, if armed { DANGER } else { theme::text_2() }).clicked {
-        if armed {
-            if let Some(store) = store {
-                store.clear_watch_time();
-            }
-            crate::watch_time::discard();
-            st.watch = None;
-            st.confirm_watch_until = 0.0;
-        } else {
-            st.confirm_watch_until = now + 3.0;
-        }
-    }
-    if armed {
-        ui.ctx().request_repaint_after_secs((st.confirm_watch_until - now) as f32);
-    }
-
-    let n = st.watch_days as usize;
-    let Some((_, _, w)) = &st.watch else { return };
-    let split = w.days.len().saturating_sub(n);
-    let (before, recent) = w.days.split_at(split);
-    let total: f64 = recent.iter().map(|d| d.secs).sum();
-    let top = panel.top() + 48.0;
-    let bottom = fy - 16.0;
-
-    if total <= 0.0 {
-        let c = pos2((left + right) / 2.0, (top + bottom) / 2.0);
-        icons::draw(p, Icon::Chart, c - vec2(0.0, 30.0), 26.0, theme::text_3());
-        p.text(c, Align2::CENTER_CENTER, tr("Nothing played in this period"), FontId::proportional(13.0), theme::text_2());
-        p.text(c + vec2(0.0, 22.0), Align2::CENTER_CENTER, tr("Play something and this page shows how long and when you watch"), FontId::proportional(11.0), theme::text_3());
-        return;
-    }
-
-    // ---- Three numbers ----
-    let today = w.days.last().map_or(0.0, |d| d.secs);
-    let yesterday = w.days.len().checked_sub(2).and_then(|i| w.days.get(i)).map_or(0.0, |d| d.secs);
-    let prev: f64 = before.iter().map(|d| d.secs).sum();
-    let watched_days = recent.iter().filter(|d| d.secs > 0.0).count();
-    let tile_w = (right - left - 20.0) / 3.0;
-    let tile_h = 64.0;
-    let change = (prev > 0.0).then(|| {
-        let pct = ((total - prev) / prev * 100.0).round() as i64;
-        if pct >= 0 {
-            (tf("↑ {}% vs prior {} days", &[&pct, &n]), theme::switch_on())
-        } else {
-            (tf("↓ {}% vs prior {} days", &[&-pct, &n]), Color32::from_rgb(0xFF, 0x9F, 0x0A))
-        }
-    });
-    let tiles = [
-        (tr("Today").to_string(), watch_duration(today), Some((tf("Yesterday {}", &[&watch_duration(yesterday)]), theme::text_3()))),
-        (tf("Total, last {} days", &[&n]), watch_duration(total), change),
-        (tr("Daily average").to_string(), watch_duration(total / n as f64), Some((tf("Of {} days, watched on {}", &[&n, &watched_days]), theme::text_3()))),
-    ];
-    for (i, (label, value, sub)) in tiles.into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(left + i as f32 * (tile_w + 10.0), top), vec2(tile_w, tile_h));
-        p.rect_filled(r, 12.0, theme::panel());
-        p.text(r.min + vec2(14.0, 15.0), Align2::LEFT_CENTER, label, FontId::proportional(11.0), theme::text_3());
-        p.text(r.min + vec2(14.0, 34.0), Align2::LEFT_CENTER, value, FontId::proportional(18.0), theme::text());
-        if let Some((text, color)) = sub {
-            p.text(r.min + vec2(14.0, 52.0), Align2::LEFT_CENTER, text, FontId::proportional(10.5), color);
-        }
-    }
-
-    // The two charts share what height is left: bars first, then the grid.
-    let card_pad = 12.0;
-    let header_h = 22.0;
-    let label_h = 18.0;
-    let y1 = top + tile_h + 10.0;
-    let spare = (bottom - y1 - 10.0 - (card_pad * 2.0 + header_h + label_h) * 2.0).max(0.0);
-    let row_h = (spare * 0.5 / 7.0).clamp(11.0, 17.0);
-    let bars_h = (spare - row_h * 7.0).clamp(40.0, 100.0);
-
-    // ---- Time per day ----
-    let card = Rect::from_min_max(pos2(left, y1), pos2(right, y1 + card_pad * 2.0 + header_h + bars_h + label_h));
-    p.rect_filled(card, 12.0, theme::panel());
-    let inner = card.shrink(card_pad);
-    let most = recent.iter().map(|d| d.secs).fold(0.0, f64::max);
-    p.text(inner.left_top() + vec2(0.0, 6.0), Align2::LEFT_CENTER, tr("Time watched per day"), FontId::proportional(12.0), theme::text_2());
-    p.text(inner.right_top() + vec2(0.0, 6.0), Align2::RIGHT_CENTER, tf("Most in a day: {}", &[&watch_duration(most)]), FontId::proportional(11.0), theme::text_3());
-    let base = inner.top() + header_h + bars_h;
-    p.line_segment([pos2(inner.left(), base), pos2(inner.right(), base)], Stroke::new(0.5, theme::line()));
-    let gap = if n > 7 { 3.0 } else { 4.0 };
-    let bar_w = (inner.width() - gap * (n as f32 - 1.0)) / n as f32;
-    let radius = if n > 7 { 3 } else { 5 };
-    for (i, d) in recent.iter().enumerate() {
-        let x = inner.left() + i as f32 * (bar_w + gap);
-        let column = Rect::from_min_max(pos2(x, inner.top() + header_h), pos2(x + bar_w, base));
-        let is_today = i == recent.len() - 1;
-        let resp = ui.interact(column, ui.scope_id().with(("watch_bar", i)), Sense::hover());
-        if d.secs > 0.0 {
-            let h = ((d.secs / most) as f32 * bars_h).max(3.0);
-            let bar = Rect::from_min_max(pos2(x, base - h), pos2(x + bar_w, base));
-            let color = if is_today { ACCENT } else if resp.hovered() { ACCENT.gamma_multiply(0.7) } else { ACCENT.gamma_multiply(0.45) };
-            p.rect_filled(bar, egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 }, color);
-        } else {
-            p.rect_filled(Rect::from_min_max(pos2(x, base - 2.0), pos2(x + bar_w, base)), 0.0, theme::surface());
-        }
-        let label = if is_today {
-            tr("Today").to_string()
-        } else if n <= 7 {
-            weekday_name(d.weekday).to_string()
-        } else if (recent.len() - 1 - i) % 7 == 0 {
-            short_date(&d.date)
-        } else {
-            String::new()
-        };
-        if !label.is_empty() {
-            let c = if is_today { theme::text() } else { theme::text_3() };
-            p.text(pos2(x + bar_w / 2.0, base + 11.0), Align2::CENTER_CENTER, label, FontId::proportional(11.0), c);
-        }
-        let amount = if d.secs > 0.0 { watch_duration(d.secs) } else { tr("Not watched").to_string() };
-        resp.on_hover_text(format!("{} {} \u{b7} {}", short_date(&d.date), weekday_name(d.weekday), amount));
-    }
-
-    // ---- When ----
-    let y2 = card.bottom() + 10.0;
-    let card = Rect::from_min_max(pos2(left, y2), pos2(right, y2 + card_pad * 2.0 + header_h + row_h * 7.0 + label_h));
-    p.rect_filled(card, 12.0, theme::panel());
-    let inner = card.shrink(card_pad);
-    p.text(inner.left_top() + vec2(0.0, 6.0), Align2::LEFT_CENTER, tr("When you watch"), FontId::proportional(12.0), theme::text_2());
-    let by_hour: Vec<f64> = (0..24).map(|h| w.hours.iter().map(|row| row[h]).sum()).collect();
-    if let Some((peak, _)) = by_hour.iter().enumerate().filter(|(_, v)| **v > 0.0).max_by(|a, b| a.1.total_cmp(b.1)) {
-        p.text(inner.right_top() + vec2(0.0, 6.0), Align2::RIGHT_CENTER, tf("Most often {}:00–{}:00", &[&peak, &(peak + 1)]), FontId::proportional(11.0), theme::text_3());
-    }
-    let hottest = w.hours.iter().flatten().copied().fold(0.0, f64::max);
-    let label_w = 30.0;
-    let cell_gap = 2.0;
-    let cell_w = (inner.width() - label_w - cell_gap * 23.0) / 24.0;
-    let grid_top = inner.top() + header_h;
-    for (wd, row) in w.hours.iter().enumerate() {
-        let y = grid_top + wd as f32 * row_h;
-        p.text(pos2(inner.left(), y + (row_h - cell_gap) / 2.0), Align2::LEFT_CENTER, weekday_name(wd as u8), FontId::proportional(10.5), theme::text_3());
-        for (h, v) in row.iter().enumerate() {
-            let x = inner.left() + label_w + h as f32 * (cell_w + cell_gap);
-            let cell = Rect::from_min_size(pos2(x, y), vec2(cell_w, row_h - cell_gap));
-            let color = if *v > 0.0 { ACCENT.gamma_multiply(0.15 + 0.85 * (*v / hottest) as f32) } else { theme::tint(14) };
-            p.rect_filled(cell, 3.0, color);
-            let resp = ui.interact(cell, ui.scope_id().with(("watch_cell", wd, h)), Sense::hover());
-            if resp.hovered() {
-                p.rect_stroke(cell, 3.0, Stroke::new(1.0, theme::text_2()), StrokeKind::Inside);
-            }
-            let amount = if *v > 0.0 { watch_duration(*v) } else { tr("Not watched").to_string() };
-            resp.on_hover_text(format!("{} {}:00\u{2013}{}:00 \u{b7} {}", weekday_name(wd as u8), h, h + 1, amount));
-        }
-    }
-    let axis_y = grid_top + row_h * 7.0 + 7.0;
-    for h in [0usize, 6, 12, 18] {
-        let x = inner.left() + label_w + h as f32 * (cell_w + cell_gap);
-        p.text(pos2(x, axis_y), Align2::LEFT_CENTER, format!("{h}:00"), FontId::proportional(10.5), theme::text_3());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn watch_labels() {
-        assert_eq!(short_date("2026-12-03"), "12/3");
-        assert_eq!(short_date("2026-01-20"), "1/20");
-        // Whatever the language, the same template and numbers.
-        assert_eq!(watch_duration(0.0), tf("{} min", &[&0]));
-        assert_eq!(watch_duration(20.0), tr("Under a minute"));
-        assert_eq!(watch_duration(59.0 * 60.0), tf("{} min", &[&59]));
-        assert_eq!(watch_duration(3600.0), tf("{} h", &[&1]));
-        assert_eq!(watch_duration(5040.0), tf("{} h {} min", &[&1, &24]));
-    }
 }

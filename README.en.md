@@ -127,7 +127,7 @@ Settings → Interface switches the theme and the language, at once, and saves t
 
 ## Watch statistics
 
-Settings → Statistics shows the last 7 or 30 days: time watched today, in total and per day on average (each compared with yesterday or the period before), a bar for each day, and a weekday-by-hour grid of when you watch. Only how long and in which hour is stored, never what: no file name, path or title. Time counts only while something actually plays, in real time (2× speed doesn't double it), and several multi-view panes playing together count once. Private mode isn't counted. "Clear stats" on that page (click twice) removes it; clearing the history on exit leaves it.
+Settings → Statistics shows 7 days, 30 days, all time, or a custom range picked on a calendar (with this week, last week, this month, last month, the last 90 days and this year one click away). The three numbers fit the range: today, total and daily average for 7 and 30 days; total, daily average and days watched for all time; total, daily average and the biggest day for a custom range. Bars are per day up to 31 days, per week up to about four months, and per month beyond. Below them, up to 7 days shows each day hour by hour; longer ranges show one cell per day in a calendar, with a 24-hour strip for the usual time of day and the longest run of days. Only how long and in which hour is stored, never what: no file name, path or title. Time counts only while something actually plays, in real time (2× speed doesn't double it), and several multi-view panes playing together count once. Private mode isn't counted. "Clear stats" on that page (click twice) removes it; clearing the history on exit leaves it.
 
 ## Playlist
 

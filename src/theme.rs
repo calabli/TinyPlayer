@@ -256,14 +256,19 @@ fn font_definitions() -> FontDefinitions {
 
 /// egui sets a fallback font's glyphs on that font's own baseline, which for
 /// PingFang sits about a quarter of the font size above the Latin one, so mixed
-/// labels like "VR" next to Chinese came out uneven. Measure the gap once (it differs
-/// per font) and return it as a fraction of the font size.
+/// labels like "VR" next to Chinese came out uneven. Measure once how far an
+/// ideograph's middle is from a capital's (it differs per font) and return it
+/// as a fraction of the font size, so the two share a center line.
 fn cjk_baseline_shift(fonts: &FontDefinitions) -> f32 {
     const SIZE: f32 = 100.0;
     let mut probe = egui::epaint::text::Fonts::new(Default::default(), fonts.clone());
     let galley = probe.with_pixels_per_point(1.0).layout_no_wrap("H\u{4E2D}".into(), egui::FontId::proportional(SIZE), Color32::WHITE);
-    let baselines: Vec<f32> = galley.rows.first().map(|r| r.glyphs.iter().map(|g| g.pos.y).collect()).unwrap_or_default();
-    match baselines[..] {
+    let centers: Vec<f32> = galley
+        .rows
+        .first()
+        .map(|r| r.glyphs.iter().map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0).collect())
+        .unwrap_or_default();
+    match centers[..] {
         [latin, cjk] => ((latin - cjk) / SIZE).clamp(-0.4, 0.4),
         _ => 0.0,
     }
@@ -288,7 +293,7 @@ mod tests {
             let [h, zh] = &galley.rows[0].glyphs[..] else { panic!() };
             let center = |g: &egui::epaint::text::Glyph| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0;
             // The ideograph's middle lines up with the capital's, give or take a pixel.
-            assert!((center(h) - center(zh)).abs() <= 1.0, "size {size}: {} vs {}", center(h), center(zh));
+            assert!((center(h) - center(zh)).abs() <= 0.5, "size {size}: {} vs {}", center(h), center(zh));
         }
     }
 

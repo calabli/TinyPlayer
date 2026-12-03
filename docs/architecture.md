@@ -86,7 +86,9 @@
 | `split_layout.rs` | 多屏布局树、浮动小窗、预设（纯计算，无绘制） |
 | `float_window.rs` | 无边框/画中画窗口的拖动缩放、最小化、跟随桌面空间（macOS 用原生 API） |
 | `quick_panel.rs` | 播放时的快捷设置面板 |
-| `settings_panel.rs` | 设置窗口，含统计页（数据每 5 秒重读一次） |
+| `settings_panel.rs` | 设置窗口 |
+| `stats_page.rs` | 设置里的统计页：范围切换、自定义日历、柱状图按天 / 周 / 月合并、按小时或按天的格子；数据每 5 秒重读一次 |
+| `civil.rs` | 不带时区的日期运算（星期、月份、加减天数）。今天的本地日期由 SQLite 给出 |
 | `single_instance.rs` | 单实例与多开窗口 |
 | `media_keys.rs` | 系统媒体控制（souvlaki） |
 | `keep_awake.rs` | 播放时阻止休眠（Windows `SetThreadExecutionState`，macOS IOPMAssertion） |
