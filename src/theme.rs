@@ -1,30 +1,34 @@
 //! Colors, fonts and egui style for the tech-minimal look.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Mesh, Rect, Stroke, epaint::Vertex, pos2};
 
-const BG: Color32 = Color32::from_rgb(0x05, 0x07, 0x0B);
-const PANEL: Color32 = Color32::from_rgb(0x0B, 0x10, 0x18);
-const SURFACE: Color32 = Color32::from_rgb(0x12, 0x19, 0x26);
-pub const ACCENT: Color32 = Color32::from_rgb(0x2F, 0xB8, 0xF5);
-pub const TEXT: Color32 = Color32::from_rgb(0xEF, 0xF4, 0xFA);
-pub const TEXT_2: Color32 = Color32::from_rgb(0x8A, 0x99, 0xAE);
-pub const TEXT_3: Color32 = Color32::from_rgb(0x4D, 0x5B, 0x70);
-const LINE: Color32 = Color32::from_rgb(0x1D, 0x26, 0x36);
+const BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
+const PANEL: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x20);
+const SURFACE: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2E);
+pub const ACCENT: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
+const SWITCH_ON_DARK: Color32 = Color32::from_rgb(0x30, 0xD1, 0x58);
+pub const TEXT: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
+pub const TEXT_2: Color32 = Color32::from_rgb(0xA1, 0xA1, 0xA6);
+pub const TEXT_3: Color32 = Color32::from_rgb(0x63, 0x63, 0x66);
+const LINE: Color32 = Color32::from_rgb(0x36, 0x36, 0x38);
 
-const LIGHT_BG: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xFA);
+const LIGHT_BG: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
 const LIGHT_PANEL: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-const LIGHT_SURFACE: Color32 = Color32::from_rgb(0xE8, 0xED, 0xF5);
-const LIGHT_TEXT: Color32 = Color32::from_rgb(0x0F, 0x17, 0x2A);
-const LIGHT_TEXT_2: Color32 = Color32::from_rgb(0x52, 0x60, 0x75);
-const LIGHT_TEXT_3: Color32 = Color32::from_rgb(0x8B, 0x9A, 0xB0);
-const LIGHT_LINE: Color32 = Color32::from_rgb(0xD6, 0xDF, 0xEC);
+const LIGHT_SURFACE: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xEA);
+const SWITCH_ON_LIGHT: Color32 = Color32::from_rgb(0x34, 0xC7, 0x59);
+const LIGHT_TEXT: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1F);
+const LIGHT_TEXT_2: Color32 = Color32::from_rgb(0x6E, 0x6E, 0x73);
+const LIGHT_TEXT_3: Color32 = Color32::from_rgb(0xAE, 0xAE, 0xB2);
+const LIGHT_LINE: Color32 = Color32::from_rgb(0xD2, 0xD2, 0xD7);
 
 /// Only the library, the settings window and the empty page follow the theme.
 /// The player's chrome sits on top of video, so it stays dark.
 static LIGHT: AtomicBool = AtomicBool::new(false);
+/// 0 = not sent yet, 1 = dark, 2 = light.
+static WINDOW_THEME: AtomicU8 = AtomicU8::new(0);
 
 fn pick(dark: Color32, light: Color32) -> Color32 {
     if LIGHT.load(Ordering::Relaxed) { light } else { dark }
@@ -40,6 +44,10 @@ pub fn panel() -> Color32 {
 
 pub fn surface() -> Color32 {
     pick(SURFACE, LIGHT_SURFACE)
+}
+
+pub fn switch_on() -> Color32 {
+    pick(SWITCH_ON_DARK, SWITCH_ON_LIGHT)
 }
 
 pub fn text() -> Color32 {
@@ -80,23 +88,23 @@ pub fn wants_light(choice: &str, system: Option<egui::Theme>) -> bool {
     }
 }
 
-/// Semi-transparent obsidian used behind overlays.
+/// Semi-transparent black used behind overlays.
 pub fn scrim(alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(5, 7, 11, alpha)
+    Color32::from_rgba_unmultiplied(0, 0, 0, alpha)
 }
 
-/// Deep translucent obsidian surface for floating HUD capsules over video.
+/// Translucent macOS Liquid Glass graphite surface for floating overlays.
 pub fn glass(alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(10, 14, 22, alpha)
+    Color32::from_rgba_unmultiplied(28, 28, 30, alpha)
 }
 
-/// Subtle 1px specular hairline border for dark floating panels.
+/// Razor-thin 0.5px specular hairline border for floating glass panels.
 pub fn glass_stroke() -> Stroke {
-    Stroke::new(1.0, Color32::from_white_alpha(28))
+    Stroke::new(0.5, Color32::from_white_alpha(44))
 }
 
 pub fn accent_alpha(alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(0x2F, 0xB8, 0xF5, alpha)
+    Color32::from_rgba_unmultiplied(0x0A, 0x84, 0xFF, alpha)
 }
 
 pub fn accent_stroke(alpha: u8) -> Stroke {
@@ -129,6 +137,20 @@ pub fn set_light(ctx: &egui::Context, light: bool) {
         style.visuals.override_text_color = Some(text());
         style.interaction.tooltip_delay = 0.3;
     });
+}
+
+/// Keeps the OS native titlebar dark (like QuickTime) whenever dark mode is
+/// active or video is playing, and light only on light-themed library/welcome.
+pub fn sync_window_theme(ctx: &egui::Context, dark: bool) {
+    let want = if dark { 1 } else { 2 };
+    if WINDOW_THEME.swap(want, Ordering::Relaxed) != want {
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark {
+            egui::SystemTheme::Dark
+        } else {
+            egui::SystemTheme::Light
+        }));
+        crate::mac_open::set_window_dark(dark);
+    }
 }
 
 /// egui's built-in fonts have no CJK glyphs, so add a system font as a

@@ -113,11 +113,12 @@ fn main() -> eframe::Result {
         Some(p) => vp.with_position([p.x, p.y]).with_maximized(p.maximized),
         None => vp,
     };
+    let vp = egui::ViewportBuilder::default()
+        .with_title("TinyPlayer")
+        .with_inner_size(place.map_or(DEFAULT_SIZE, |p| [p.w, p.h]))
+        .with_min_inner_size([480.0, 300.0]);
     let options = eframe::NativeOptions {
-        viewport: viewport_place(egui::ViewportBuilder::default()
-            .with_title("TinyPlayer")
-            .with_inner_size(place.map_or(DEFAULT_SIZE, |p| [p.w, p.h]))
-            .with_min_inner_size([480.0, 300.0])
+        viewport: viewport_place(vp
             .with_drag_and_drop(true)
             .with_icon(egui::IconData {
                 rgba: include_bytes!("../assets/icon-128.rgba").to_vec(),

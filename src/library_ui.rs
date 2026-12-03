@@ -524,15 +524,14 @@ impl LibraryView {
     fn top_bar(&mut self, ui: &mut egui::Ui, p: &egui::Painter, top: Rect) -> Option<Action> {
         let mut action = None;
         p.rect_filled(top, 0.0, theme::panel());
-        p.line_segment([top.left_bottom(), top.right_bottom()], Stroke::new(1.0, theme::line()));
-        p.circle_filled(pos2(top.left() + 18.0, top.center().y), 3.0, ACCENT);
-        p.text(pos2(top.left() + 28.0, top.center().y), Align2::LEFT_CENTER, "TINYPLAYER", FontId::monospace(12.0), ACCENT);
+        p.line_segment([top.left_bottom(), top.right_bottom()], Stroke::new(0.5, theme::line()));
+        p.text(pos2(top.left() + 20.0, top.center().y), Align2::LEFT_CENTER, "TinyPlayer", FontId::proportional(13.5), theme::text());
 
         let search_w = (top.width() - NAV_W - 730.0).clamp(120.0, 380.0);
-        let search_rect = Rect::from_min_size(pos2(top.left() + NAV_W + 16.0, top.center().y - 15.0), vec2(search_w, 30.0));
-        p.rect_filled(search_rect, 15.0, theme::surface());
-        p.rect_stroke(search_rect, 15.0, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
-        search_icon(p, pos2(search_rect.left() + 16.0, search_rect.center().y), theme::text_3());
+        let search_rect = Rect::from_min_size(pos2(top.left() + NAV_W + 16.0, top.center().y - 14.0), vec2(search_w, 28.0));
+        p.rect_filled(search_rect, 9.0, theme::surface());
+        p.rect_stroke(search_rect, 9.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
+        search_icon(p, pos2(search_rect.left() + 14.0, search_rect.center().y), theme::text_3());
         let edit_rect = Rect::from_min_max(search_rect.min + vec2(30.0, 5.0), search_rect.max - vec2(12.0, 5.0));
         let mut search_resp = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
@@ -562,19 +561,20 @@ impl LibraryView {
             }
         }
 
-        // Mode switch: Library | Folders | Manage
-        let seg = Rect::from_min_size(pos2(search_rect.right() + 16.0, top.center().y - 15.0), vec2(198.0, 30.0));
-        p.rect_filled(seg, 15.0, theme::surface());
-        p.rect_stroke(seg, 15.0, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
+        // Native macOS Segmented Control: Library | Folders | Manage
+        let seg = Rect::from_min_size(pos2(search_rect.right() + 16.0, top.center().y - 14.0), vec2(198.0, 28.0));
+        p.rect_filled(seg, 9.0, theme::surface());
+        p.rect_stroke(seg, 9.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
         for (i, (mode, label)) in [(Mode::Grid, tr("Library")), (Mode::Folders, tr("Folders")), (Mode::Manage, tr("Manage"))].into_iter().enumerate() {
-            let r = Rect::from_min_size(seg.min + vec2(3.0 + i as f32 * 64.0, 3.0), vec2(64.0, 24.0));
+            let r = Rect::from_min_size(seg.min + vec2(3.0 + i as f32 * 64.0, 3.0), vec2(64.0, 22.0));
             let resp = ui.interact(r, ui.scope_id().with(("mode", i)), Sense::click());
             let on = self.mode == mode;
             if on {
-                p.rect_filled(r, 12.0, theme::accent_alpha(34));
-                p.rect_stroke(r, 12.0, theme::accent_stroke(105), StrokeKind::Inside);
+                let active_bg = if theme::is_light() { Color32::WHITE } else { Color32::from_white_alpha(44) };
+                p.rect_filled(r, 7.0, active_bg);
+                p.rect_stroke(r, 7.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
             }
-            let c = if on { ACCENT } else if resp.hovered() { theme::text() } else { theme::text_2() };
+            let c = if on || resp.hovered() { theme::text() } else { theme::text_2() };
             p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), c);
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -596,10 +596,21 @@ impl LibraryView {
         if open_clicked {
             action = Some(Action::OpenFile);
         }
-        let (add_left, add_clicked) = text_btn(ui, p, pos2(open_left - 24.0, top.center().y), "lib_add", tr("+ Add folder"), ACCENT);
-        if add_clicked {
+        // Apple Blue filled pill button for "+ Add folder"
+        let add_g = p.layout_no_wrap(tr("+ Add folder").into(), FontId::proportional(12.0), Color32::WHITE);
+        let add_w = add_g.size().x + 20.0;
+        let add_r = Rect::from_min_size(pos2(open_left - 18.0 - add_w, top.center().y - 13.0), vec2(add_w, 26.0));
+        let add_resp = ui.interact(add_r, ui.scope_id().with("lib_add"), Sense::click());
+        let add_bg = if add_resp.hovered() { ACCENT.lerp_to_gamma(Color32::WHITE, 0.14) } else { ACCENT };
+        p.rect_filled(add_r, 8.0, add_bg);
+        p.text(add_r.center(), Align2::CENTER_CENTER, tr("+ Add folder"), FontId::proportional(12.0), Color32::WHITE);
+        if add_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if add_resp.clicked() {
             action = Some(Action::AddFolder);
         }
+        let add_left = add_r.left();
         let (home_left, home_clicked) = text_btn(ui, p, pos2(add_left - 20.0, top.center().y), "lib_home", tr("Player"), theme::text_2());
         if home_clicked {
             action = Some(Action::Home);
@@ -616,6 +627,7 @@ impl LibraryView {
     // ---- Nav -----------------------------------------------------------
 
     fn nav(&mut self, ui: &mut egui::Ui, p: &egui::Painter, nav: Rect) {
+        p.rect_filled(nav, 0.0, theme::panel());
         p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(0.5, theme::line()));
         let np = ui.painter_at(nav);
         let mut y = nav.top() + 12.0;
@@ -1387,11 +1399,11 @@ fn draw_card(
             p.text(thumb.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), theme::text_3());
         }
     }
-    p.rect_stroke(thumb, 10.0, Stroke::new(1.0, if hovered { ACCENT } else { theme::line() }), StrokeKind::Inside);
+    p.rect_stroke(thumb, 12.0, Stroke::new(if hovered { 1.5 } else { 0.5 }, if hovered { ACCENT } else { theme::line() }), StrokeKind::Inside);
     if hovered {
-        p.rect_filled(thumb, 10.0, Color32::from_black_alpha(72));
-        p.circle_filled(thumb.center(), 18.0, ACCENT);
-        icons::draw(p, Icon::Play, thumb.center() + vec2(1.0, 0.0), 17.0, Color32::from_rgb(0x05, 0x07, 0x0B));
+        p.rect_filled(thumb, 12.0, Color32::from_black_alpha(64));
+        p.circle_filled(thumb.center(), 18.0, Color32::from_white_alpha(232));
+        icons::draw(p, Icon::Play, thumb.center() + vec2(1.0, 0.0), 16.5, Color32::from_rgb(0x16, 0x16, 0x18));
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
@@ -1416,7 +1428,8 @@ fn draw_card(
         let sr = ui.interact(star, ui.scope_id().with(("star", v.id)), Sense::click());
         p.circle_filled(star.center(), 13.0, theme::scrim(if sr.hovered() { 230 } else { 170 }));
         let icon = if fav { Icon::StarFilled } else { Icon::Star };
-        icons::draw(p, icon, star.center(), 14.0, if fav || sr.hovered() { ACCENT } else { TEXT });
+        let gold = Color32::from_rgb(0xFF, 0xD6, 0x0A);
+        icons::draw(p, icon, star.center(), 14.0, if fav { gold } else if sr.hovered() { Color32::WHITE } else { TEXT });
         sr.clone().on_hover_text(if fav { tr("Favorited · click to manage") } else { tr("Favorite") });
         if sr.clicked() {
             ev = Some(CardEvent::Favorite(v.id, pos2(star.right() - 190.0, star.bottom() + 6.0)));
@@ -1434,8 +1447,8 @@ fn draw_card(
     }
     if let Some(f) = progress.filter(|_| !finished) {
         let y = thumb.bottom() - 1.5;
-        p.line_segment([pos2(thumb.left(), y), pos2(thumb.right(), y)], Stroke::new(3.0, Color32::from_white_alpha(50)));
-        p.line_segment([pos2(thumb.left(), y), pos2(thumb.left() + f * thumb.width(), y)], Stroke::new(3.0, ACCENT));
+        p.line_segment([pos2(thumb.left(), y), pos2(thumb.right(), y)], Stroke::new(3.0, Color32::from_white_alpha(55)));
+        p.line_segment([pos2(thumb.left(), y), pos2(thumb.left() + f * thumb.width(), y)], Stroke::new(3.0, Color32::WHITE));
     }
 
     // Title + plays.
@@ -1604,10 +1617,9 @@ fn resolution_label(w: i64, h: i64) -> String {
 /// What a library with no folders shows: how to start one.
 fn empty_library(ui: &mut egui::Ui, p: &egui::Painter, content: Rect) -> Action {
     let c = content.center() - vec2(0.0, 30.0);
-    let card = Rect::from_center_size(c - vec2(0.0, 10.0), vec2(380.0f32.min(content.width() - 40.0), 190.0));
-    p.rect_filled(card, 16.0, theme::panel());
-    p.rect_stroke(card, 16.0, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
-    icons::corner_brackets(p, card.shrink(10.0), 10.0, Stroke::new(1.5, theme::accent_alpha(190)));
+    let card = Rect::from_center_size(c - vec2(0.0, 10.0), vec2(420.0f32.min(content.width() - 40.0), 192.0));
+    p.rect_filled(card, 18.0, theme::panel());
+    p.rect_stroke(card, 18.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
     icons::draw(p, Icon::Folder, pos2(card.center().x, card.top() + 44.0), 26.0, ACCENT);
     p.text(pos2(card.center().x, card.top() + 84.0), Align2::CENTER_CENTER, tr("Build your library"), FontId::proportional(15.0), theme::text());
     p.text(
@@ -1687,12 +1699,13 @@ fn nav_item_indented(
     on: bool,
     indent: f32,
 ) -> bool {
-    let resp = ui.interact(r, ui.scope_id().with(id), Sense::click());
+    let pill = Rect::from_min_max(pos2(r.left() + 8.0, r.top() + 1.0), pos2(r.right() - 8.0, r.bottom() - 1.0));
+    let resp = ui.interact(pill, ui.scope_id().with(id), Sense::click());
     if on {
-        p.rect_filled(r, 0.0, theme::accent_alpha(14));
-        p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0, ACCENT));
+        let active_bg = if theme::is_light() { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(26) };
+        p.rect_filled(pill, 8.0, active_bg);
     } else if resp.hovered() {
-        p.rect_filled(r, 0.0, theme::tint(6));
+        p.rect_filled(pill, 8.0, theme::tint(10));
     }
     let text = elide(p, label, FontId::proportional(13.0), r.width() - 70.0 - indent);
     p.text(pos2(r.left() + 18.0 + indent, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.0), if on || resp.hovered() { theme::text() } else { theme::text_2() });

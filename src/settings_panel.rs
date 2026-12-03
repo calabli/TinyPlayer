@@ -4,6 +4,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKin
 
 use crate::audio_output::DeviceRow;
 use crate::history::{ResumeMode, Settings};
+use crate::icons::{self, Icon};
 use crate::i18n::{tf, tr};
 use crate::playlist::LoopMode;
 use crate::theme::{self, ACCENT};
@@ -74,36 +75,40 @@ pub fn show(
         out.close = true;
     }
 
-    p.rect_filled(panel, 16.0, theme::panel());
-    p.rect_stroke(panel, 16.0, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
+    p.rect_filled(panel, 18.0, theme::bg());
+    p.rect_stroke(panel, 18.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
 
-    // ---- Nav ----
+    // ---- macOS System Settings Sidebar ----
     let nav = Rect::from_min_size(panel.min, vec2(NAV_W, panel.height()));
-    p.rect_filled(nav, egui::CornerRadius { nw: 16, sw: 16, ne: 0, se: 0 }, theme::surface());
-    p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(1.0, theme::line()));
-    p.text(nav.min + vec2(16.0, 24.0), Align2::LEFT_CENTER, "SETTINGS", FontId::monospace(10.0), ACCENT);
+    p.rect_filled(nav, egui::CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }, theme::panel());
+    p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(0.5, theme::line()));
+    p.text(nav.min + vec2(16.0, 24.0), Align2::LEFT_CENTER, "Settings", FontId::proportional(12.0), theme::text_3());
     let pages = [
-        (Page::Playback, tr("Play")),
-        (Page::Audio, tr("Audio")),
-        (Page::Video, tr("Video")),
-        (Page::Subtitles, tr("Subtitles")),
-        (Page::Interface, tr("Interface")),
-        (Page::Library, tr("Library")),
-        (Page::History, tr("History")),
-        (Page::Shortcuts, tr("Shortcuts")),
+        (Page::Playback, tr("Play"), Color32::from_rgb(0x0A, 0x84, 0xFF), Icon::Play),
+        (Page::Audio, tr("Audio"), Color32::from_rgb(0xFF, 0x37, 0x5F), Icon::Volume),
+        (Page::Video, tr("Video"), Color32::from_rgb(0x5E, 0x5C, 0xE6), Icon::Fullscreen),
+        (Page::Subtitles, tr("Subtitles"), Color32::from_rgb(0xFF, 0x9F, 0x0A), Icon::List),
+        (Page::Interface, tr("Interface"), Color32::from_rgb(0x64, 0xD2, 0xFF), Icon::Settings),
+        (Page::Library, tr("Library"), Color32::from_rgb(0xBF, 0x5A, 0xF2), Icon::Folder),
+        (Page::History, tr("History"), Color32::from_rgb(0x30, 0xD1, 0x58), Icon::Repeat),
+        (Page::Shortcuts, tr("Shortcuts"), Color32::from_rgb(0x8E, 0x8E, 0x93), Icon::StarFilled),
     ];
-    for (i, (page, name)) in pages.into_iter().enumerate() {
+    let mut page_title = tr("Play");
+    for (i, (page, name, dot, icon)) in pages.into_iter().enumerate() {
         let item = Rect::from_min_size(nav.min + vec2(8.0, 44.0 + 34.0 * i as f32), vec2(NAV_W - 16.0, 30.0));
         let resp = ui.interact(item, ui.scope_id().with(("settings_nav", i)), Sense::click());
         let on = st.page == page;
         if on {
-            p.rect_filled(item, 8.0, theme::accent_alpha(28));
-            p.rect_stroke(item, 8.0, theme::accent_stroke(105), StrokeKind::Inside);
+            page_title = name;
+            p.rect_filled(item, 9.0, ACCENT);
         } else if resp.hovered() {
-            p.rect_filled(item, 8.0, theme::tint(14));
+            p.rect_filled(item, 9.0, theme::tint(14));
         }
-        let c = if on { ACCENT } else if resp.hovered() { theme::text() } else { theme::text_2() };
-        p.text(item.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), c);
+        let badge = Rect::from_center_size(pos2(item.left() + 15.0, item.center().y), vec2(18.0, 18.0));
+        p.rect_filled(badge, 5.0, if on { Color32::from_white_alpha(64) } else { dot });
+        icons::draw(&p, icon, badge.center(), 10.0, Color32::WHITE);
+        let c = if on { Color32::WHITE } else if resp.hovered() { theme::text() } else { theme::text_2() };
+        p.text(item.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), c);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -111,6 +116,9 @@ pub fn show(
             st.page = page;
         }
     }
+
+    // Page title at top-left of right pane (macOS System Settings header)
+    p.text(pos2(nav.right() + 24.0, panel.top() + 24.0), Align2::LEFT_CENTER, page_title, FontId::proportional(16.0), theme::text());
 
     // Close button
     let close = Rect::from_center_size(pos2(panel.right() - 22.0, panel.top() + 22.0), vec2(26.0, 26.0));
@@ -160,8 +168,24 @@ pub fn show(
             .show(ui, |ui| {
                 let (canvas, _) = ui.allocate_exact_size(vec2(body.width(), content_h), Sense::hover());
                 let p = ui.painter().clone();
-                let left = canvas.left() + 24.0;
-                let right = canvas.right() - 24.0;
+                let card_left = canvas.left() + 20.0;
+                let card_right = canvas.right() - 20.0;
+                // Apple Inset Grouped Card backdrop for row-based pages.
+                let group_rows = match st.page {
+                    Page::Playback => 3,
+                    Page::Video | Page::Library => 2,
+                    Page::Subtitles => 4,
+                    Page::Interface => 7,
+                    Page::History => 6,
+                    _ => 0,
+                };
+                if group_rows > 0 {
+                    let card = Rect::from_min_max(pos2(card_left, canvas.top()), pos2(card_right, canvas.top() + ROW_H * group_rows as f32));
+                    p.rect_filled(card, 12.0, theme::panel());
+                    p.rect_stroke(card, 12.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
+                }
+                let left = card_left + 16.0;
+                let right = card_right - 16.0;
                 let mut y = canvas.top();
                 let row = |y: f32| Rect::from_min_max(pos2(left, y), pos2(right, y + ROW_H));
                 let label = |r: Rect, title: &str, desc: &str, enabled: bool| draw_row_label(&p, r, title, desc, enabled);
@@ -579,23 +603,23 @@ fn text_link(ui: &mut egui::Ui, p: &egui::Painter, right_center: egui::Pos2, id:
     LinkResp { clicked: resp.clicked(), left: rect.left() }
 }
 
-/// Toggle switch at the right edge of `row`. Returns true when clicked.
+/// Apple-style toggle switch at the right edge of `row`. Returns true when clicked.
 fn toggle(ui: &mut egui::Ui, p: &egui::Painter, row: Rect, id: &str, on: bool, enabled: bool) -> bool {
-    let rect = Rect::from_center_size(pos2(row.right() - 19.0, row.center().y), vec2(38.0, 20.0));
+    let rect = Rect::from_center_size(pos2(row.right() - 19.0, row.center().y), vec2(38.0, 22.0));
     let resp = ui.interact(rect.expand(6.0), ui.scope_id().with(id), Sense::click());
     let t = ui.ctx().animate_bool_with_time(ui.scope_id().with(id).with("anim"), on, 0.12);
     let a = if enabled { 1.0 } else { 0.35 };
-    let track = theme::line().lerp_to_gamma(ACCENT, t);
-    p.rect_filled(rect, 10.0, track.gamma_multiply(a));
-    let knob_x = rect.left() + 10.0 + t * (rect.width() - 20.0);
-    p.circle_filled(pos2(knob_x, rect.center().y), 7.0, Color32::WHITE.gamma_multiply(a));
+    let track = theme::line().lerp_to_gamma(theme::switch_on(), t);
+    p.rect_filled(rect, 11.0, track.gamma_multiply(a));
+    let knob_x = rect.left() + 11.0 + t * (rect.width() - 22.0);
+    p.circle_filled(pos2(knob_x, rect.center().y), 8.5, Color32::WHITE.gamma_multiply(a));
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     enabled && resp.clicked()
 }
 
-/// Segmented pill track at the right edge of `row`. Returns the clicked index.
+/// Native macOS segmented control at the right edge of `row`. Returns the clicked index.
 fn segment(
     ui: &mut egui::Ui,
     p: &egui::Painter,
@@ -614,7 +638,7 @@ fn segment(
     let track = Rect::from_min_size(pos2(row.right() - total, row.center().y - 14.0), vec2(total, 28.0));
     let a = if enabled { 1.0 } else { 0.35 };
     p.rect_filled(track, 9.0, theme::surface().gamma_multiply(a));
-    p.rect_stroke(track, 9.0, Stroke::new(1.0, theme::line().gamma_multiply(a)), StrokeKind::Inside);
+    p.rect_stroke(track, 9.0, Stroke::new(0.5, theme::line().gamma_multiply(a)), StrokeKind::Inside);
 
     let mut x = track.left() + 3.0;
     let mut clicked = None;
@@ -623,12 +647,13 @@ fn segment(
         let resp = ui.interact(rect, ui.scope_id().with(id).with(i), Sense::click());
         let on = i == selected;
         if on {
-            p.rect_filled(rect, 7.0, theme::accent_alpha(34).gamma_multiply(a));
-            p.rect_stroke(rect, 7.0, Stroke::new(1.0, theme::accent_alpha(110).gamma_multiply(a)), StrokeKind::Inside);
+            let active_bg = if theme::is_light() { Color32::WHITE } else { Color32::from_white_alpha(44) };
+            p.rect_filled(rect, 7.0, active_bg.gamma_multiply(a));
+            p.rect_stroke(rect, 7.0, Stroke::new(0.5, theme::line().gamma_multiply(a)), StrokeKind::Inside);
         } else if enabled && resp.hovered() {
             p.rect_filled(rect, 7.0, theme::tint(14));
         }
-        let color = if on { ACCENT } else if enabled && resp.hovered() { theme::text() } else { theme::text_2() };
+        let color = if on || (enabled && resp.hovered()) { theme::text() } else { theme::text_2() };
         p.text(rect.center(), Align2::CENTER_CENTER, *label, font.clone(), color.gamma_multiply(a));
         if enabled && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

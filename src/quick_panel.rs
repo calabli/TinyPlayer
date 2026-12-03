@@ -22,19 +22,19 @@ const H: f32 = 408.0;
 const NAV_W: f32 = 118.0;
 
 fn nav_bg() -> Color32 {
-    Color32::from_rgba_unmultiplied(6, 9, 15, 232)
+    Color32::from_rgba_unmultiplied(22, 22, 24, 234)
 }
 
 fn body_bg() -> Color32 {
-    theme::glass(242)
+    theme::glass(230)
 }
 
 fn chip_bg() -> Color32 {
-    Color32::from_white_alpha(14)
+    Color32::from_white_alpha(16)
 }
 
 fn border() -> Color32 {
-    Color32::from_white_alpha(30)
+    Color32::from_white_alpha(32)
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -135,11 +135,11 @@ impl QuickPanel {
         let _blocker = ui.interact(panel, ui.scope_id().with("qp_blocker"), Sense::click_and_drag());
 
         let p = ui.painter_at(panel.expand(2.0));
-        p.rect_filled(panel, 14.0, body_bg());
+        p.rect_filled(panel, 18.0, body_bg());
         let nav = Rect::from_min_size(panel.min, vec2(NAV_W, panel.height()));
-        p.rect_filled(nav, egui::CornerRadius { nw: 14, sw: 14, ne: 0, se: 0 }, nav_bg());
-        p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(1.0, Color32::from_white_alpha(18)));
-        p.rect_stroke(panel, 14.0, theme::glass_stroke(), StrokeKind::Inside);
+        p.rect_filled(nav, egui::CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }, nav_bg());
+        p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(0.5, Color32::from_white_alpha(22)));
+        p.rect_stroke(panel, 18.0, theme::glass_stroke(), StrokeKind::Inside);
 
         // Nav
         let items = [(Page::Subtitles, tr("Subtitles")), (Page::SubStyle, tr("Styling")), (Page::Audio, tr("Audio")), (Page::Equalizer, tr("EQ")), (Page::Video, tr("Video")), (Page::Enhance, tr("Enhance")), (Page::Color, tr("Color")), (Page::Vr, tr("VR panorama")), (Page::Timer, tr("Timer"))];
@@ -151,11 +151,9 @@ impl QuickPanel {
             let resp = ui.interact(r, ui.scope_id().with(("qp_nav", i)), Sense::click());
             let on = self.page == page;
             if on {
-                p.rect_filled(r, 8.0, theme::accent_alpha(34));
-                p.rect_stroke(r, 8.0, theme::accent_stroke(115), StrokeKind::Inside);
-                p.circle_filled(pos2(r.right() - 10.0, r.center().y), 2.5, ACCENT);
+                p.rect_filled(r, 10.0, Color32::from_white_alpha(34));
             } else if resp.hovered() {
-                p.rect_filled(r, 8.0, Color32::from_white_alpha(12));
+                p.rect_filled(r, 10.0, Color32::from_white_alpha(14));
             }
             p.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), if on { Color32::WHITE } else if resp.hovered() { TEXT } else { TEXT_2 });
             if resp.clicked() {
@@ -584,19 +582,28 @@ impl Cursor<'_> {
         self.radios(id, &labels).map(|i| opts[i].1)
     }
 
-    /// Pill chips in a fixed number of columns.
+    /// macOS Control Center segmented grid inside a dark inset track.
     fn radios_cols(&mut self, id: &str, opts: &[(&str, bool)], cols: usize) -> Option<usize> {
-        let gap = 6.0;
-        let col_w = (self.body.width() - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
+        let rows = opts.len().div_ceil(cols);
+        let pad = 3.0;
+        let gap = 4.0;
+        let cell_h = 24.0;
+        let track_h = pad * 2.0 + rows as f32 * cell_h + (rows.saturating_sub(1) as f32) * gap;
+        let track = Rect::from_min_size(pos2(self.body.left(), self.y), vec2(self.body.width(), track_h));
+        self.p.rect_filled(track, 10.0, Color32::from_black_alpha(76));
+        self.p.rect_stroke(track, 10.0, Stroke::new(0.5, Color32::from_white_alpha(22)), StrokeKind::Inside);
+
+        let inner_w = track.width() - pad * 2.0;
+        let col_w = (inner_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
         let mut clicked = None;
         for (i, (label, on)) in opts.iter().enumerate() {
-            let x = self.body.left() + (i % cols) as f32 * (col_w + gap);
-            let y = self.y + (i / cols) as f32 * 30.0;
-            if self.pill_chip((id, i), Rect::from_min_size(pos2(x, y), vec2(col_w, 24.0)), label, *on) {
+            let x = track.left() + pad + (i % cols) as f32 * (col_w + gap);
+            let y = track.top() + pad + (i / cols) as f32 * (cell_h + gap);
+            if self.pill_chip((id, i), Rect::from_min_size(pos2(x, y), vec2(col_w, cell_h)), label, *on) {
                 clicked = Some(i);
             }
         }
-        self.y += opts.len().div_ceil(cols) as f32 * 30.0 + 2.0;
+        self.y += track_h + 6.0;
         clicked
     }
 
@@ -604,13 +611,13 @@ impl Cursor<'_> {
         let resp = self.ui.interact(r, self.ui.scope_id().with(id), Sense::click());
         let hot = resp.hovered();
         if on {
-            self.p.rect_filled(r, 7.0, theme::accent_alpha(36));
-            self.p.rect_stroke(r, 7.0, theme::accent_stroke(130), StrokeKind::Inside);
+            self.p.rect_filled(r, 8.0, Color32::from_white_alpha(48));
+            self.p.rect_stroke(r, 8.0, Stroke::new(0.5, Color32::from_white_alpha(64)), StrokeKind::Inside);
         } else {
-            self.p.rect_filled(r, 7.0, if hot { Color32::from_white_alpha(24) } else { chip_bg() });
-            self.p.rect_stroke(r, 7.0, Stroke::new(1.0, if hot { border() } else { Color32::from_white_alpha(18) }), StrokeKind::Inside);
+            self.p.rect_filled(r, 8.0, if hot { Color32::from_white_alpha(26) } else { chip_bg() });
+            self.p.rect_stroke(r, 8.0, Stroke::new(0.5, if hot { border() } else { Color32::from_white_alpha(16) }), StrokeKind::Inside);
         }
-        let c = if on { ACCENT } else if hot { TEXT } else { TEXT_2 };
+        let c = if on { Color32::WHITE } else if hot { TEXT } else { TEXT_2 };
         self.p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), c);
         hover_hand(&self.ctx, &resp);
         resp.clicked()
@@ -642,19 +649,21 @@ impl Cursor<'_> {
         clicked
     }
 
-    /// "label  [toggle] on/off". Returns true when clicked.
+    /// macOS Control Center inset row: label on left, right-aligned Apple Green switch.
     fn toggle_row(&mut self, id: &str, label: &str, on: bool) -> bool {
-        let cy = self.y + 12.0;
-        self.p.text(pos2(self.body.left(), cy), Align2::LEFT_CENTER, label, FontId::proportional(13.0), TEXT);
-        let r = Rect::from_center_size(pos2(self.body.left() + 116.0, cy), vec2(38.0, 20.0));
+        let row = Rect::from_min_size(pos2(self.body.left(), self.y), vec2(self.body.width(), 32.0));
+        self.p.rect_filled(row, 10.0, Color32::from_white_alpha(14));
+        self.p.rect_stroke(row, 10.0, Stroke::new(0.5, Color32::from_white_alpha(20)), StrokeKind::Inside);
+        let cy = row.center().y;
+        self.p.text(pos2(row.left() + 12.0, cy), Align2::LEFT_CENTER, label, FontId::proportional(12.5), TEXT);
+        let r = Rect::from_center_size(pos2(row.right() - 28.0, cy), vec2(38.0, 22.0));
         let resp = self.ui.interact(r.expand(4.0), self.ui.scope_id().with(id), Sense::click());
         let t = self.ctx.animate_bool_with_time(self.ui.scope_id().with((id, "anim")), on, 0.12);
-        let track = Color32::from_white_alpha(36).lerp_to_gamma(ACCENT, t);
-        self.p.rect_filled(r, 10.0, track);
-        self.p.circle_filled(pos2(r.left() + 10.0 + t * (r.width() - 20.0), cy), 7.0, Color32::WHITE);
-        self.p.text(pos2(r.right() + 10.0, cy), Align2::LEFT_CENTER, if on { tr("On") } else { tr("Off|short") }, FontId::proportional(12.5), if on { ACCENT } else { TEXT_2 });
+        let track = Color32::from_white_alpha(40).lerp_to_gamma(Color32::from_rgb(0x30, 0xD1, 0x58), t);
+        self.p.rect_filled(r, 11.0, track);
+        self.p.circle_filled(pos2(r.left() + 11.0 + t * (r.width() - 22.0), cy), 8.5, Color32::WHITE);
         hover_hand(&self.ctx, &resp);
-        self.y += 26.0;
+        self.y += 38.0;
         resp.clicked()
     }
 
@@ -702,17 +711,14 @@ impl Cursor<'_> {
         let f = (value + 100) as f32 / 200.0;
         let mid = track.center().x;
         let kx = track.left() + f * track.width();
-        self.p.rect_filled(Rect::from_min_max(pos2(track.left(), cy - 1.75), pos2(track.right(), cy + 1.75)), 1.75, Color32::from_white_alpha(32));
+        self.p.rect_filled(Rect::from_min_max(pos2(track.left(), cy - 2.0), pos2(track.right(), cy + 2.0)), 2.0, Color32::from_white_alpha(38));
         if (kx - mid).abs() > 0.5 {
-            self.p.rect_filled(Rect::from_min_max(pos2(mid.min(kx), cy - 1.75), pos2(mid.max(kx), cy + 1.75)), 1.75, ACCENT);
+            self.p.rect_filled(Rect::from_min_max(pos2(mid.min(kx), cy - 2.0), pos2(mid.max(kx), cy + 2.0)), 2.0, Color32::from_white_alpha(220));
         }
-        self.p.line_segment([pos2(mid, cy - 5.0), pos2(mid, cy + 5.0)], Stroke::new(1.0, Color32::from_white_alpha(60)));
-        if resp.hovered() || resp.dragged() {
-            self.p.circle_filled(pos2(kx, cy), 9.0, theme::accent_alpha(48));
-        }
-        self.p.circle_filled(pos2(kx, cy), 5.5, Color32::WHITE);
-        self.p.circle_stroke(pos2(kx, cy), 5.5, Stroke::new(1.8, ACCENT));
-        self.p.text(pos2(self.body.right(), cy), Align2::RIGHT_CENTER, text, FontId::monospace(11.5), if value != 0 { ACCENT } else { TEXT_2 });
+        self.p.line_segment([pos2(mid, cy - 5.0), pos2(mid, cy + 5.0)], Stroke::new(1.0, Color32::from_white_alpha(64)));
+        self.p.circle_filled(pos2(kx, cy), 6.5, Color32::WHITE);
+        self.p.circle_stroke(pos2(kx, cy), 6.5, Stroke::new(0.5, Color32::from_black_alpha(90)));
+        self.p.text(pos2(self.body.right(), cy), Align2::RIGHT_CENTER, text, FontId::monospace(11.5), if value != 0 { TEXT } else { TEXT_2 });
         hover_hand(&self.ctx, &resp);
         self.y += 26.0;
         if let Some(pos) = resp.interact_pointer_pos()

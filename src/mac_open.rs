@@ -20,15 +20,21 @@ pub fn set_wake(ctx: egui::Context) {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::install;
+pub use imp::{install, set_titlebar_alpha, set_window_dark};
 
 #[cfg(not(target_os = "macos"))]
 pub fn install() {}
 
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_dark(_dark: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_titlebar_alpha(_alpha: f32, _playing: bool) {}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::rc::Retained;
-    use objc2::runtime::NSObject;
+    use objc2::runtime::{AnyClass, AnyObject, NSObject};
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter, NSString};
 
@@ -105,6 +111,116 @@ mod imp {
             );
         }
         std::mem::forget(handler);
+    }
+
+    /// Forces macOS windows to render a QuickTime-style dark graphite (or light)
+    /// titlebar, even when macOS itself is in Light Mode.
+    pub fn set_window_dark(dark: bool) {
+        let Some(_) = MainThreadMarker::new() else { return };
+        let Some(ns_app_cls) = AnyClass::get(c"NSApplication") else { return };
+        let Some(ns_appearance_cls) = AnyClass::get(c"NSAppearance") else { return };
+        let Some(ns_color_cls) = AnyClass::get(c"NSColor") else { return };
+        let name = NSString::from_str(if dark {
+            "NSAppearanceNameDarkAqua"
+        } else {
+            "NSAppearanceNameAqua"
+        });
+        // SAFETY: called on main thread with standard AppKit selectors.
+        unsafe {
+            let app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+            if app.is_null() {
+                return;
+            }
+            let appearance: *mut AnyObject = msg_send![ns_appearance_cls, appearanceNamed: &*name];
+            if !appearance.is_null() {
+                let _: () = msg_send![app, setAppearance: appearance];
+            }
+            let (r, g, b): (f64, f64, f64) = if dark {
+                (0x16 as f64 / 255.0, 0x16 as f64 / 255.0, 0x18 as f64 / 255.0)
+            } else {
+                (0xF5 as f64 / 255.0, 0xF5 as f64 / 255.0, 0xF7 as f64 / 255.0)
+            };
+            let bg: *mut AnyObject = msg_send![
+                ns_color_cls,
+                colorWithSRGBRed: r,
+                green: g,
+                blue: b,
+                alpha: 1.0f64
+            ];
+            let windows: *mut AnyObject = msg_send![app, windows];
+            if windows.is_null() {
+                return;
+            }
+            let count: usize = msg_send![windows, count];
+            for i in 0..count {
+                let win: *mut AnyObject = msg_send![windows, objectAtIndex: i];
+                if win.is_null() {
+                    continue;
+                }
+                if !appearance.is_null() {
+                    let _: () = msg_send![win, setAppearance: appearance];
+                }
+                let _: () = msg_send![win, setTitlebarAppearsTransparent: true];
+                if !bg.is_null() {
+                    let _: () = msg_send![win, setBackgroundColor: bg];
+                }
+            }
+        }
+    }
+
+    /// Smoothly fades the native macOS titlebar (traffic lights + title) in or
+    /// out during playback, matching QuickTime Player without resizing the window.
+    pub fn set_titlebar_alpha(alpha: f32, playing: bool) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+
+        let a = alpha.clamp(0.0, 1.0);
+        let key = ((a * 100.0).round() as u32) | (u32::from(playing) << 16);
+        if LAST.swap(key, Ordering::Relaxed) == key {
+            return;
+        }
+        let Some(_) = MainThreadMarker::new() else { return };
+        let Some(ns_app_cls) = AnyClass::get(c"NSApplication") else { return };
+        let Some(ns_color_cls) = AnyClass::get(c"NSColor") else { return };
+        // SAFETY: called on main thread with standard AppKit selectors.
+        unsafe {
+            let app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+            if app.is_null() {
+                return;
+            }
+            let windows: *mut AnyObject = msg_send![app, windows];
+            if windows.is_null() {
+                return;
+            }
+            let bg: *mut AnyObject = if playing {
+                let c = (0x16 as f64 / 255.0) * f64::from(a);
+                let b = (0x18 as f64 / 255.0) * f64::from(a);
+                msg_send![ns_color_cls, colorWithSRGBRed: c, green: c, blue: b, alpha: 1.0f64]
+            } else {
+                std::ptr::null_mut()
+            };
+            let count: usize = msg_send![windows, count];
+            for i in 0..count {
+                let win: *mut AnyObject = msg_send![windows, objectAtIndex: i];
+                if win.is_null() {
+                    continue;
+                }
+                // NSWindowCloseButton == 0; its superview is NSTitlebarView,
+                // whose superview is NSTitlebarContainerView.
+                let close_btn: *mut AnyObject = msg_send![win, standardWindowButton: 0usize];
+                if !close_btn.is_null() {
+                    let tb_view: *mut AnyObject = msg_send![close_btn, superview];
+                    if !tb_view.is_null() {
+                        let container: *mut AnyObject = msg_send![tb_view, superview];
+                        let target = if !container.is_null() { container } else { tb_view };
+                        let _: () = msg_send![target, setAlphaValue: f64::from(a)];
+                    }
+                }
+                if !bg.is_null() {
+                    let _: () = msg_send![win, setBackgroundColor: bg];
+                }
+            }
+        }
     }
 }
 

@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.33
+
+- Apple macOS-inspired UI overhaul: refined dark graphite and light ceramic palettes with Apple Blue accents and Apple Green switches, Liquid Glass floating playback dock, and crisp monochrome transport controls
+- Native window titlebar now automatically matches dark mode during playback on macOS and Windows, shows the playing video's title without duplicating it in the overlay while windowed, and smoothly auto-hides when idle in playback and multi-view modes
+- Upgraded the welcome page with Apple TV-style Continue Watching cards, and unified the quick panel, settings modal, media library, and multi-view bar with inset grouped cards, native segmented controls, and Finder-style rounded sidebar items
+
 ## 0.1.32
 
 - The seek bar now spans the full width of the player for more precise scrubbing; the bottom control bar scales with the window and displays the current and total time on its left

@@ -243,7 +243,7 @@ Auto	自动
 This video is HDR	当前视频是 HDR
 Not an HDR video, so this has no effect	当前视频不是 HDR，此项不起作用
 Interpolate	插帧
-On	开
+Marks	书签
 Off|short	关
 {} s	{} 秒
 Reset	重置

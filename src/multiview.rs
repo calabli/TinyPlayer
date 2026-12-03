@@ -1007,8 +1007,9 @@ impl MultiView {
         if !show_bar || r.height() < MINI_H + HEADER_H {
             return;
         }
-        let bar = Rect::from_min_max(pos2(r.left(), r.bottom() - MINI_H), r.max);
-        p.rect_filled(bar, 0.0, theme::glass(210));
+        let bar = Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - MINI_H - 6.0), pos2(r.right() - 8.0, r.bottom() - 6.0));
+        p.rect_filled(bar, 12.0, theme::glass(206));
+        p.rect_stroke(bar, 12.0, theme::glass_stroke(), StrokeKind::Inside);
         let cy = bar.center().y;
         let mut x = bar.left() + 6.0;
         // Play / pause
@@ -1221,17 +1222,17 @@ impl MultiView {
             out.back = true;
         }
 
-        // Presets or one-click restore pill when a single screen is maximized
-        let mut x = back.right() + 16.0;
+        // Presets or solid Apple Blue one-click restore pill when a single screen is maximized
+        let mut x = back.right() + 12.0;
         if self.maximized.is_some() {
             let label = tr("Back to multi-view");
-            let tw = p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), ACCENT).size().x;
+            let tw = p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::WHITE).size().x;
             let pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(tw + 32.0, 24.0));
             let resp = ui.interact(pill, ui.scope_id().with("mv_restore_pill"), Sense::click());
-            p.rect_filled(pill, 12.0, theme::accent_alpha(if resp.hovered() { 58 } else { 36 }));
-            p.rect_stroke(pill, 12.0, theme::accent_stroke(140), StrokeKind::Inside);
-            draw_max_icon(p, pos2(pill.left() + 14.0, cy), true, ACCENT);
-            p.text(pos2(pill.left() + 25.0, cy), Align2::LEFT_CENTER, label, FontId::proportional(12.0), ACCENT);
+            let bg = if resp.hovered() { ACCENT.lerp_to_gamma(Color32::WHITE, 0.14) } else { ACCENT };
+            p.rect_filled(pill, 12.0, bg);
+            draw_max_icon(p, pos2(pill.left() + 14.0, cy), true, Color32::WHITE);
+            p.text(pos2(pill.left() + 25.0, cy), Align2::LEFT_CENTER, label, FontId::proportional(12.0), Color32::WHITE);
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1240,23 +1241,29 @@ impl MultiView {
             }
             x = pill.right() + 10.0;
         } else {
-            p.text(pos2(x, cy), Align2::LEFT_CENTER, tr("Preset"), FontId::proportional(11.0), theme::text_3());
-            x += 30.0;
-            for preset in Preset::ALL {
-                let label = preset.label();
-                let w = p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), TEXT).size().x + 16.0;
-                let r = Rect::from_min_size(pos2(x, cy - 12.0), vec2(w, 24.0));
+            let widths: Vec<f32> = Preset::ALL
+                .iter()
+                .map(|pr| p.layout_no_wrap(pr.label().to_string(), FontId::proportional(12.0), TEXT).size().x + 16.0)
+                .collect();
+            let seg_w: f32 = widths.iter().sum::<f32>() + 2.0 * (Preset::ALL.len().saturating_sub(1) as f32) + 6.0;
+            let seg = Rect::from_min_size(pos2(x, cy - 13.0), vec2(seg_w, 26.0));
+            p.rect_filled(seg, 8.0, theme::surface());
+            p.rect_stroke(seg, 8.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
+            let mut sx = seg.left() + 3.0;
+            for (preset, w) in Preset::ALL.into_iter().zip(widths) {
+                let r = Rect::from_min_size(pos2(sx, seg.top() + 3.0), vec2(w, 20.0));
                 let resp = ui.interact(r, ui.scope_id().with(("mv_preset", preset as u8)), Sense::click());
                 if resp.hovered() {
-                    p.rect_filled(r, 12.0, theme::tint(18));
+                    p.rect_filled(r, 6.0, theme::tint(20));
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                 }
-                p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), if resp.hovered() { theme::text() } else { theme::text_2() });
+                p.text(r.center(), Align2::CENTER_CENTER, preset.label(), FontId::proportional(12.0), if resp.hovered() { theme::text() } else { theme::text_2() });
                 if resp.clicked() {
                     self.apply_preset(preset, main);
                 }
-                x = r.right() + 2.0;
+                sx = r.right() + 2.0;
             }
+            x = seg.right() + 8.0;
         }
 
         // Right side: multi-view switch, divider, link switch, count
@@ -1444,7 +1451,7 @@ pub fn switch(ui: &mut egui::Ui, right_center: Pos2, id: &str, on: bool, label: 
     let all = Rect::from_min_max(pos2(track.left() - lw - 8.0, track.top() - 4.0), pos2(track.right(), track.bottom() + 4.0));
     let resp = ui.interact(all, ui.scope_id().with(id), Sense::click());
     let a = |c: Color32| c.gamma_multiply(alpha);
-    p.rect_filled(track, 9.0, a(if on { ACCENT } else { Color32::from_gray(0x55) }));
+    p.rect_filled(track, 9.0, a(if on { theme::switch_on() } else { Color32::from_gray(0x55) }));
     let kx = if on { track.right() - 9.0 } else { track.left() + 9.0 };
     p.circle_filled(pos2(kx, track.center().y), 7.0, a(Color32::WHITE));
     p.text(pos2(track.left() - 8.0, track.center().y), Align2::RIGHT_CENTER, label, FontId::proportional(12.0), a(if resp.hovered() { ACCENT } else { text_color }));

@@ -336,6 +336,8 @@ impl App {
         if light != theme::is_light() {
             theme::set_light(ctx, light);
         }
+        let playing = self.multi.on || self.player.as_ref().is_some_and(|p| !p.state.idle);
+        theme::sync_window_theme(ctx, !light || playing);
     }
 
     fn auto_update_check(&mut self, ctx: &egui::Context, now: f64) {
@@ -1608,6 +1610,8 @@ impl eframe::App for App {
         if media != self.shown_title {
             // New media: show the controls briefly so the user sees what loaded.
             self.last_activity = ctx.input(|i| i.time);
+            let win_title = if media.is_empty() { "TinyPlayer".into() } else { media.clone() };
+            ctx.send_viewport_cmd(ViewportCommand::Title(win_title));
             self.shown_title = media;
         }
 
@@ -1742,7 +1746,15 @@ impl eframe::App for App {
             // Multi-view draws its own bar and per-slot controls.
             self.quick.close();
             self.sidebar_open = false;
+            let mv_idle_in = HIDE_AFTER - (now - self.last_activity);
+            let mv_show = mv_idle_in > 0.0 || pointer.is_some_and(|q| q.y < stage.top() + 50.0);
+            let mv_tb_alpha = ctx.animate_bool_with_time(ui.scope_id().with("mv_titlebar"), mv_show, 0.15);
+            crate::mac_open::set_titlebar_alpha(mv_tb_alpha, true);
+            if mv_idle_in > 0.0 {
+                ctx.request_repaint_after_secs(mv_idle_in as f32);
+            }
         } else if s.idle && self.show_library && !self.library_locked() && self.library.has_folders() {
+            crate::mac_open::set_titlebar_alpha(1.0, false);
             self.library.lockable = self.library_lock.is_some();
             match self.library.show(ui, stage) {
                 LibAction::Play(path) => self.pending_open.push(path),
@@ -1758,6 +1770,7 @@ impl eframe::App for App {
                 LibAction::None => {}
             }
         } else if s.idle {
+            crate::mac_open::set_titlebar_alpha(1.0, false);
             let hide = self.tracker.incognito || self.library_locked();
             let recent = if hide { &[][..] } else { &self.recent };
             match draw_empty_state(ui, stage, recent, self.library.has_folders()) {
@@ -1784,6 +1797,7 @@ impl eframe::App for App {
             };
             let top_alpha = ctx.animate_bool_with_time(ui.scope_id().with("top_chrome"), top, 0.15);
             let bottom_alpha = ctx.animate_bool_with_time(ui.scope_id().with("bottom_chrome"), bottom, 0.15);
+            crate::mac_open::set_titlebar_alpha(if self.settings_open { 1.0 } else { top_alpha }, true);
             // Lift subtitles above the control bar while it's showing.
             // sub-margin-y is in mpv's 720-line script units; 22 is mpv's default.
             let margin = if bottom { 22 + (BAR_H / stage.height().max(1.0) * 720.0).round() as i32 } else { 22 };
@@ -1822,7 +1836,8 @@ impl eframe::App for App {
                 let right_gap = stage.right() - sw_left + 18.0;
                 let local = crate::library_ui::is_local_file(&s.path);
                 let buttons = usize::from(self.current_fav.is_some()) + usize::from(local);
-                let title_right = draw_top_bar(&painter, stage, &s, plays, private, alpha, right_gap, buttons);
+                let show_title = frameless || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                let title_right = draw_top_bar(&painter, stage, &s, plays, private, alpha, right_gap, buttons, show_title);
                 if frameless {
                     window_controls_alpha = alpha;
                 }
@@ -2224,21 +2239,21 @@ impl App {
         let a = |c: Color32| c.gamma_multiply(alpha);
         let ctx = ui.ctx().clone();
 
-        // Smooth ambient vignette at bottom edge.
+        // Whisper-quiet ambient vignette at bottom edge.
         let vig = Rect::from_min_max(pos2(chrome.left(), chrome.bottom() - 116.0), chrome.max);
-        theme::vertical_gradient(&painter, vig, Color32::TRANSPARENT, theme::scrim((215.0 * alpha) as u8));
+        theme::vertical_gradient(&painter, vig, Color32::TRANSPARENT, theme::scrim((185.0 * alpha) as u8));
 
-        // Floating obsidian glass control bar spanning across the bottom.
-        let margin_x = if chrome.width() > 640.0 { 12.0 } else { 8.0 };
+        // Floating macOS Liquid Glass control dock spanning across the bottom.
+        let margin_x = if chrome.width() > 640.0 { 14.0 } else { 8.0 };
         let bar_w = (chrome.width() - margin_x * 2.0).max(260.0);
         let bar_h = 48.0;
         let bar = Rect::from_min_size(
             pos2(chrome.center().x - bar_w / 2.0, chrome.bottom() - bar_h - 10.0),
             vec2(bar_w, bar_h),
         );
-        let bar_radius = 14.0;
-        painter.rect_filled(bar, bar_radius, theme::glass((224.0 * alpha) as u8));
-        painter.rect_stroke(bar, bar_radius, Stroke::new(1.0, Color32::from_white_alpha((32.0 * alpha) as u8)), StrokeKind::Inside);
+        let bar_radius = 16.0;
+        painter.rect_filled(bar, bar_radius, theme::glass((204.0 * alpha) as u8));
+        painter.rect_stroke(bar, bar_radius, Stroke::new(0.5, Color32::from_white_alpha((44.0 * alpha) as u8)), StrokeKind::Inside);
 
         let mut osd: Option<String> = None;
         let mut want_prev = false;
@@ -2257,7 +2272,7 @@ impl App {
         if s.duration > 0.0 && track.width() > 12.0 {
             let tresp = ui.interact(track, ui.scope_id().with("track"), Sense::click_and_drag());
             let hot = tresp.hovered() || tresp.dragged();
-            let thick = if hot { 5.0 } else { 3.0 };
+            let thick = if hot { 6.0 } else { 3.5 };
             let at = |f: f64| track.left() + (f.clamp(0.0, 1.0) as f32) * track.width();
             let seg = |from: f32, to: f32, c: Color32| {
                 if to > from {
@@ -2266,13 +2281,9 @@ impl App {
                 }
             };
             let frac = cur / s.duration;
-            seg(track.left(), track.right(), Color32::from_white_alpha(40));
-            seg(track.left(), at(s.cached_until / s.duration), Color32::from_white_alpha(80));
-            if hot {
-                let glow = Rect::from_min_max(pos2(track.left(), line_y - 4.5), pos2(at(frac), line_y + 4.5));
-                painter.rect_filled(glow, 0.0, theme::accent_alpha((44.0 * alpha) as u8));
-            }
-            seg(track.left(), at(frac), ACCENT);
+            seg(track.left(), track.right(), Color32::from_white_alpha(62));
+            seg(track.left(), at(s.cached_until / s.duration), Color32::from_white_alpha(105));
+            seg(track.left(), at(frac), Color32::WHITE);
             if let Some(a_pos) = self.ab.a {
                 let ax = at(a_pos / s.duration);
                 if let Some(b_pos) = self.ab.b {
@@ -2339,14 +2350,14 @@ impl App {
             let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
             let hovered = enabled && resp.hovered();
             if hovered {
-                painter.circle_filled(center, 14.0, Color32::from_white_alpha((22.0 * alpha) as u8));
+                painter.circle_filled(center, 14.0, Color32::from_white_alpha((26.0 * alpha) as u8));
             }
             let color = if !enabled {
                 TEXT_3
             } else if hovered {
-                ACCENT
+                Color32::WHITE
             } else {
-                TEXT
+                Color32::from_white_alpha(210)
             };
             icons::draw(&painter, icon, center, size, a(color));
             if hovered {
@@ -2379,11 +2390,11 @@ impl App {
             let vresp = ui.interact(vol, ui.scope_id().with("vol"), Sense::click_and_drag());
             let vol_frac = if s.muted { 0.0 } else { (s.volume / 100.0).clamp(0.0, 1.0) as f32 };
             let vx = vol.left() + vol_frac * vol.width();
-            painter.rect_filled(Rect::from_min_max(pos2(vol.left(), cy - 1.5), pos2(vol.right(), cy + 1.5)), 1.5, a(Color32::from_white_alpha(42)));
+            painter.rect_filled(Rect::from_min_max(pos2(vol.left(), cy - 1.75), pos2(vol.right(), cy + 1.75)), 1.75, a(Color32::from_white_alpha(55)));
             if vx > vol.left() {
-                painter.rect_filled(Rect::from_min_max(pos2(vol.left(), cy - 1.5), pos2(vx, cy + 1.5)), 1.5, a(ACCENT));
+                painter.rect_filled(Rect::from_min_max(pos2(vol.left(), cy - 1.75), pos2(vx, cy + 1.75)), 1.75, a(Color32::WHITE));
             }
-            knob(&painter, pos2(vx, cy), if vresp.hovered() || vresp.dragged() { 5.0 } else { 4.2 }, alpha);
+            knob(&painter, pos2(vx, cy), if vresp.hovered() || vresp.dragged() { 5.5 } else { 4.5 }, alpha);
             if let Some(p) = vresp.interact_pointer_pos()
                 && (vresp.dragged() || vresp.clicked()) {
                     let v = ((p.x - vol.left()) / vol.width()).clamp(0.0, 1.0) as f64 * 100.0;
@@ -2398,23 +2409,23 @@ impl App {
             lx += 6.0;
         }
 
-        // Speed pill
+        // Speed pill (quiet frosted glass)
         let pill = Rect::from_min_size(pos2(lx, cy - 11.5), vec2(52.0, 23.0));
         let presp = ui.interact(pill, ui.scope_id().with("speed"), Sense::click()).on_hover_text(tr("Speed"));
         let speed_active = self.speed_menu || (s.speed - 1.0).abs() >= 0.01;
         painter.rect_filled(
             pill,
             11.5,
-            if speed_active { theme::accent_alpha((32.0 * alpha) as u8) } else { Color32::from_white_alpha((14.0 * alpha) as u8) },
+            Color32::from_white_alpha(((if speed_active { 42.0 } else if presp.hovered() { 26.0 } else { 14.0 }) * alpha) as u8),
         );
         painter.rect_stroke(
             pill,
             11.5,
-            Stroke::new(1.0, if presp.hovered() || speed_active { theme::accent_alpha((130.0 * alpha) as u8) } else { Color32::from_white_alpha((26.0 * alpha) as u8) }),
+            Stroke::new(0.5, Color32::from_white_alpha(((if speed_active || presp.hovered() { 58.0 } else { 26.0 }) * alpha) as u8)),
             StrokeKind::Inside,
         );
         let label = if (s.speed - 1.0).abs() < 0.01 { "1.0×".to_string() } else { fmt_speed(s.speed) };
-        painter.text(pill.center(), Align2::CENTER_CENTER, label, FontId::monospace(11.0), a(if presp.hovered() || speed_active { ACCENT } else { TEXT }));
+        painter.text(pill.center(), Align2::CENTER_CENTER, label, FontId::monospace(11.0), a(if presp.hovered() || speed_active { Color32::WHITE } else { TEXT }));
         if presp.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -2430,18 +2441,17 @@ impl App {
         if button(ui, pos2(cx - 38.0, cy), "prev", Icon::Prev, 15.0, self.playlist.has_prev()) {
             want_prev = true;
         }
-        // Accent circular Play / Pause hero button
-        let pp_rect = Rect::from_center_size(pos2(cx, cy), vec2(34.0, 34.0));
+        // QuickTime-style pure white Play / Pause transport icon
+        let pp_rect = Rect::from_center_size(pos2(cx, cy), vec2(36.0, 36.0));
         let pp_resp = ui.interact(pp_rect, ui.scope_id().with("pp"), Sense::click());
         let pp_hot = pp_resp.hovered();
         if pp_hot {
-            painter.circle_filled(pp_rect.center(), 19.0, theme::accent_alpha((44.0 * alpha) as u8));
+            painter.circle_filled(pp_rect.center(), 16.5, Color32::from_white_alpha((32.0 * alpha) as u8));
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
-        painter.circle_filled(pp_rect.center(), 15.5, a(ACCENT));
         let pp_icon = if s.paused || s.eof { Icon::Play } else { Icon::Pause };
         let icon_pos = if matches!(pp_icon, Icon::Play) { pp_rect.center() + vec2(1.0, 0.0) } else { pp_rect.center() };
-        icons::draw(&painter, pp_icon, icon_pos, 16.0, Color32::from_rgb(0x05, 0x07, 0x0B).gamma_multiply(alpha));
+        icons::draw(&painter, pp_icon, icon_pos, 20.0, Color32::WHITE.gamma_multiply(alpha));
         if pp_resp.clicked() {
             player.toggle_pause();
         }
@@ -2462,22 +2472,34 @@ impl App {
             }
             rx -= 34.0;
         }
-        // Quick panel button (highlighted when open)
+        // Quick panel button (macOS Control Center inverted white active pill)
         let qp_c = pos2(rx, cy);
         if self.quick.open {
-            painter.circle_filled(qp_c, 14.0, theme::accent_alpha((38.0 * alpha) as u8));
-            painter.circle_stroke(qp_c, 14.0, Stroke::new(1.0, theme::accent_alpha((120.0 * alpha) as u8)));
-        }
-        if button(ui, qp_c, "settings", Icon::Settings, 16.0, true) {
+            let qr = ui.interact(Rect::from_center_size(qp_c, vec2(30.0, 30.0)), ui.scope_id().with("settings"), Sense::click());
+            painter.circle_filled(qp_c, 14.0, Color32::WHITE.gamma_multiply(alpha));
+            icons::draw(&painter, Icon::Settings, qp_c, 15.5, Color32::from_rgb(0x16, 0x16, 0x18).gamma_multiply(alpha));
+            if qr.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if qr.clicked() {
+                open_settings = true;
+            }
+        } else if button(ui, qp_c, "settings", Icon::Settings, 16.0, true) {
             open_settings = true;
         }
         rx -= 34.0;
         let pl_c = pos2(rx, cy);
         if self.sidebar_open {
-            painter.circle_filled(pl_c, 14.0, theme::accent_alpha((38.0 * alpha) as u8));
-            painter.circle_stroke(pl_c, 14.0, Stroke::new(1.0, theme::accent_alpha((120.0 * alpha) as u8)));
-        }
-        if button(ui, pl_c, "playlist", Icon::List, 16.0, true) {
+            let pr = ui.interact(Rect::from_center_size(pl_c, vec2(30.0, 30.0)), ui.scope_id().with("playlist"), Sense::click());
+            painter.circle_filled(pl_c, 14.0, Color32::WHITE.gamma_multiply(alpha));
+            icons::draw(&painter, Icon::List, pl_c, 15.5, Color32::from_rgb(0x16, 0x16, 0x18).gamma_multiply(alpha));
+            if pr.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if pr.clicked() {
+                toggle_list = true;
+            }
+        } else if button(ui, pl_c, "playlist", Icon::List, 16.0, true) {
             toggle_list = true;
         }
         rx -= 44.0;
@@ -2607,9 +2629,9 @@ impl App {
 
         let resume_r = Rect::from_min_size(pos2(x, cy - 12.0), vec2(btn_w, 24.0));
         let rr = ui.interact(resume_r, ui.scope_id().with("resume_yes"), Sense::click());
-        let rbg = if rr.hovered() { ACCENT.lerp_to_gamma(Color32::WHITE, 0.15) } else { ACCENT };
+        let rbg = if rr.hovered() { ACCENT.lerp_to_gamma(Color32::WHITE, 0.14) } else { ACCENT };
         p.rect_filled(resume_r, 12.0, rbg.gamma_multiply(a));
-        p.text(resume_r.center(), Align2::CENTER_CENTER, tr("Resume  Enter"), font.clone(), Color32::from_rgb(0x05, 0x07, 0x0B).gamma_multiply(a));
+        p.text(resume_r.center(), Align2::CENTER_CENTER, tr("Resume  Enter"), font.clone(), Color32::WHITE.gamma_multiply(a));
         x += btn_w + 14.0;
 
         let start_r = Rect::from_min_size(pos2(x, cy - 12.0), vec2(sg.size().x, 24.0));
@@ -2655,10 +2677,10 @@ fn pip_fit(size: egui::Vec2, monitor: egui::Vec2) -> egui::Vec2 {
     (size * (room.x / size.x).min(room.y / size.y).min(1.0)).round()
 }
 
-/// White dot with an accent ring, as on the seek and volume sliders.
+/// Crisp white scrubber knob with subtle ambient shadow ring.
 fn knob(p: &egui::Painter, c: egui::Pos2, r: f32, alpha: f32) {
     p.circle_filled(c, r, Color32::WHITE.gamma_multiply(alpha));
-    p.circle_stroke(c, r, Stroke::new(2.0, ACCENT.gamma_multiply(alpha)));
+    p.circle_stroke(c, r, Stroke::new(1.0, Color32::from_black_alpha((110.0 * alpha) as u8)));
 }
 
 /// Room each button after the title takes.
@@ -2679,9 +2701,10 @@ fn folder_button(ui: &mut egui::Ui, stage: Rect, left: f32, alpha: f32) -> bool 
 
 /// Star right after the title (only for files in the library).
 fn fav_button(ui: &mut egui::Ui, stage: Rect, title_right: f32, fav: bool, alpha: f32) -> bool {
-    let r = Rect::from_center_size(pos2(title_right + 16.0, stage.top() + 22.0), vec2(26.0, 26.0));
+    let r = Rect::from_center_size(pos2(title_right + 16.0, stage.top() + 24.0), vec2(26.0, 26.0));
     let resp = ui.interact(r, ui.scope_id().with("player_fav"), Sense::click());
-    let c = if fav || resp.hovered() { ACCENT } else { TEXT_2 };
+    let gold = Color32::from_rgb(0xFF, 0xD6, 0x0A);
+    let c = if fav { gold } else if resp.hovered() { Color32::WHITE } else { TEXT_2 };
     icons::draw(ui.painter(), if fav { Icon::StarFilled } else { Icon::Star }, r.center(), 15.0, c.gamma_multiply(alpha));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2720,18 +2743,18 @@ pub(crate) fn draw_frameless_window_controls(ui: &mut egui::Ui, stage: Rect, alp
     }
 }
 
-/// "‹ Library" floating glass pill at the top-left of the player.
+    /// "‹ Library" floating glass pill at the top-left of the player.
 fn back_button(ui: &mut egui::Ui, stage: Rect, alpha: f32) -> bool {
     let r = Rect::from_min_size(pos2(stage.left() + 12.0, stage.top() + 10.0), vec2(78.0, 28.0));
     let resp = ui.interact(r, ui.scope_id().with("back_to_library"), Sense::click());
     let p = ui.painter();
     let hovered = resp.hovered();
-    let c = if hovered { ACCENT } else { TEXT };
-    p.rect_filled(r, 14.0, if hovered { theme::accent_alpha((34.0 * alpha) as u8) } else { theme::glass((190.0 * alpha) as u8) });
+    let c = Color32::WHITE;
+    p.rect_filled(r, 14.0, if hovered { Color32::from_white_alpha((44.0 * alpha) as u8) } else { theme::glass((165.0 * alpha) as u8) });
     p.rect_stroke(
         r,
         14.0,
-        Stroke::new(1.0, if hovered { theme::accent_alpha((120.0 * alpha) as u8) } else { Color32::from_white_alpha((26.0 * alpha) as u8) }),
+        Stroke::new(0.5, Color32::from_white_alpha(((if hovered { 64.0 } else { 40.0 }) * alpha) as u8)),
         StrokeKind::Inside,
     );
     if hovered {
@@ -2747,64 +2770,77 @@ fn back_button(ui: &mut egui::Ui, stage: Rect, alpha: f32) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_top_bar(p: &egui::Painter, full: Rect, s: &crate::player::State, plays: i64, private: bool, alpha: f32, right_gap: f32, buttons: usize) -> f32 {
+fn draw_top_bar(
+    p: &egui::Painter,
+    full: Rect,
+    s: &crate::player::State,
+    plays: i64,
+    private: bool,
+    alpha: f32,
+    right_gap: f32,
+    buttons: usize,
+    show_title: bool,
+) -> f32 {
     let a = |c: Color32| c.gamma_multiply(alpha);
-    let band = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 60.0));
-    theme::vertical_gradient(p, band, theme::scrim((185.0 * alpha) as u8), Color32::TRANSPARENT);
+    let band = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 64.0));
+    theme::vertical_gradient(p, band, theme::scrim((140.0 * alpha) as u8), Color32::TRANSPARENT);
     let y = full.top() + 24.0;
 
-    let mut tags: Vec<(String, Color32, bool)> = Vec::new();
+    let mut tags: Vec<(String, bool)> = Vec::new();
     if private {
-        tags.push(("PRIVATE".into(), ACCENT, true));
+        tags.push(("PRIVATE".into(), false));
     }
     if plays > 0 {
-        tags.push((format!("PLAYED {plays}×"), TEXT_2, false));
+        tags.push((format!("PLAYED {plays}×"), false));
     }
     if !s.codec.is_empty() {
-        tags.push((s.codec.clone(), ACCENT, true));
+        tags.push((s.codec.clone(), false));
     }
     if s.height > 0 {
-        tags.push((format!("{}P", s.height), TEXT, false));
+        tags.push((format!("{}P", s.height), false));
     }
     let is_hw = !s.hwdec.is_empty();
     tags.push((
         if is_hw { format!("HW · {}", s.hwdec.to_uppercase()) } else { "SW".into() },
-        if is_hw { TEXT } else { TEXT_2 },
         is_hw,
     ));
 
     let mut x = full.right() - right_gap;
-    let font = FontId::monospace(10.0);
-    for (t, c, accent_pill) in tags.iter().rev() {
-        let g = p.layout_no_wrap(t.clone(), font.clone(), a(*c));
-        let pw = g.size().x + 14.0;
-        let pill = Rect::from_min_size(pos2(x - pw, y - 10.0), vec2(pw, 20.0));
-        let bg = if *accent_pill { theme::accent_alpha((28.0 * alpha) as u8) } else { theme::glass((185.0 * alpha) as u8) };
-        let st = if *accent_pill { theme::accent_alpha((90.0 * alpha) as u8) } else { Color32::from_white_alpha((24.0 * alpha) as u8) };
-        p.rect_filled(pill, 10.0, bg);
-        p.rect_stroke(pill, 10.0, Stroke::new(1.0, st), StrokeKind::Inside);
-        p.galley(pos2(pill.left() + 7.0, y - g.size().y / 2.0), g, *c);
+    let font = FontId::proportional(10.5);
+    for (t, green_dot) in tags.iter().rev() {
+        let g = p.layout_no_wrap(t.clone(), font.clone(), a(Color32::from_white_alpha(205)));
+        let dot_w = if *green_dot { 10.0 } else { 0.0 };
+        let pw = g.size().x + 16.0 + dot_w;
+        let pill = Rect::from_min_size(pos2(x - pw, y - 10.5), vec2(pw, 21.0));
+        p.rect_filled(pill, 10.5, theme::glass((152.0 * alpha) as u8));
+        p.rect_stroke(pill, 10.5, Stroke::new(0.5, Color32::from_white_alpha((38.0 * alpha) as u8)), StrokeKind::Inside);
+        if *green_dot {
+            p.circle_filled(pos2(pill.left() + 10.0, y), 2.8, Color32::from_rgb(0x30, 0xD1, 0x58).gamma_multiply(alpha));
+        }
+        p.galley(pos2(pill.left() + 8.0 + dot_w, y - g.size().y / 2.0), g, TEXT);
         x = pill.left() - 6.0;
     }
 
+    if !show_title {
+        return full.left() + 94.0;
+    }
     let title_left = full.left() + 100.0;
     let reserve = 14.0 + TITLE_BUTTON_W * buttons as f32;
     let max_title_w = (x - reserve - title_left).max(20.0);
     let title = elide(p, &s.title, FontId::proportional(13.0), max_title_w);
-    let r = p.text(pos2(title_left, y), Align2::LEFT_CENTER, title, FontId::proportional(13.0), a(TEXT));
+    let r = p.text(pos2(title_left, y), Align2::LEFT_CENTER, title, FontId::proportional(13.0), a(Color32::WHITE));
     r.right()
 }
 
 fn draw_osd(p: &egui::Painter, full: Rect, text: &str, alpha: f32) {
-    let font = FontId::monospace(11.5);
-    let galley = p.layout_no_wrap(text.to_string(), font, TEXT.gamma_multiply(alpha));
-    let origin = pos2(full.left() + 18.0, full.top() + 56.0);
-    let rect = Rect::from_min_size(origin, galley.size() + vec2(30.0, 14.0));
+    let font = FontId::proportional(12.5);
+    let galley = p.layout_no_wrap(text.to_string(), font, Color32::WHITE.gamma_multiply(alpha));
+    let size = galley.size() + vec2(28.0, 14.0);
+    let rect = Rect::from_center_size(pos2(full.center().x, full.top() + 62.0), size);
     let radius = rect.height() / 2.0;
-    p.rect_filled(rect, radius, theme::glass((228.0 * alpha) as u8));
-    p.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_white_alpha((30.0 * alpha) as u8)), StrokeKind::Inside);
-    p.circle_filled(pos2(rect.left() + 12.0, rect.center().y), 3.0, ACCENT.gamma_multiply(alpha));
-    p.galley(origin + vec2(20.0, 7.0), galley, TEXT);
+    p.rect_filled(rect, radius, theme::glass((214.0 * alpha) as u8));
+    p.rect_stroke(rect, radius, Stroke::new(0.5, Color32::from_white_alpha((44.0 * alpha) as u8)), StrokeKind::Inside);
+    p.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
 }
 
 enum UpdateAction {
@@ -2827,43 +2863,41 @@ enum EmptyAction {
 
 fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], has_library: bool) -> EmptyAction {
     let p = ui.painter().clone();
-    let list_h = if recent.is_empty() { 0.0 } else { 36.0 + 34.0 * recent.len() as f32 };
-    let c = full.center() - vec2(0.0, list_h / 2.0);
+    let show_cards = !recent.is_empty();
+    let shelf_h = if show_cards { 148.0 } else { 0.0 };
+    let c = full.center() - vec2(0.0, shelf_h / 2.0 - 8.0);
 
-    // Subtle brand mark at top-left.
-    p.circle_filled(pos2(full.left() + 20.0, full.top() + 24.0), 3.0, ACCENT);
-    p.text(pos2(full.left() + 30.0, full.top() + 24.0), Align2::LEFT_CENTER, "TINYPLAYER", FontId::monospace(11.0), theme::text_2());
+    // Settings button, top-right corner pill (native titlebar already shows TinyPlayer).
 
-    // Precision drop-zone card with viewfinder corner brackets.
-    let card_w = 380.0f32.min(full.width() - 40.0);
-    let frame = Rect::from_center_size(c - vec2(0.0, 18.0), vec2(card_w, 168.0));
-    p.rect_filled(frame, 16.0, theme::panel());
-    p.rect_stroke(frame, 16.0, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
-    icons::corner_brackets(&p, frame.shrink(10.0), 10.0, Stroke::new(1.5, theme::accent_alpha(190)));
+    // Spacious Apple welcome card.
+    let card_w = 560.0f32.min(full.width() - 48.0);
+    let frame = Rect::from_center_size(c - vec2(0.0, 12.0), vec2(card_w, 188.0));
+    p.rect_filled(frame, 20.0, theme::panel());
+    p.rect_stroke(frame, 20.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
 
-    let badge = Rect::from_center_size(pos2(frame.center().x, frame.top() + 44.0), vec2(44.0, 44.0));
-    p.rect_filled(badge, 12.0, theme::accent_alpha(26));
-    p.rect_stroke(badge, 12.0, theme::accent_stroke(95), StrokeKind::Inside);
-    icons::draw(&p, Icon::Drop, badge.center(), 22.0, ACCENT);
+    let badge = Rect::from_center_size(pos2(frame.center().x, frame.top() + 48.0), vec2(52.0, 52.0));
+    p.rect_filled(badge, 15.0, theme::surface());
+    p.rect_stroke(badge, 15.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
+    icons::draw(&p, Icon::Play, badge.center() + vec2(1.5, 0.0), 22.0, theme::text());
 
-    p.text(pos2(frame.center().x, frame.top() + 86.0), Align2::CENTER_CENTER, tr("Drop media files here"), FontId::proportional(14.0), theme::text());
+    p.text(pos2(frame.center().x, frame.top() + 98.0), Align2::CENTER_CENTER, tr("Drop media files here"), FontId::proportional(16.0), theme::text());
 
-    // Primary & secondary pill action buttons inside the card.
-    let btn_y = frame.top() + 128.0;
-    let open_rect = Rect::from_center_size(pos2(c.x - 82.0, btn_y), vec2(148.0, 30.0));
+    // Primary Apple Blue & secondary neutral pill buttons.
+    let btn_y = frame.top() + 144.0;
+    let open_rect = Rect::from_center_size(pos2(c.x - 84.0, btn_y), vec2(152.0, 32.0));
     let resp = ui.interact(open_rect, ui.scope_id().with("open"), Sense::click());
     let open_bg = if resp.hovered() { ACCENT.lerp_to_gamma(Color32::WHITE, 0.14) } else { ACCENT };
-    p.rect_filled(open_rect, 15.0, open_bg);
+    p.rect_filled(open_rect, 16.0, open_bg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let shortcut = format!("{}O", theme::CMD);
-    p.text(open_rect.center(), Align2::CENTER_CENTER, tf("Open file  {}", &[&shortcut]), FontId::monospace(11.0), Color32::from_rgb(0x05, 0x07, 0x0B));
+    p.text(open_rect.center(), Align2::CENTER_CENTER, tf("Open file  {}", &[&shortcut]), FontId::proportional(12.5), Color32::WHITE);
 
-    let lib_rect = Rect::from_center_size(pos2(c.x + 82.0, btn_y), vec2(148.0, 30.0));
+    let lib_rect = Rect::from_center_size(pos2(c.x + 84.0, btn_y), vec2(152.0, 32.0));
     let lresp = ui.interact(lib_rect, ui.scope_id().with("add_folder"), Sense::click());
-    p.rect_filled(lib_rect, 15.0, if lresp.hovered() { theme::accent_alpha(28) } else { theme::surface() });
-    p.rect_stroke(lib_rect, 15.0, Stroke::new(1.0, if lresp.hovered() { theme::accent_alpha(120) } else { theme::line() }), StrokeKind::Inside);
+    p.rect_filled(lib_rect, 16.0, if lresp.hovered() { theme::tint(24) } else { theme::surface() });
+    p.rect_stroke(lib_rect, 16.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
     if lresp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -2871,16 +2905,8 @@ fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], has_library
         lib_rect.center(),
         Align2::CENTER_CENTER,
         if has_library { tr("Open library") } else { tr("+ Create library") },
-        FontId::proportional(12.0),
-        if lresp.hovered() { ACCENT } else { theme::text() },
-    );
-
-    p.text(
-        pos2(c.x, frame.bottom() + 24.0),
-        Align2::CENTER_CENTER,
-        tr("Space play/pause · ←/→ seek · ↑/↓ volume · F full screen"),
-        FontId::monospace(10.0),
-        theme::text_3(),
+        FontId::proportional(12.5),
+        theme::text(),
     );
 
     let mut action = if resp.clicked() {
@@ -2892,11 +2918,11 @@ fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], has_library
     };
 
     // Settings button, top-right corner pill.
-    let gear = Rect::from_center_size(pos2(full.right() - 24.0, full.top() + 24.0), vec2(30.0, 30.0));
+    let gear = Rect::from_center_size(pos2(full.right() - 24.0, full.top() + 22.0), vec2(28.0, 28.0));
     let gresp = ui.interact(gear, ui.scope_id().with("empty_settings"), Sense::click());
-    p.circle_filled(gear.center(), 15.0, if gresp.hovered() { theme::accent_alpha(26) } else { theme::surface() });
-    p.circle_stroke(gear.center(), 15.0, Stroke::new(1.0, theme::line()));
-    icons::draw(&p, Icon::Settings, gear.center(), 15.0, if gresp.hovered() { ACCENT } else { theme::text_2() });
+    p.circle_filled(gear.center(), 14.0, if gresp.hovered() { theme::tint(24) } else { theme::panel() });
+    p.circle_stroke(gear.center(), 14.0, Stroke::new(0.5, theme::line()));
+    icons::draw(&p, Icon::Settings, gear.center(), 14.5, if gresp.hovered() { theme::text() } else { theme::text_2() });
     if gresp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -2904,41 +2930,65 @@ fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], has_library
         action = EmptyAction::Settings;
     }
 
-    // Continue watching cards.
-    if !recent.is_empty() {
-        let w = card_w;
-        let mut y = frame.bottom() + 56.0;
-        p.text(pos2(c.x - w / 2.0 + 4.0, y), Align2::LEFT_CENTER, "CONTINUE", FontId::monospace(10.0), theme::text_3());
-        y += 22.0;
-        for (i, e) in recent.iter().enumerate() {
-            let row = Rect::from_min_size(pos2(c.x - w / 2.0, y - 14.0), vec2(w, 30.0));
-            let r = ui.interact(row, ui.scope_id().with(("recent", i)), Sense::click());
+    // Apple TV "Up Next" horizontal poster cards shelf.
+    if show_cards {
+        let shelf_w = card_w;
+        let top_y = frame.bottom() + 28.0;
+        p.text(pos2(c.x - shelf_w / 2.0 + 2.0, top_y), Align2::LEFT_CENTER, tr("Continue watching"), FontId::proportional(13.0), theme::text());
+        let shown: Vec<&Entry> = recent.iter().take(3).collect();
+        let cols = 3usize;
+        let gap = 12.0;
+        let item_w = (shelf_w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let thumb_h = 74.0;
+        let card_y = top_y + 18.0;
+        for (i, e) in shown.iter().enumerate() {
+            let x = c.x - shelf_w / 2.0 + i as f32 * (item_w + gap);
+            let card = Rect::from_min_size(pos2(x, card_y), vec2(item_w, thumb_h + 40.0));
+            let thumb = Rect::from_min_size(card.min, vec2(item_w, thumb_h));
+            let r = ui.interact(card, ui.scope_id().with(("recent", i)), Sense::click());
             let hovered = r.hovered();
-            p.rect_filled(row, 8.0, if hovered { theme::accent_alpha(20) } else { theme::panel() });
-            p.rect_stroke(row, 8.0, Stroke::new(1.0, if hovered { theme::accent_alpha(110) } else { theme::line() }), StrokeKind::Inside);
+            // Poster backdrop
+            p.rect_filled(thumb, 12.0, theme::panel());
+            p.rect_stroke(thumb, 12.0, Stroke::new(if hovered { 1.5 } else { 0.5 }, if hovered { ACCENT } else { theme::line() }), StrokeKind::Inside);
             if hovered {
+                p.circle_filled(thumb.center(), 15.0, Color32::from_white_alpha(230));
+                icons::draw(&p, Icon::Play, thumb.center() + vec2(1.0, 0.0), 14.0, Color32::from_rgb(0x16, 0x16, 0x18));
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            } else {
+                icons::draw(&p, Icon::Play, thumb.center() + vec2(1.0, 0.0), 16.0, theme::text_3());
             }
-            let time = format!("{} / {}", fmt_time(e.position), fmt_time(e.duration));
-            let tg = p.layout_no_wrap(time, FontId::monospace(10.5), if hovered { ACCENT } else { theme::text_3() });
-            let title_w = w - tg.size().x - 28.0;
-            let title = elide(&p, &e.title, FontId::proportional(12.0), title_w);
-            p.text(pos2(row.left() + 12.0, y - 1.0), Align2::LEFT_CENTER, title, FontId::proportional(12.0), if hovered { theme::text() } else { theme::text_2() });
-            p.galley(pos2(row.right() - tg.size().x - 10.0, y - 1.0 - tg.size().y / 2.0), tg, theme::text());
+            // Duration badge
+            let dur_g = p.layout_no_wrap(fmt_time(e.duration), FontId::monospace(10.0), Color32::from_white_alpha(220));
+            let badge_r = Rect::from_min_size(thumb.right_bottom() - dur_g.size() - vec2(12.0, 11.0), dur_g.size() + vec2(8.0, 4.0));
+            p.rect_filled(badge_r, 5.0, Color32::from_black_alpha(145));
+            p.galley(badge_r.min + vec2(4.0, 2.0), dur_g, Color32::WHITE);
+            // Crisp white Apple TV progress bar
             let frac = if e.duration > 0.0 { (e.position / e.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
-            let ly = row.bottom() - 2.0;
-            let bar_r = Rect::from_min_max(pos2(row.left() + 12.0, ly - 1.0), pos2(row.right() - 10.0, ly + 1.0));
-            p.rect_filled(bar_r, 1.0, theme::line());
+            let bar_bg = Rect::from_min_max(pos2(thumb.left() + 8.0, thumb.bottom() - 5.0), pos2(thumb.right() - 8.0, thumb.bottom() - 2.0));
+            p.rect_filled(bar_bg, 1.5, theme::tint(40));
             if frac > 0.0 {
-                let fill_r = Rect::from_min_max(bar_r.min, pos2(bar_r.left() + frac * bar_r.width(), bar_r.max.y));
-                p.rect_filled(fill_r, 1.0, ACCENT);
+                let bar_fg = Rect::from_min_max(bar_bg.min, pos2(bar_bg.left() + frac * bar_bg.width(), bar_bg.max.y));
+                p.rect_filled(bar_fg, 1.5, if theme::is_light() { ACCENT } else { Color32::WHITE });
             }
+            // Title + position below thumbnail
+            let title = elide(&p, &e.title, FontId::proportional(12.0), item_w - 4.0);
+            p.text(pos2(card.left() + 2.0, thumb.bottom() + 14.0), Align2::LEFT_CENTER, title, FontId::proportional(12.0), theme::text());
+            let sub = format!("{} / {}", fmt_time(e.position), fmt_time(e.duration));
+            p.text(pos2(card.left() + 2.0, thumb.bottom() + 30.0), Align2::LEFT_CENTER, sub, FontId::monospace(10.0), theme::text_2());
             if r.clicked() {
                 action = EmptyAction::Recent(e.path.clone());
             }
-            y += 34.0;
         }
     }
+
+    p.text(
+        pos2(full.center().x, full.bottom() - 18.0),
+        Align2::CENTER_CENTER,
+        tr("Space play/pause · ←/→ seek · ↑/↓ volume · F full screen"),
+        FontId::proportional(11.0),
+        theme::text_3(),
+    );
+
     action
 }
 
@@ -3004,28 +3054,28 @@ impl App {
         let ctx = ui.ctx().clone();
         let p = ui.painter_at(side);
         self.side_rect = side;
-        p.rect_filled(side, 0.0, theme::glass(242));
-        p.line_segment([side.left_top(), side.left_bottom()], Stroke::new(1.0, Color32::from_white_alpha(22)));
+        p.rect_filled(side, 0.0, theme::glass(226));
+        p.line_segment([side.left_top(), side.left_bottom()], Stroke::new(0.5, Color32::from_white_alpha(38)));
         let a = t.clamp(0.0, 1.0);
         let left = side.left();
         let right = left + SIDEBAR_W;
         let mut action: Option<SideAction> = None;
 
-        // Header segmented pill tabs
+        // Native macOS segmented control header
         let hy = side.top() + 26.0;
         let n = self.playlist.len();
         let seg = Rect::from_min_size(pos2(left + 12.0, hy - 13.0), vec2(188.0, 26.0));
-        p.rect_filled(seg, 13.0, Color32::from_white_alpha(12));
-        p.rect_stroke(seg, 13.0, Stroke::new(1.0, Color32::from_white_alpha(18)), StrokeKind::Inside);
-        let tabs = [(false, format!("PLAYLIST · {n:02}")), (true, format!("MARKS · {:02}", self.marks.len()))];
+        p.rect_filled(seg, 9.0, Color32::from_black_alpha(78));
+        p.rect_stroke(seg, 9.0, Stroke::new(0.5, Color32::from_white_alpha(24)), StrokeKind::Inside);
+        let tabs = [(false, format!("{} · {n}", tr("Playlist"))), (true, format!("{} · {}", tr("Marks"), self.marks.len()))];
         for (idx, (marks, label)) in tabs.into_iter().enumerate() {
             let on = self.side_marks == marks;
             let r = Rect::from_min_size(seg.min + vec2(2.0 + idx as f32 * 92.0, 2.0), vec2(92.0, 22.0));
             let resp = ui.interact(r, ui.scope_id().with(("side_tab", marks)), Sense::click());
             if on {
-                p.rect_filled(r, 11.0, theme::accent_alpha((38.0 * a) as u8));
+                p.rect_filled(r, 7.0, Color32::from_white_alpha((52.0 * a) as u8));
             }
-            p.text(r.center(), Align2::CENTER_CENTER, label, FontId::monospace(9.5), if on { ACCENT } else if resp.hovered() { TEXT } else { TEXT_2 });
+            p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), if on { Color32::WHITE } else if resp.hovered() { TEXT } else { TEXT_2 });
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
             }

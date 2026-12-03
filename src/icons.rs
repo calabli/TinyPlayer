@@ -12,7 +12,6 @@ pub enum Icon {
     Muted,
     Fullscreen,
     ExitFullscreen,
-    Drop,
     Settings,
     List,
     Shuffle,
@@ -186,12 +185,6 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
             p.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], stroke);
             p.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], stroke);
         }
-        Icon::Drop => {
-            p.line_segment([pos2(c.x, c.y - h * 0.8), pos2(c.x, c.y + h * 0.2)], stroke);
-            p.line_segment([pos2(c.x - h * 0.4, c.y - h * 0.2), pos2(c.x, c.y + h * 0.2)], stroke);
-            p.line_segment([pos2(c.x + h * 0.4, c.y - h * 0.2), pos2(c.x, c.y + h * 0.2)], stroke);
-            p.line_segment([pos2(c.x - h * 0.7, c.y + h * 0.75), pos2(c.x + h * 0.7, c.y + h * 0.75)], stroke);
-        }
     }
 }
 
@@ -206,7 +199,7 @@ fn arc(p: &Painter, c: Pos2, r: f32, stroke: Stroke) {
     p.add(Shape::line(pts, stroke));
 }
 
-/// Four corner brackets around `rect` — the "viewfinder" frame from the design.
+/// Four corner brackets around `rect` (used for drag-and-drop highlight).
 pub fn corner_brackets(p: &Painter, rect: eframe::egui::Rect, len: f32, stroke: Stroke) {
     let (l, r, t, b) = (rect.left(), rect.right(), rect.top(), rect.bottom());
     for (x, y, dx, dy) in [(l, t, len, len), (r, t, -len, len), (l, b, len, -len), (r, b, -len, -len)] {
