@@ -4,6 +4,13 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.35
+
+- New watch statistics (Settings → Statistics): how long you watched each day over the last 7 or 30 days, and at what times. Only how long and when is recorded, never what; private mode isn't counted
+- Chinese text now lines up with Latin letters and numbers next to it
+- The mouse wheel no longer changes the volume while the quick settings panel is open
+- "More settings" in the quick settings panel is now a button
+
 ## 0.1.34
 
 - In private mode the window title shows only TinyPlayer, so the film name no longer appears in the Dock, the taskbar or window switchers
