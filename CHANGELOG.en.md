@@ -4,6 +4,14 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.34
+
+- In private mode the window title shows only TinyPlayer, so the film name no longer appears in the Dock, the taskbar or window switchers
+- With the theme set to System, the interface goes back to light after playback on a light system
+- Once the title bar fades out during playback, its window buttons can no longer be clicked by accident
+- Moving a large folder while the library scans no longer freezes the window
+- The welcome page shows up to five recent videos as the window's width allows, and no longer overlaps in short windows
+
 ## 0.1.33
 
 - Apple macOS-inspired UI overhaul: refined dark graphite and light ceramic palettes with Apple Blue accents and Apple Green switches, Liquid Glass floating playback dock, and crisp monochrome transport controls
