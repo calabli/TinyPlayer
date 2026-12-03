@@ -63,6 +63,7 @@
 | `vr.rs` | 全景格式识别（文件名标记 + 画面比例）与视角计算 |
 | `view.rs` | 缩放、平移、裁剪的几何计算；插帧的刷新率吸附 |
 | `session.rs` | 当前文件的会话规则：何时保存进度、何时计一次播放、是否续播 |
+| `watch_time.rs` | 观看统计的计时：各播放器（主窗口和多屏画面）上报是否在播，有任何一个在播就计时，同时播放只算一份；每 30 秒写一批 |
 | `history.rs` | SQLite：播放记录、播放事件、书签、设置、设备音量；`data_dir()` |
 | `playlist.rs` | 播放队列：同目录扫描、自然排序、循环与随机 |
 | `marks.rs` | 章节与书签的跳转规则 |
@@ -85,13 +86,13 @@
 | `split_layout.rs` | 多屏布局树、浮动小窗、预设（纯计算，无绘制） |
 | `float_window.rs` | 无边框/画中画窗口的拖动缩放、最小化、跟随桌面空间（macOS 用原生 API） |
 | `quick_panel.rs` | 播放时的快捷设置面板 |
-| `settings_panel.rs` | 设置窗口 |
+| `settings_panel.rs` | 设置窗口，含统计页（数据每 5 秒重读一次） |
 | `single_instance.rs` | 单实例与多开窗口 |
 | `media_keys.rs` | 系统媒体控制（souvlaki） |
 | `keep_awake.rs` | 播放时阻止休眠（Windows `SetThreadExecutionState`，macOS IOPMAssertion） |
 | `mac_open.rs` | macOS 打开文件的 Apple Event；系统标题栏的深色外观与播放时的淡入淡出（淡出后隐藏按钮，避免误点） |
 | `update.rs` | 应用内更新 |
-| `theme.rs` | 配色、字体（内存映射加载系统中文字体）、egui 样式、浅色主题；「跟随系统」时从系统设置读取深浅色（macOS `AppleInterfaceStyle`，Windows `AppsUseLightTheme`），因为播放时会强制窗口外观 |
+| `theme.rs` | 配色、字体（内存映射加载系统中文字体，启动时测出它与英文字体的基线差并下移对齐）、egui 样式、浅色主题；「跟随系统」时从系统设置读取深浅色（macOS `AppleInterfaceStyle`，Windows `AppsUseLightTheme`），因为播放时会强制窗口外观 |
 | `icons.rs` | 矢量图标 |
 | `i18n.rs` | 界面语言：英文作键，`locales/zh-CN.tsv` 提供中文 |
 
@@ -146,6 +147,7 @@
 | `bookmarks` | 书签 |
 | `settings` | 键值对 `(k, v)`：所有设置、窗口位置（`window`）、媒体库密码哈希等 |
 | `device_volumes` | 每个音频输出设备的音量 |
+| `watch_time` | 观看统计：`(day, hour)` → 秒数。日期和小时由 SQLite 按本地时间换算（`date(?, 'unixepoch', 'localtime')`），不存内容 |
 | `folders`、`videos` | 媒体库文件夹和视频（时长、分辨率、缩略图、修改时间、是否在线） |
 | `tags`、`video_tags` | 标签 |
 | `collections`、`collection_items` | 收藏夹 |

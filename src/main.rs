@@ -38,6 +38,7 @@ mod update;
 mod video;
 mod view;
 mod vr;
+mod watch_time;
 
 use eframe::egui;
 

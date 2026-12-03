@@ -477,3 +477,34 @@ Update checksum unavailable	更新校验信息不可用
 Download failed. Check your network	下载失败，请检查网络
 The download failed its check and was deleted	更新文件校验失败，已删除
 Couldn't prepare the update	无法准备更新
+
+# Statistics page
+Statistics	统计
+Last 7 days	近 7 天
+Last 30 days	近 30 天
+Mon	周一
+Tue	周二
+Wed	周三
+Thu	周四
+Fri	周五
+Sat	周六
+Sun	周日
+Under a minute	不到 1 分钟
+{} h	{} 小时
+{} h {} min	{} 小时 {} 分
+Records how long and when, never what. Private mode isn't counted	只记录时长和时段，不记录看了什么；隐私模式不计入
+Clear stats	清除统计
+Nothing played in this period	这段时间没有播放记录
+Play something and this page shows how long and when you watch	播放视频后，这里会显示每天看了多久、常在什么时候看
+↑ {}% vs prior {} days	↑ {}%，比前 {} 天
+↓ {}% vs prior {} days	↓ {}%，比前 {} 天
+Today	今天
+Yesterday {}	昨天 {}
+Total, last {} days	近 {} 天合计
+Daily average	日均
+Of {} days, watched on {}	{} 天里看了 {} 天
+Time watched per day	每天播放时长
+Most in a day: {}	最多一天 {}
+Not watched	没看
+When you watch	什么时候在看
+Most often {}:00–{}:00	最常在 {}:00–{}:00 看

@@ -288,7 +288,13 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS bookmarks_key ON bookmarks(key, time);
              CREATE TABLE IF NOT EXISTS device_volumes (id TEXT PRIMARY KEY, volume REAL NOT NULL, name TEXT NOT NULL DEFAULT '');
-             CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS watch_time (
+                 day  TEXT NOT NULL,
+                 hour INTEGER NOT NULL,
+                 secs REAL NOT NULL,
+                 PRIMARY KEY (day, hour)
+             );",
         )
         .map_err(|e| e.to_string())?;
         // 0.1.6 made this table without names; it fails harmlessly after that.
@@ -545,6 +551,78 @@ impl Store {
     pub fn clear_play_stats(&self) {
         let _ = self.db.execute("DELETE FROM play_events", []);
     }
+
+    // ---- Watch time ----
+
+    /// Adds `secs` to the local day and hour of `at` (unix seconds).
+    /// False when the database stayed busy.
+    pub fn add_watch_time(&self, at: i64, secs: f64) -> bool {
+        self.db
+            .execute(
+                "INSERT INTO watch_time (day, hour, secs)
+                 VALUES (date(?1, 'unixepoch', 'localtime'),
+                         CAST(strftime('%H', ?1, 'unixepoch', 'localtime') AS INTEGER), ?2)
+                 ON CONFLICT (day, hour) DO UPDATE SET secs = secs + excluded.secs",
+                params![at, secs],
+            )
+            .is_ok()
+    }
+
+    /// Daily totals for the `2 × days` days up to the local day of `now`
+    /// (the earlier half is for comparing), and hours by weekday for the
+    /// last `days` days.
+    pub fn watch_stats(&self, now: i64, days: u32) -> WatchStats {
+        let mut out = WatchStats { days: Vec::new(), hours: [[0.0; 24]; 7] };
+        if let Ok(mut q) = self.db.prepare(
+            "WITH RECURSIVE d(i, day) AS (
+                 SELECT 0, date(?1, 'unixepoch', 'localtime')
+                 UNION ALL SELECT i + 1, date(day, '-1 day') FROM d WHERE i + 1 < ?2)
+             SELECT d.day, CAST(strftime('%w', d.day) AS INTEGER), COALESCE(SUM(w.secs), 0)
+             FROM d LEFT JOIN watch_time w ON w.day = d.day
+             GROUP BY d.day ORDER BY d.day",
+        ) && let Ok(rows) = q.query_map(params![now, days * 2], |r| {
+            Ok(DayTotal { date: r.get(0)?, weekday: monday_first(r.get(1)?), secs: r.get(2)? })
+        }) {
+            out.days = rows.flatten().collect();
+        }
+        if let Ok(mut q) = self.db.prepare(
+            "SELECT CAST(strftime('%w', day) AS INTEGER), hour, SUM(secs) FROM watch_time
+             WHERE day > date(?1, 'unixepoch', 'localtime', ?2) GROUP BY 1, 2",
+        ) && let Ok(rows) = q.query_map(params![now, format!("-{days} days")], |r| {
+            Ok((monday_first(r.get(0)?), r.get::<_, i64>(1)?, r.get::<_, f64>(2)?))
+        }) {
+            for (wd, hour, secs) in rows.flatten() {
+                if let Some(cell) = out.hours[wd as usize].get_mut(hour as usize) {
+                    *cell += secs;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn clear_watch_time(&self) {
+        let _ = self.db.execute("DELETE FROM watch_time", []);
+    }
+}
+
+/// SQLite counts weekdays from Sunday; the stats page starts on Monday.
+fn monday_first(sqlite_weekday: i64) -> u8 {
+    ((sqlite_weekday + 6) % 7) as u8
+}
+
+pub struct DayTotal {
+    /// Local date, "YYYY-MM-DD".
+    pub date: String,
+    /// 0 = Monday.
+    pub weekday: u8,
+    pub secs: f64,
+}
+
+pub struct WatchStats {
+    /// Oldest first; the last one is today.
+    pub days: Vec<DayTotal>,
+    /// Seconds by weekday (Monday first) and local hour.
+    pub hours: [[f64; 24]; 7],
 }
 
 #[cfg(test)]
@@ -574,6 +652,35 @@ mod tests {
         assert!(s.save_settings(&changed, SETTINGS_WAIT));
         assert!(Store::open(&db).unwrap().load_settings().shuffle);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_time_adds_up_by_day_and_hour() {
+        let s = mem();
+        // Mid-June: no daylight-saving change within the week in any zone.
+        let now = 1_781_524_800; // 2026-06-15 12:00 UTC
+        assert!(s.add_watch_time(now, 30.0));
+        assert!(s.add_watch_time(now, 45.0));
+        assert!(s.add_watch_time(now - 3 * 86_400, 600.0));
+        assert!(s.add_watch_time(now - 40 * 86_400, 999.0));
+
+        let st = s.watch_stats(now, 7);
+        assert_eq!(st.days.len(), 14);
+        let today = st.days.last().unwrap();
+        assert_eq!(today.secs, 75.0);
+        assert_eq!(st.days[st.days.len() - 4].secs, 600.0);
+        assert_eq!(st.days.iter().map(|d| d.secs).sum::<f64>(), 675.0);
+        // Consecutive days, weekdays in step.
+        for pair in st.days.windows(2) {
+            assert!(pair[0].date < pair[1].date);
+            assert_eq!((pair[0].weekday + 1) % 7, pair[1].weekday);
+        }
+        let grid: f64 = st.hours.iter().flatten().sum();
+        assert_eq!(grid, 675.0);
+        assert_eq!(st.hours[today.weekday as usize].iter().sum::<f64>(), 75.0);
+
+        s.clear_watch_time();
+        assert_eq!(s.watch_stats(now, 7).days.iter().map(|d| d.secs).sum::<f64>(), 0.0);
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub enum Icon {
     StarFilled,
     Folder,
     PictureInPicture,
+    Chart,
 }
 
 /// Draws `icon` centered at `c`, fitting in a `s`×`s` box.
@@ -30,6 +31,15 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
     let h = s / 2.0;
     let stroke = Stroke::new((s / 11.0).max(1.4), color);
     match icon {
+        Icon::Chart => {
+            // Three bars on a baseline.
+            let w = s * 0.2;
+            for (i, frac) in [0.5f32, 1.0, 0.72].into_iter().enumerate() {
+                let x = c.x - s * 0.36 + i as f32 * s * 0.28;
+                let bar = eframe::egui::Rect::from_min_max(pos2(x, c.y + h * 0.8 - s * 0.8 * frac), pos2(x + w, c.y + h * 0.8));
+                p.rect_filled(bar, 1.0, color);
+            }
+        }
         Icon::PictureInPicture => {
             let outer = eframe::egui::Rect::from_center_size(c, vec2(s, s * 0.76));
             p.rect_stroke(outer, 2.0, stroke, eframe::egui::StrokeKind::Middle);

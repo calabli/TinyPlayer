@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::history::{self, Entry, ResumeMode, Settings, Store};
 use crate::player::State;
+use crate::watch_time::Watcher;
 
 /// Don't write a resume position until the viewer has actually watched this
 /// long — otherwise opening a file and closing it again would wipe the
@@ -53,13 +54,14 @@ pub struct Tracker {
     last_tick: Option<Instant>,
     /// Settings the database was too busy to take, and when that was tried.
     unsaved_since: Option<Instant>,
+    watch: Watcher,
 }
 
 impl Tracker {
     pub fn new() -> Self {
         let store = Store::open_default().ok();
         let settings = store.as_ref().map(|s| s.load_settings()).unwrap_or_default();
-        let tracker = Self { store, settings, incognito: false, current: None, last_tick: None, unsaved_since: None };
+        let tracker = Self { store, settings, incognito: false, current: None, last_tick: None, unsaved_since: None, watch: Watcher::default() };
         // If the app crashed last time, "clear on exit" never ran — do it now.
         // Not from a further window: that would wipe what the first one is using.
         if tracker.settings.clear_on_exit
@@ -74,7 +76,7 @@ impl Tracker {
     /// the main one, but without the startup clean-up `new` does (that must
     /// run once per launch, not every time a pane opens).
     pub fn for_pane(settings: Settings, incognito: bool) -> Self {
-        Self { store: Store::open_default().ok(), settings, incognito, current: None, last_tick: None, unsaved_since: None }
+        Self { store: Store::open_default().ok(), settings, incognito, current: None, last_tick: None, unsaved_since: None, watch: Watcher::default() }
     }
 
     fn writes_enabled(&self) -> bool {
@@ -149,6 +151,11 @@ impl Tracker {
         let dt = self.last_tick.map_or(0.0, |t| now.duration_since(t).as_secs_f64().min(MAX_TICK));
         self.last_tick = Some(now);
 
+        // Daily watch time: only that something played, never what.
+        let on_file = self.current.as_ref().is_some_and(|c| c.path == state.path) && !state.idle;
+        let counting = on_file && !state.paused && !state.eof && self.writes_enabled();
+        self.watch.tick(counting, self.store.as_ref(), false);
+
         let Some(cur) = &mut self.current else { return };
         if state.path != cur.path || state.idle {
             return;
@@ -218,6 +225,7 @@ impl Tracker {
             self.save();
         }
         self.current = None;
+        self.watch.tick(false, self.store.as_ref(), true);
     }
 
     /// Call once on shutdown.

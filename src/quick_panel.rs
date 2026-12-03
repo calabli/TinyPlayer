@@ -189,11 +189,20 @@ impl QuickPanel {
             Page::Timer => self.timer(&mut c, &mut out),
         }
 
-        // "More settings" bottom-left of the body.
+        // "More settings" bottom-left of the body, styled like the other buttons.
+        // Below the page's content if that runs long.
+        let more_top = (c.y + 6.0).max(body.bottom() - 26.0);
         let ui = c.ui;
-        let more = Rect::from_min_size(pos2(body.left(), body.bottom() - 22.0), vec2(96.0, 22.0));
+        let font = FontId::proportional(12.0);
+        let tw = p.layout_no_wrap(tr("More settings").to_string(), font.clone(), TEXT).size().x;
+        let more = Rect::from_min_size(pos2(body.left(), more_top), vec2(tw + 46.0, 26.0));
         let mr = ui.interact(more, ui.scope_id().with("qp_more"), Sense::click());
-        p.text(more.left_center(), Align2::LEFT_CENTER, tr("More settings"), FontId::proportional(12.0), if mr.hovered() { ACCENT } else { TEXT_2 });
+        let hot = mr.hovered();
+        p.rect_filled(more, 8.0, if hot { theme::accent_alpha(30) } else { chip_bg() });
+        p.rect_stroke(more, 8.0, Stroke::new(1.0, if hot { theme::accent_alpha(130) } else { border() }), StrokeKind::Inside);
+        let color = if hot { ACCENT } else { TEXT };
+        crate::icons::draw(&p, crate::icons::Icon::Settings, pos2(more.left() + 18.0, more.center().y), 12.0, color);
+        p.text(pos2(more.left() + 32.0, more.center().y), Align2::LEFT_CENTER, tr("More settings"), font, color);
         hover_hand(&ctx, &mr);
         if mr.clicked() {
             out.more_settings = true;

@@ -1311,8 +1311,12 @@ impl App {
         // Over the sidebar the wheel scrolls the list instead of changing volume.
         let over_side = self.sidebar_open
             && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| self.side_rect.contains(p));
+        // With the quick settings or the speed menu open, the wheel belongs to
+        // them (their lists scroll), never to the volume.
+        let menu_open = self.quick.open || self.speed_menu;
         if over_side {
             self.side_scroll -= scroll;
+        } else if menu_open {
         } else if scroll != 0.0 && !s.idle && self.vr.is_some() {
             want_zoom = Some(scroll.signum() as f64 * vr::WHEEL_STEP);
         } else if scroll != 0.0 && !s.idle && cmd {
@@ -1972,6 +1976,7 @@ impl eframe::App for App {
                 &mut self.tracker.settings,
                 &mut self.tracker.incognito,
                 stats,
+                self.tracker.store.as_ref(),
                 &update_status,
                 &devices,
                 self.library_lock.is_some(),

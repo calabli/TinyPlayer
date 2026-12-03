@@ -212,6 +212,10 @@ pub fn sync_window_theme(ctx: &egui::Context, dark: bool) {
 /// egui's built-in fonts have no CJK glyphs, so add a system font as a
 /// fallback instead of bundling one (keeps the binary small).
 fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+fn font_definitions() -> FontDefinitions {
     let candidates: &[(&str, u32)] = if cfg!(target_os = "windows") {
         &[
             ("C:\\Windows\\Fonts\\msyh.ttc", 0),
@@ -240,10 +244,29 @@ fn install_fonts(ctx: &egui::Context) {
             for family in [FontFamily::Proportional, FontFamily::Monospace] {
                 fonts.families.entry(family).or_default().push("cjk".into());
             }
+            let shift = cjk_baseline_shift(&fonts);
+            if let Some(data) = fonts.font_data.get_mut("cjk") {
+                Arc::make_mut(data).tweak.y_offset_factor = shift;
+            }
             break;
         }
     }
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+/// egui sets a fallback font's glyphs on that font's own baseline, which for
+/// PingFang sits about a quarter of the font size above the Latin one, so mixed
+/// labels like "VR" next to Chinese came out uneven. Measure the gap once (it differs
+/// per font) and return it as a fraction of the font size.
+fn cjk_baseline_shift(fonts: &FontDefinitions) -> f32 {
+    const SIZE: f32 = 100.0;
+    let mut probe = egui::epaint::text::Fonts::new(Default::default(), fonts.clone());
+    let galley = probe.with_pixels_per_point(1.0).layout_no_wrap("H\u{4E2D}".into(), egui::FontId::proportional(SIZE), Color32::WHITE);
+    let baselines: Vec<f32> = galley.rows.first().map(|r| r.glyphs.iter().map(|g| g.pos.y).collect()).unwrap_or_default();
+    match baselines[..] {
+        [latin, cjk] => ((latin - cjk) / SIZE).clamp(-0.4, 0.4),
+        _ => 0.0,
+    }
 }
 
 /// Prefix for shortcut labels. Spelled out because the bundled fallback fonts
@@ -253,6 +276,21 @@ pub const CMD: &str = if cfg!(target_os = "macos") { "Cmd+" } else { "Ctrl+" };
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_and_latin_share_a_baseline() {
+        let mut fonts = egui::epaint::text::Fonts::new(Default::default(), font_definitions());
+        if !fonts.definitions().font_data.contains_key("cjk") {
+            return; // No system CJK font here.
+        }
+        for size in [11.0, 13.0, 20.0] {
+            let galley = fonts.with_pixels_per_point(2.0).layout_no_wrap("H\u{4E2D}".into(), egui::FontId::proportional(size), Color32::WHITE);
+            let [h, zh] = &galley.rows[0].glyphs[..] else { panic!() };
+            let center = |g: &egui::epaint::text::Glyph| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0;
+            // The ideograph's middle lines up with the capital's, give or take a pixel.
+            assert!((center(h) - center(zh)).abs() <= 1.0, "size {size}: {} vs {}", center(h), center(zh));
+        }
+    }
 
     #[test]
     fn theme_choice_follows_the_system_only_when_asked() {
