@@ -66,7 +66,7 @@ libmpv is large, so it isn't committed to git.
 | V | VR panorama on / off |
 | T | Keep the window on top |
 | I | Picture in picture; Esc or a double-click leaves it |
-| H | Borderless playback; Esc leaves it |
+| H | Borderless playback; Esc leaves it (in multi-view too) |
 | Z | In multi-view: enlarge the selected video to fill the window, or go back (Esc also goes back) |
 | Ctrl/⌘ + Shift + P | Private mode |
 
@@ -127,7 +127,7 @@ Settings → Interface switches the theme and the language, at once, and saves t
 
 ## Watch statistics
 
-Settings → Statistics shows 7 days, 30 days, all time, or a custom range picked on a calendar (with this week, last week, this month, last month, the last 90 days and this year one click away). The three numbers fit the range: today, total and daily average for 7 and 30 days; total, daily average and days watched for all time; total, daily average and the biggest day for a custom range. Bars are per day up to 31 days, per week up to about four months, and per month beyond. Below them, up to 7 days shows each day hour by hour; longer ranges show one cell per day in a calendar, with a 24-hour strip for the usual time of day and the longest run of days. Only how long and in which hour is stored, never what: no file name, path or title. Time counts only while something actually plays, in real time (2× speed doesn't double it), and several multi-view panes playing together count once. Private mode isn't counted. "Clear stats" on that page (click twice) removes it; clearing the history on exit leaves it.
+Settings → Statistics shows 7 days, 30 days, all time, or a custom range picked on a calendar (with this week, last week, this month, last month, the last 90 days and this year one click away). The three numbers fit the range: today, total and daily average for 7 and 30 days; total, daily average and days watched for all time; total, daily average and the biggest day for a custom range. Bars are per day up to 31 days, per week up to about four months, and per month beyond. Below them, up to 7 days shows each day hour by hour; longer ranges show one cell per day in a calendar, with a 24-hour strip for the usual time of day and the longest run of days. Only how long and in which hour is stored, never what: no file name, path or title. Time counts only while something actually plays, in real time (2× speed doesn't double it), and several multi-view panes playing together count once. A stretch that runs past the hour or past midnight is split between them. Private mode isn't counted. "Clear stats" on that page (click twice) removes it; clearing the history on exit leaves it.
 
 ## Playlist
 
@@ -179,7 +179,7 @@ With an A-B loop set, the progress bar marks the loop in yellow; opening another
 
 When nothing is playing, the library's home page shows. After "+ Add folder", the folder is scanned recursively in the background: a windowless libmpv instance (`vo=image`) reads each video's length and resolution and takes the picture at 10% as its thumbnail (480 pixels wide, about 0.2 seconds each). Every start scans again to find new or changed files.
 
-- Left navigation: All / Continue watching / Recently added (within 7 days), tag filters (several at once, all must match), and folder filters; hover a folder for an × to remove it from the library (the files stay)
+- Left navigation: All / Continue watching / Recently added (within 7 days), tag filters (several at once, all must match), and folder filters; hover a folder for an × to remove it from the library (the files stay); removing a subfolder keeps the videos its parent folder still covers
 - Start page: the app opens on the player page; "Open library" or the player page's "Library" goes to the library
 - Library password: once turned on in Settings → Library, the library asks for the password, again after every start, and "Lock" locks it at once. Only a salted hash is saved; it guards the way in and doesn't encrypt videos or thumbnails. A forgotten password can only be cleared together with the library
 - Clearing the library: Settings → Library removes every folder, tag, favorite and folder set in one go, without deleting video files or clearing history
@@ -188,7 +188,7 @@ When nothing is playing, the library's home page shows. After "+ Add folder", th
 - Manage page: "Manage" at the top. Group folders into folder sets; the list shows thumbnails, length, size and modified date, and sorts by the column you click; search matches folders and videos; click a video to play it, and select several with the check boxes or Ctrl/⌘ + click
 - Renaming and batch actions: right-click a video to rename it, keeping its progress, favorites and tags; select several to tag them or add them to favorites together
 - External drives: an unplugged drive shows as disconnected and keeps its records, and comes back by itself when plugged in again
-- Cut: move videos or whole folders elsewhere in the library, and create a folder while choosing where. A name clash renames the moved one and keeps both; progress, play counts, tags, bookmarks and VR settings all stay. Across disks, files are copied and checked first and the originals deleted only then; canceling leaves the originals as they were. A finished move can be undone
+- Cut: move videos or whole folders elsewhere in the library, and create a folder while choosing where. A name clash renames the moved one and keeps both, also when several videos with the same name move together; progress, play counts, tags, bookmarks and VR settings all stay. Across disks, files are copied and checked first and the originals deleted only then; canceling leaves the originals as they were, and source files added or changed during the copy stay where they were. A finished move can be undone, getting back the original file names where it can
 - Possible duplicates: can be limited to one folder and its subfolders (right-click a folder in the Folders view or the left folder list, or open a folder on the Manage page and use the button or the right-click menu). Videos are compared loosely by length, size and name, without reading the files; choose what to compare and how strictly. Results are only suggestions: everything is kept until you mark it, and only marked videos go to the system trash. "Not duplicates" stops showing that group
 - Search: matches titles, tags and paths, with words separated by spaces; Ctrl/⌘+K to focus, Esc to clear
 - Sorting: recently added / recently played / name (natural order) / length
@@ -214,7 +214,7 @@ For development and testing, point the environment variable `TINYPLAYER_DATA_DIR
 | Against accidents | Under 5 seconds actually watched isn't saved, so opening and closing at once doesn't overwrite the last position |
 | Play counts | +1 after at least 30 seconds or 10% of the length watched, whichever is less; opening again within 30 minutes counts once; real time counts, so speed doesn't matter |
 | Clearing on exit | Clears progress and recently played only; **play counts stay**. It clears again at start, in case a crash skipped it |
-| Private mode | Ctrl/⌘+Shift+P or in settings. Nothing is written to history (play counts included) while it's on; continue watching, recently played and progress are hidden; the system's media controls and the window title show TinyPlayer instead of the title; PRIVATE shows at the top. It turns off on restart |
+| Private mode | Ctrl/⌘+Shift+P or in settings. Nothing is written to history (play counts included) while it's on, in every multi-view slot too, and turning it off doesn't write the progress made in between; continue watching, recently played and progress are hidden; the system's media controls and the window title show TinyPlayer instead of the title; PRIVATE shows at the top. It turns off on restart |
 
 Known limit: if the app is killed, up to the last 10 seconds of progress may be lost.
 

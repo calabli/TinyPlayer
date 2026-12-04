@@ -74,7 +74,7 @@
 | `vr.rs` | 全景格式识别（文件名标记 + 画面比例）与视角计算 |
 | `view.rs` | 缩放、平移、裁剪的几何计算；插帧的刷新率吸附 |
 | `session.rs` | 当前文件的会话规则：何时保存进度、何时计一次播放、是否续播 |
-| `watch_time.rs` | 观看统计的计时：各播放器（主窗口和多屏画面）上报是否在播，有任何一个在播就计时，同时播放只算一份；每 30 秒写一批 |
+| `watch_time.rs` | 观看统计的计时：各播放器（主窗口和多屏画面）上报是否在播，有任何一个在播就计时，同时播放只算一份；跨整点、跨午夜的一段按小时拆开；每 30 秒写一批 |
 | `history.rs` | SQLite：播放记录、播放事件、书签、设置、设备音量；`data_dir()` |
 | `playlist.rs` | 播放队列：同目录扫描、自然排序、循环与随机 |
 | `marks.rs` | 章节与书签的跳转规则 |
@@ -103,7 +103,7 @@
 | `library_manage/widgets.rs` | 管理页共用的小按钮 |
 | `library_lock.rs` | 媒体库密码（加盐慢哈希） |
 | `duplicates.rs` | 按时长、大小、名称模糊比较找可能重复 |
-| `file_move.rs` | 后台移动文件：同盘重命名；跨盘复制到临时名、SHA-256 校验后再删除原文件 |
+| `file_move.rs` | 后台移动文件：同盘重命名；跨盘复制到临时名、SHA-256 校验后再删除原文件。目标重名时由系统原子地占用带编号的新名；移动文件夹时只删除校验过且未改动的原文件，复制期间新添或改动的留在原处 |
 | `background.rs` | 播放期间暂停后台工作的闸门 |
 | `multiview.rs` | 多屏同播：`MultiView` 的字段、进入/退出、格子位置计算。各部分拆在 `multiview/` 下 |
 | `multiview/pane.rs` | 一个额外 Pane：自己的 Player 和视频目标；关闭时回收视频目标 |
@@ -232,15 +232,16 @@ macOS 脚本用 dylibbundler 把 libmpv 的依赖一起打进 `Contents/Framewor
 
 | 工作流 | 触发 | 作用 |
 |---|---|---|
-| `build.yml` | 推送 `v*` 标签、手动运行 | macOS arm64 与 Windows x64：单元测试、Lint、Windows 上用真实视频加载 libmpv、打包、试装和卸载安装程序、收集第三方源码；标签时发布 Release 并写 `SHA256SUMS`、`COMMIT` |
+| `build.yml` | 推送 `v*` 标签、手动运行 | macOS arm64 与 Windows x64：单元测试、Lint、Windows 上用真实视频加载 libmpv、打包、试装和卸载安装程序、收集第三方源码；标签时发布 Release 并写 `SHA256SUMS`、`COMMIT`。macOS 收集源码时（`scripts/collect-sources-macos.py`）源站下载失败会换用镜像，校验和不变 |
 | `cache.yml` | 推送到 main（源码或依赖变化时）、手动运行 | 预热 Rust 编译缓存。标签构建只能读取 main 分支保存的缓存，所以由它在 main 上填充 |
 
 ### 发布步骤
 
-1. 更新 `Cargo.toml` 版本（`Cargo.lock` 随之更新）。
+1. 更新 `Cargo.toml` 版本，运行一次 `cargo build` 让 `Cargo.lock` 随之更新。
 2. 在 `CHANGELOG.md` 和 `CHANGELOG.en.md` 顶部添加该版本的用户向条目。
-3. 提交 `Release x.y.z`，打带注释的标签 `vx.y.z`，推送 main 和标签。
-4. 等 `build.yml` 完成，检查 Release 附件：dmg、setup.exe、zip、`SHA256SUMS`、`COMMIT`、第三方源码包。
+3. 运行 `cargo test --locked` 和 `cargo clippy --locked --all-targets -- -D warnings`（与 CI 相同）。
+4. 提交 `Release x.y.z`，打带注释的标签 `vx.y.z`，推送 main 和标签。
+5. 等 `build.yml` 完成，检查 Release 附件：dmg、setup.exe、zip、`SHA256SUMS`、`COMMIT`、第三方源码包。
 
 ## 11. 排错
 
@@ -254,7 +255,7 @@ macOS 脚本用 dylibbundler 把 libmpv 的依赖一起打进 `Contents/Framewor
 ## 12. 开发约定
 
 - **源码不含中文**：界面文字用英文写在代码里作为键，`tr("…")` / `tf("…{}…", &[..])` 取译文，中文放在 `locales/zh-CN.tsv`（英文键、制表符、中文）。源文件出现中文、或某个键缺少中文时测试失败。英文相同但中文不同的文字在键后加 `|语境`（如 `Off|short`），界面上不显示。
-- **测试**：`cargo test`（约 140 个单元测试，覆盖播放规则、设置往返、布局、更新解析、文件移动等）；`cargo clippy --all-targets` 保持零警告。
+- **测试**：`cargo test`（约 160 个单元测试，覆盖播放规则、设置往返、布局、更新解析、文件移动等）；`cargo clippy --all-targets` 保持零警告。
 - **注释**：模块顶部 `//!` 说明职责和关键取舍；注释写“为什么”，不复述代码。
 - **提交信息**：用一句话描述用户能感知的变化（如“Free multi-view panes and their video memory when they close”）。
 - **CHANGELOG**：中英文同步，每条写给用户看，会显示在应用内更新对话框中。
