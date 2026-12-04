@@ -95,7 +95,8 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
         let mut again = true;
         while again {
             again = false;
-            match recover_moves(lib, &quit).and_then(|()| walk_all(lib, &send, &quit)) {
+            recover_moves(lib, &quit);
+            match walk_all(lib, &send, &quit) {
                 Ok(true) => return,
                 Ok(false) => {}
                 Err(err) => {
@@ -131,18 +132,22 @@ fn open_catalog(quit: &AtomicBool) -> rusqlite::Result<Option<Library>> {
     Ok(None)
 }
 
-fn recover_moves(lib: &Library, quit: &AtomicBool) -> rusqlite::Result<()> {
+fn recover_moves(lib: &Library, quit: &AtomicBool) {
     let path = library::move_journal::path();
     while !quit.load(Ordering::Relaxed) {
         match library::move_journal::recover(&path, lib) {
             Ok(true) => break,
             Ok(false) => {}
             Err(err) if database_busy(&err) => {}
-            Err(err) => return Err(err),
+            Err(err) => {
+                // A broken journal must not stop every scan from now on.
+                eprintln!("Couldn't replay pending library moves: {err}");
+                library::move_journal::set_aside(&path);
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
 }
 
 /// Probes files on a few threads, each with its own mpv instance, which is

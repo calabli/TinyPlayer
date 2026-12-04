@@ -83,16 +83,29 @@ pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
+    let c_from = CString::new(from.as_os_str().as_bytes())?;
+    let c_to = CString::new(to.as_os_str().as_bytes())?;
     // Both paths are NUL-terminated and live through the system call.
     #[cfg(target_os = "macos")]
-    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    let rc = unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) };
     #[cfg(target_os = "linux")]
     let rc = unsafe {
-        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
+        libc::renameat2(libc::AT_FDCWD, c_from.as_ptr(), libc::AT_FDCWD, c_to.as_ptr(), libc::RENAME_NOREPLACE)
     };
-    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    // exFAT, FAT and some network shares don't offer the exclusive flag
+    // (ENOTSUP on macOS, EINVAL on Linux). Those get a check, then a plain
+    // rename: a name taken in between is the only gap, as before 0.1.39.
+    if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+        if to.symlink_metadata().is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        return fs::rename(from, to);
+    }
+    Err(err)
 }
 
 #[cfg(windows)]
@@ -426,6 +439,24 @@ impl Drop for Mover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point `TINYPLAYER_MOVE_TEST_DIR` at a folder on an exFAT or FAT drive,
+    /// which has no exclusive rename, and run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn renames_keep_both_files_without_an_exclusive_rename() {
+        let Ok(root) = std::env::var("TINYPLAYER_MOVE_TEST_DIR") else { return };
+        let dir = Path::new(&root).join(format!("tinyplayer-excl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.mp4"), b"old").unwrap();
+        fs::write(dir.join("new"), b"new").unwrap();
+        assert_eq!(rename_exclusive(&dir.join("new"), &dir.join("a.mp4")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(rename_into(&dir.join("new"), &dir, OsStr::new("a.mp4")).unwrap(), dir.join("a (2).mp4"));
+        assert_eq!(fs::read(dir.join("a.mp4")).unwrap(), b"old");
+        assert_eq!(fs::read(dir.join("a (2).mp4")).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tinyplayer-move-{}-{name}", std::process::id()));

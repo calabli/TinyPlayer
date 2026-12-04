@@ -81,11 +81,16 @@ impl App {
         self.lock.password = sealed;
     }
 
-    pub(super) fn clear_library(&mut self, ctx: &egui::Context) {
-        self.library.clear();
+    /// Returns false if the database was busy and nothing was cleared.
+    pub(super) fn clear_library(&mut self, ctx: &egui::Context) -> bool {
+        if !self.library.clear() {
+            self.show_osd(ctx, tr("Couldn't clear the library. Try again in a moment."));
+            return false;
+        }
         self.scanner.scan();
         self.show_library = false;
         self.show_osd(ctx, tr("Library cleared"));
+        true
     }
 
     pub(super) fn lock_dialogs(&mut self, ctx: &egui::Context, id: egui::Id) {
@@ -227,7 +232,7 @@ impl App {
                 if !needs_password || library_lock::verify(sealed, password) {
                     step.close = true;
                     let ctx = ctx.clone();
-                    step.then = Some(Box::new(move |app| app.clear_library(&ctx)));
+                    step.then = Some(Box::new(move |app| { app.clear_library(&ctx); }));
                 } else {
                     *error = true;
                     password.clear();
@@ -250,8 +255,10 @@ impl App {
                 step.close = true;
                 let ctx = ctx.clone();
                 step.then = Some(Box::new(move |app| {
-                    app.clear_library(&ctx);
-                    app.save_lock(None);
+                    // The password goes only with the library it protects.
+                    if app.clear_library(&ctx) {
+                        app.save_lock(None);
+                    }
                 }));
             }
         });

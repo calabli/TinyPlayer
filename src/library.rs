@@ -249,14 +249,16 @@ impl Library {
     }
 
     /// Forgets the whole library, in one step. Play history stays.
-    pub fn clear(&self) {
-        if !self.begin() {
-            return;
-        }
-        for table in ["video_tags", "tags", "collection_items", "collections", "folder_set_items", "folder_sets", "dup_ignored", "videos", "folders"] {
-            let _ = self.db.execute(&format!("DELETE FROM {table}"), []);
-        }
-        self.commit();
+    /// Returns false if the database stayed busy or failed, with nothing removed.
+    pub fn clear(&self) -> bool {
+        let clear = || -> rusqlite::Result<()> {
+            let tx = self.write_transaction(BUSY_TIMEOUT)?;
+            for table in ["video_tags", "tags", "collection_items", "collections", "folder_set_items", "folder_sets", "dup_ignored", "videos", "folders"] {
+                tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+            tx.commit()
+        };
+        clear().is_ok()
     }
 
     /// Drops rows a scan added for a folder that's since been removed.
@@ -821,7 +823,7 @@ mod tests {
         lib.add_tag(lib.videos()[0].id, "t");
         lib.create_collection("Watch later");
         lib.create_folder_set("s", &[folder]);
-        lib.clear();
+        assert!(lib.clear());
         assert!(lib.videos().is_empty());
         assert!(lib.folders().is_empty());
         assert!(lib.folder_sets().is_empty());
@@ -941,6 +943,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_clear_that_cannot_get_the_lock_reports_it_and_keeps_everything() {
+        let (lib, dir) = temp_lib("busy-clear");
+        let media = dir.join("media");
+        lib.add_folder(media.to_str().unwrap()).unwrap();
+        let other = Connection::open(dir.join("t.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(!lib.clear());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(lib.folders().len(), 1);
+        assert!(lib.clear());
+        assert!(lib.folders().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn temp_lib(name: &str) -> (Library, PathBuf) {
         let dir = std::env::temp_dir().join(format!("tp-lib-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1025,7 +1042,7 @@ mod tests {
         let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
         lib.upsert_file(folder, &media.join("old.mp4"), 1, 1).unwrap();
         let stale = lib.pending_probe().remove(0);
-        lib.clear();
+        assert!(lib.clear());
         let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
         lib.upsert_file(folder, &media.join("new.mp4"), 2, 2).unwrap();
         let current = lib.pending_probe().remove(0);

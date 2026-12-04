@@ -330,6 +330,7 @@ Clear library	清除媒体库
 Removes all folders, tags, and sets. Video files stay.	移除全部文件夹、标签和集合，不删除视频文件
 Clear	清除
 Library cleared	媒体库已清除
+Couldn't clear the library. Try again in a moment.	无法清除媒体库，请稍后再试。
 Wrong password	密码不对
 Enter the library password	输入媒体库密码
 Password	密码
