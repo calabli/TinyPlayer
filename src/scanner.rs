@@ -10,8 +10,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use eframe::egui;
+use sha2::{Digest, Sha256};
 
-use crate::library::{self, Library};
+use crate::library::{self, Folder, Library, ProbeJob};
 use crate::playlist::is_media;
 use crate::probe::{Info, Prober};
 
@@ -99,7 +100,7 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
 /// released when done (tens of MB each). If libmpv can't start, scanning still
 /// works; files just have no thumbnail or duration yet. Results are written
 /// here, on one connection. Returns true if the app is quitting.
-fn probe_all(lib: &Library, pending: Vec<(i64, String)>, cmds: &Receiver<Cmd>, send: &dyn Fn(Msg), again: &mut bool, quit: &AtomicBool) -> bool {
+fn probe_all(lib: &Library, pending: Vec<ProbeJob>, cmds: &Receiver<Cmd>, send: &dyn Fn(Msg), again: &mut bool, quit: &AtomicBool) -> bool {
     let total = pending.len();
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, MAX_PROBERS);
     let thumbs = Library::thumbs_dir();
@@ -121,9 +122,17 @@ fn probe_all(lib: &Library, pending: Vec<(i64, String)>, cmds: &Receiver<Cmd>, s
                         break;
                     }
                     let next = queue.lock().ok().and_then(|mut q| q.pop_front());
-                    let Some((id, path)) = next else { break };
-                    let info = prober.probe(Path::new(&path), &thumbs.join(format!("{id}.jpg")));
-                    if tx.send((id, info)).is_err() {
+                    let Some(job) = next else { break };
+                    // A late probe must never overwrite the thumbnail for a
+                    // different file or revision that reused this row ID.
+                    let mut hash = Sha256::new();
+                    hash.update(job.size.to_le_bytes());
+                    hash.update(job.mtime.to_le_bytes());
+                    hash.update(job.path.as_bytes());
+                    let hash: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                    let thumb = thumbs.join(format!("{}-{hash}.jpg", job.id));
+                    let info = prober.probe(Path::new(&job.path), &thumb);
+                    if tx.send((job, info)).is_err() {
                         break;
                     }
                 }
@@ -180,13 +189,12 @@ fn probe_all(lib: &Library, pending: Vec<(i64, String)>, cmds: &Receiver<Cmd>, s
 
 /// Writes in one short burst: holding the database between files would keep
 /// the UI's own writes waiting.
-fn save_probes(lib: &Library, results: &mut Vec<(i64, Option<Info>)>) {
-    if results.is_empty() {
+fn save_probes(lib: &Library, results: &mut Vec<(ProbeJob, Option<Info>)>) {
+    if results.is_empty() || !lib.begin() {
         return;
     }
-    lib.begin();
-    for (id, info) in results.drain(..) {
-        lib.set_probe_result(id, info.as_ref());
+    for (job, info) in results.drain(..) {
+        lib.set_probe_result(&job, info.as_ref());
     }
     lib.commit();
 }
@@ -211,7 +219,7 @@ fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool) -> bool {
             found.push((path.to_path_buf(), meta.len(), mtime));
             count += 1;
             if found.len() >= WRITE_BATCH {
-                save_files(lib, folder.id, &mut found);
+                save_files(lib, &folder, &mut found, quit);
             }
             if last_report.elapsed() >= REPORT_EVERY {
                 send(Msg::Scanning(count));
@@ -221,21 +229,29 @@ fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool) -> bool {
         if quit.load(Ordering::Relaxed) {
             return true;
         }
-        save_files(lib, folder.id, &mut found);
-        lib.mark_missing(folder.id, &seen);
+        save_files(lib, &folder, &mut found, quit);
+        lib.mark_missing(&folder, &seen);
     }
     lib.remove_orphans();
     send(Msg::Scanning(count));
     false
 }
 
-fn save_files(lib: &Library, folder: i64, found: &mut Vec<(PathBuf, u64, i64)>) {
+fn save_files(lib: &Library, folder: &Folder, found: &mut Vec<(PathBuf, u64, i64)>, quit: &AtomicBool) {
     if found.is_empty() {
         return;
     }
-    lib.begin();
+    if quit.load(Ordering::Relaxed) || !lib.begin() {
+        found.clear();
+        return;
+    }
+    if !lib.folder_is_current(folder) {
+        lib.rollback();
+        found.clear();
+        return;
+    }
     for (path, size, mtime) in found.drain(..) {
-        lib.upsert_file(folder, &path, size, mtime);
+        lib.upsert_file(folder.id, &path, size, mtime);
     }
     lib.commit();
 }

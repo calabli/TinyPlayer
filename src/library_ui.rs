@@ -785,9 +785,10 @@ impl LibraryView {
             }
             y += 28.0;
         }
-        if let (Some(id), Some(lib)) = (remove_folder, &self.lib) {
-            lib.remove_folder(id);
-            self.dirty = true;
+        if let (Some(id), Some(lib)) = (remove_folder, &self.lib)
+            && lib.remove_folder(id).is_ok() {
+                self.dirty = true;
+                self.rescan = true;
         }
         if let Some(path) = check_folder {
             self.check_duplicates(path);

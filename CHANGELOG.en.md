@@ -4,6 +4,13 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.39
+
+- Moving files with the same name at the same time preserves both copies. Cross-drive moves leave new or changed source files in place. Undo tries to restore the original filename first
+- Private mode applies to every video in Multi-view. Turning it off no longer saves playback progress from the private session
+- Clearing the library or removing a folder no longer lets old scan results or favorites attach to the wrong videos. Removing a subfolder keeps videos still covered by a watched parent folder
+- Watch time is split correctly at the hour and at midnight. Press Esc in borderless Multi-view to restore the window frame
+
 ## 0.1.38
 
 - Reorganized the player window's code behind the scenes. Nothing you see changes, but future fixes and improvements get easier and safer

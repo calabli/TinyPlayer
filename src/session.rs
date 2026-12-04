@@ -83,6 +83,25 @@ impl Tracker {
         !self.incognito && self.store.is_some()
     }
 
+    pub fn set_incognito(&mut self, incognito: bool) {
+        if self.incognito == incognito {
+            return;
+        }
+        if incognito {
+            self.save();
+            self.watch.tick(false, self.store.as_ref(), true);
+        }
+        self.incognito = incognito;
+        self.last_tick = None;
+        if let Some(cur) = &mut self.current {
+            cur.started_at = history::now_secs();
+            cur.watched = 0.0;
+            cur.event_id = None;
+            cur.counted = false;
+            cur.since_save = 0.0;
+        }
+    }
+
     /// Saves the settings without holding up the UI for long. If another
     /// window or a scan has the database, `tick` tries again a second later.
     pub fn save_settings(&mut self) {
@@ -157,7 +176,7 @@ impl Tracker {
         self.watch.tick(counting, self.store.as_ref(), false);
 
         let Some(cur) = &mut self.current else { return };
-        if state.path != cur.path || state.idle {
+        if self.incognito || state.path != cur.path || state.idle {
             return;
         }
         cur.title.clone_from(&state.title);
@@ -175,13 +194,12 @@ impl Tracker {
             let needed = history::COUNT_AFTER_SECS.min(state.duration * 0.1);
             if cur.watched >= needed {
                 cur.counted = true;
-                if !self.incognito
-                    && let (Some(store), Some(key)) = (&self.store, &cur.key) {
-                        cur.event_id = store.record_play(key, &cur.path, cur.started_at);
-                        if cur.event_id.is_some() {
-                            cur.plays += 1;
-                        }
+                if let (Some(store), Some(key)) = (&self.store, &cur.key) {
+                    cur.event_id = store.record_play(key, &cur.path, cur.started_at);
+                    if cur.event_id.is_some() {
+                        cur.plays += 1;
                     }
+                }
             }
         }
 
@@ -251,5 +269,39 @@ impl Tracker {
 
     pub fn current_play_count(&self) -> i64 {
         self.current.as_ref().map_or(0, |c| c.plays)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaving_private_mode_does_not_save_private_progress() {
+        let dir = std::env::temp_dir().join(format!("tinyplayer-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("video.mp4");
+        std::fs::write(&file, b"sample").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let key = history::file_key(&path).unwrap();
+        let mut tracker = Tracker {
+            store: Some(Store::open(std::path::Path::new(":memory:")).unwrap()),
+            settings: Settings { remember: true, ..Settings::default() },
+            incognito: false,
+            current: None,
+            last_tick: None,
+            unsaved_since: None,
+            watch: Watcher::default(),
+        };
+        tracker.set_incognito(true);
+        let state = State { path, position: 90.0, duration: 600.0, ..Default::default() };
+        tracker.file_loaded(&state);
+        for _ in 0..6 {
+            tracker.last_tick = Some(Instant::now() - std::time::Duration::from_secs(1));
+            tracker.tick(&state);
+        }
+        tracker.set_incognito(false);
+        tracker.finish();
+        assert!(tracker.store.as_ref().unwrap().position(&key).is_none());
     }
 }

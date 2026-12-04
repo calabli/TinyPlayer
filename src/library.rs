@@ -21,6 +21,14 @@ pub struct Folder {
     pub missing: i64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProbeJob {
+    pub id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Collection {
     pub id: i64,
@@ -182,17 +190,25 @@ impl Library {
 
     /// Groups writes until [`Self::commit`], which is far faster than
     /// committing each of thousands on its own.
-    pub fn begin(&self) {
-        let _ = self.db.execute_batch("BEGIN IMMEDIATE");
+    pub fn begin(&self) -> bool {
+        self.db.execute_batch("BEGIN IMMEDIATE").is_ok()
     }
 
     pub fn commit(&self) {
-        let _ = self.db.execute_batch("COMMIT");
+        if self.db.execute_batch("COMMIT").is_err() {
+            self.rollback();
+        }
+    }
+
+    pub fn rollback(&self) {
+        let _ = self.db.execute_batch("ROLLBACK");
     }
 
     /// Forgets the whole library, in one step. Play history stays.
     pub fn clear(&self) {
-        self.begin();
+        if !self.begin() {
+            return;
+        }
         for table in ["video_tags", "tags", "collection_items", "collections", "folder_set_items", "folder_sets", "dup_ignored", "videos", "folders"] {
             let _ = self.db.execute(&format!("DELETE FROM {table}"), []);
         }
@@ -201,7 +217,13 @@ impl Library {
 
     /// Drops rows a scan added for a folder that's since been removed.
     pub fn remove_orphans(&self) {
-        let _ = self.db.execute("DELETE FROM videos WHERE folder_id NOT IN (SELECT id FROM folders)", []);
+        let _ = self.db.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM videos WHERE folder_id NOT IN (SELECT id FROM folders);
+             DELETE FROM collection_items WHERE video_id NOT IN (SELECT id FROM videos);
+             DELETE FROM video_tags WHERE video_id NOT IN (SELECT id FROM videos);
+             COMMIT;",
+        ).inspect_err(|_| { let _ = self.db.execute_batch("ROLLBACK"); });
     }
 
     /// Adds a watched folder. Returns its id (existing id if already added).
@@ -216,14 +238,33 @@ impl Library {
     }
 
     /// Removes a folder and its videos from the library (files are untouched).
-    pub fn remove_folder(&self, id: i64) {
-        let _ = self.db.execute(
-            "DELETE FROM video_tags WHERE video_id IN (SELECT id FROM videos WHERE folder_id = ?1)",
-            [id],
-        );
-        let _ = self.db.execute("DELETE FROM videos WHERE folder_id = ?1", [id]);
-        let _ = self.db.execute("DELETE FROM folders WHERE id = ?1", [id]);
-        let _ = self.db.execute("DELETE FROM folder_set_items WHERE folder_id = ?1", [id]);
+    pub fn remove_folder(&self, id: i64) -> rusqlite::Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let mut roots = {
+            let mut stmt = tx.prepare("SELECT id, path FROM folders WHERE id != ?1")?;
+            stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        roots.sort_by_key(|(_, root)| std::cmp::Reverse(root.components().count()));
+
+        {
+            let mut stmt = tx.prepare("SELECT id, path FROM videos WHERE folder_id = ?1")?;
+            let videos = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut reassign = tx.prepare("UPDATE videos SET folder_id = ?1 WHERE id = ?2")?;
+            for (video, path) in videos {
+                if let Some((replacement, _)) = roots.iter().find(|(_, root)| Path::new(&path).starts_with(root)) {
+                    reassign.execute(params![replacement, video])?;
+                }
+            }
+        }
+        for table in ["video_tags", "collection_items"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE video_id IN (SELECT id FROM videos WHERE folder_id = ?1)"), [id])?;
+        }
+        tx.execute("DELETE FROM videos WHERE folder_id = ?1", [id])?;
+        tx.execute("DELETE FROM folder_set_items WHERE folder_id = ?1", [id])?;
+        tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+        tx.commit()
     }
 
     pub fn folder_sets(&self) -> Vec<FolderSet> {
@@ -341,6 +382,10 @@ impl Library {
             .unwrap_or_default()
     }
 
+    pub fn folder_is_current(&self, folder: &Folder) -> bool {
+        self.db.query_row("SELECT 1 FROM folders WHERE id = ?1 AND path = ?2", params![folder.id, folder.path], |_| Ok(())).is_ok()
+    }
+
     // ---- Videos ----
 
     /// Inserts or refreshes a file found by the scanner. Returns true if the
@@ -383,40 +428,46 @@ impl Library {
         }
     }
 
-    /// Flags every video of `folder_id` not in `seen` as missing.
-    pub fn mark_missing(&self, folder_id: i64, seen: &std::collections::HashSet<String>) {
+    /// Flags unseen videos as missing while the scan still owns this folder.
+    pub fn mark_missing(&self, folder: &Folder, seen: &std::collections::HashSet<String>) {
         let Ok(mut stmt) = self.db.prepare("SELECT id, path FROM videos WHERE folder_id = ?1 AND missing = 0") else {
             return;
         };
-        let missing_ids: Vec<i64> = stmt
-            .query_map([folder_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-            .map(|it| it.flatten().filter(|(_, path)| !seen.contains(path)).map(|(id, _)| id).collect())
+        let missing: Vec<(i64, String)> = stmt
+            .query_map([folder.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map(|it| it.flatten().filter(|(_, path)| !seen.contains(path)).collect())
             .unwrap_or_default();
         drop(stmt);
-        if missing_ids.is_empty() {
+        if missing.is_empty() || !self.begin() {
             return;
         }
-        self.begin();
-        for id in missing_ids {
-            let _ = self.db.execute("UPDATE videos SET missing = 1 WHERE id = ?1", [id]);
+        if !self.folder_is_current(folder) {
+            self.rollback();
+            return;
+        }
+        for (id, path) in missing {
+            let _ = self.db.execute(
+                "UPDATE videos SET missing = 1 WHERE id = ?1 AND path = ?2 AND folder_id = ?3",
+                params![id, path, folder.id],
+            );
         }
         self.commit();
     }
 
     /// Videos still waiting for duration/thumbnail, newest first.
-    pub fn pending_probe(&self) -> Vec<(i64, String)> {
+    pub fn pending_probe(&self) -> Vec<ProbeJob> {
         let Ok(mut stmt) = self
             .db
-            .prepare("SELECT id, path FROM videos WHERE probed = 0 AND missing = 0 ORDER BY added_at DESC, id DESC")
+            .prepare("SELECT id, path, size, mtime FROM videos WHERE probed = 0 AND missing = 0 ORDER BY added_at DESC, id DESC")
         else {
             return Vec::new();
         };
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        stmt.query_map([], |r| Ok(ProbeJob { id: r.get(0)?, path: r.get(1)?, size: r.get(2)?, mtime: r.get(3)? }))
             .map(|it| it.flatten().collect())
             .unwrap_or_default()
     }
 
-    pub fn set_probe_result(&self, id: i64, info: Option<&crate::probe::Info>) {
+    pub fn set_probe_result(&self, job: &ProbeJob, info: Option<&crate::probe::Info>) {
         match info {
             Some(i) => {
                 let thumb = i.thumb.as_ref().map(|t| t.to_string_lossy().into_owned());
@@ -424,12 +475,16 @@ impl Library {
                 // on the next scan, keeping what was read meanwhile.
                 let probed = if i.timed_out && thumb.is_none() { 0 } else { 1 };
                 let _ = self.db.execute(
-                    "UPDATE videos SET duration = ?2, width = ?3, height = ?4, thumb = ?5, probed = ?6 WHERE id = ?1",
-                    params![id, i.duration, i.width, i.height, thumb, probed],
+                    "UPDATE videos SET duration = ?5, width = ?6, height = ?7, thumb = ?8, probed = ?9
+                     WHERE id = ?1 AND path = ?2 AND size = ?3 AND mtime = ?4 AND probed = 0 AND missing = 0",
+                    params![job.id, job.path, job.size, job.mtime, i.duration, i.width, i.height, thumb, probed],
                 );
             }
             None => {
-                let _ = self.db.execute("UPDATE videos SET probed = 2 WHERE id = ?1", [id]);
+                let _ = self.db.execute(
+                    "UPDATE videos SET probed = 2 WHERE id = ?1 AND path = ?2 AND size = ?3 AND mtime = ?4 AND probed = 0 AND missing = 0",
+                    params![job.id, job.path, job.size, job.mtime],
+                );
             }
         }
     }
@@ -786,7 +841,7 @@ mod tests {
         let folder = lib.add_folder(dir.to_str().unwrap()).unwrap();
         let set = lib.create_folder_set("Films", &[folder]).unwrap();
         assert_eq!(lib.folder_sets()[0].folders, [folder]);
-        lib.remove_folder(folder);
+        lib.remove_folder(folder).unwrap();
         assert!(lib.folder_sets()[0].folders.is_empty());
         lib.delete_folder_set(set);
         assert!(lib.folder_sets().is_empty());
@@ -798,8 +853,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn temp_lib() -> (Library, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("tp-lib-test-{}", std::process::id()));
+    fn temp_lib(name: &str) -> (Library, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tp-lib-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("media")).unwrap();
         let lib = Library::open(&dir.join("t.db")).unwrap();
@@ -808,7 +863,7 @@ mod tests {
 
     #[test]
     fn scan_tag_and_remove() {
-        let (lib, dir) = temp_lib();
+        let (lib, dir) = temp_lib("scan");
         let media = dir.join("media");
         let file = media.join("\u{7B2C}1\u{8BB2}.mp4");
         std::fs::write(&file, b"x").unwrap();
@@ -842,11 +897,56 @@ mod tests {
         assert!(lib.videos()[0].collections.is_empty());
         assert_eq!(lib.video_id_for_path(&canon.to_string_lossy()), Some(v.id));
 
-        lib.mark_missing(fid, &Default::default());
+        lib.mark_missing(&lib.folders()[0], &Default::default());
         assert!(lib.videos().is_empty(), "missing files are hidden");
 
-        lib.remove_folder(fid);
+        lib.remove_folder(fid).unwrap();
         assert!(lib.folders().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn removing_overlapping_roots_keeps_the_video_and_then_clears_its_favorite() {
+        let (lib, dir) = temp_lib("overlap");
+        let parent = dir.join("media");
+        let child = parent.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let parent_id = lib.add_folder(parent.to_str().unwrap()).unwrap();
+        let child_id = lib.add_folder(child.to_str().unwrap()).unwrap();
+        let old = child.canonicalize().unwrap().join("old.mp4");
+        lib.upsert_file(child_id, &old, 1, 1);
+        let old_id = lib.videos()[0].id;
+        assert!(lib.toggle_favorite(old_id));
+
+        lib.remove_folder(child_id).unwrap();
+        assert_eq!(lib.videos()[0].folder_id, parent_id);
+        assert_eq!(lib.videos()[0].id, old_id);
+        assert!(lib.is_favorite(old_id));
+
+        lib.remove_folder(parent_id).unwrap();
+        assert!(!lib.is_favorite(old_id));
+        let new_id = lib.add_folder(child.to_str().unwrap()).unwrap();
+        lib.upsert_file(new_id, &child.join("new.mp4"), 2, 2);
+        assert!(lib.videos()[0].collections.is_empty());
+    }
+
+    #[test]
+    fn a_late_probe_cannot_change_a_reused_video_id() {
+        let (lib, dir) = temp_lib("late-probe");
+        let media = dir.join("media");
+        let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+        lib.upsert_file(folder, &media.join("old.mp4"), 1, 1);
+        let stale = lib.pending_probe().remove(0);
+        lib.clear();
+        let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+        lib.upsert_file(folder, &media.join("new.mp4"), 2, 2);
+        let current = lib.pending_probe().remove(0);
+        assert_eq!(stale.id, current.id);
+
+        lib.set_probe_result(&stale, None);
+        lib.set_probe_result(&stale, Some(&crate::probe::Info { duration: 99.0, ..Default::default() }));
+        assert_eq!(lib.videos()[0].duration, 0.0);
+        assert_eq!(lib.pending_probe(), [current]);
+    }
+
 }

@@ -358,6 +358,7 @@ About {} min left	还剩约 {} 分钟
 About {} h {} min left	还剩约 {} 小时 {} 分钟
 Comparing {}%	正在比较 {}%
 Moved {}, {} failed. Failed items stayed where they were.	已剪切 {} 项，{} 项失败，失败的还在原位置
+Moved {}, {} failed, {} copied with originals left behind.	已移动 {} 项，{} 项失败，{} 项已复制且保留了部分或全部原文件
 Moved {} items	已剪切 {} 项
 Disk not connected · {} videos remembered	硬盘未连接 · 保留了 {} 个视频的记录
 Disk not connected. It comes back when you plug it in.	硬盘未连接，接上后会自动恢复

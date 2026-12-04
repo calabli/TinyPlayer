@@ -150,6 +150,7 @@ struct Progress {
     verifying: bool,
     moved: usize,
     failed: usize,
+    partial: usize,
     jobs: usize,
 }
 
@@ -362,26 +363,44 @@ impl Manager {
                 }
                 Ok(Msg::Copied { done, total }) => (self.progress.done, self.progress.total) = (done, total),
                 Ok(Msg::Verifying) => self.progress.verifying = true,
-                Ok(Msg::Moved { job, to }) => {
-                    record(job.id, to.clone(), job.folder_id);
-                    if let (Some(dir), Some(folder)) = (job.from.parent(), self.origins.get(&job.id)) {
-                        self.undo_moves.push(Task::File(Job { id: job.id, from: to, to_dir: dir.to_path_buf(), folder_id: *folder }));
+                Ok(Msg::Moved { job, to, source_left }) => {
+                    if source_left {
+                        self.progress.partial += 1;
+                    } else {
+                        record(job.id, to.clone(), job.folder_id);
+                        if let (Some(dir), Some(folder)) = (job.from.parent(), self.origins.get(&job.id)) {
+                            self.undo_moves.push(Task::File(Job {
+                                id: job.id, from: to, to_dir: dir.to_path_buf(),
+                                to_name: job.from.file_name().map(Into::into), folder_id: *folder,
+                            }));
+                        }
+                        self.progress.moved += 1;
                     }
-                    self.progress.moved += 1;
                     changed = true;
                 }
-                Ok(Msg::FolderMoved { job, to }) => {
+                Ok(Msg::FolderMoved { job, to, source_left }) => {
                     let mut origin = job.folder_id;
                     for v in videos {
                         if let Ok(rest) = Path::new(&v.path).strip_prefix(&job.from) {
+                            let dest = to.join(rest);
+                            if source_left && (Path::new(&v.path).symlink_metadata().is_ok() || !dest.is_file()) {
+                                continue;
+                            }
                             origin = v.folder_id;
-                            record(v.id, to.join(rest), job.folder_id);
+                            record(v.id, dest, job.folder_id);
                         }
                     }
-                    if let Some(dir) = job.from.parent() {
-                        self.undo_moves.push(Task::Folder(FolderJob { from: to, to_dir: dir.to_path_buf(), folder_id: origin }));
+                    if source_left {
+                        self.progress.partial += 1;
+                    } else {
+                        if let Some(dir) = job.from.parent() {
+                            self.undo_moves.push(Task::Folder(FolderJob {
+                                from: to, to_dir: dir.to_path_buf(),
+                                to_name: job.from.file_name().map(Into::into), folder_id: origin,
+                            }));
+                        }
+                        self.progress.moved += 1;
                     }
-                    self.progress.moved += 1;
                     changed = true;
                 }
                 Ok(Msg::Failed) => self.progress.failed += 1,
@@ -398,14 +417,17 @@ impl Manager {
             self.selected.clear();
             self.selected_dirs.clear();
             let (moved, failed) = (self.progress.moved, self.progress.failed);
-            let text = if failed > 0 {
+            let partial = self.progress.partial;
+            let text = if partial > 0 {
+                tf("Moved {}, {} failed, {} copied with originals left behind.", &[&moved, &failed, &partial])
+            } else if failed > 0 {
                 tf("Moved {}, {} failed. Failed items stayed where they were.", &[&moved, &failed])
             } else if moved > 0 {
                 tf("Moved {} items", &[&moved])
             } else {
                 tr("Cancelled. The originals are unchanged.").to_string()
             };
-            let undo = (moved > 0).then_some(Undo::Moves);
+            let undo = (!self.undo_moves.is_empty()).then_some(Undo::Moves);
             self.say(ctx, text, undo);
             ctx.request_repaint();
         } else {
@@ -1346,14 +1368,14 @@ impl Manager {
                                     let mut jobs: Vec<Task> = top_folders
                                         .iter()
                                         .filter(|f| f.parent() != Some(dir.path.as_path()))
-                                        .map(|f| Task::Folder(FolderJob { from: (*f).clone(), to_dir: dir.path.clone(), folder_id: dir.root }))
+                                        .map(|f| Task::Folder(FolderJob { from: (*f).clone(), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root }))
                                         .collect();
                                     jobs.extend(
                                         chosen(ids)
                                             .iter()
                                             .filter(|v| Path::new(&v.path).parent() != Some(dir.path.as_path()))
                                             .filter(|v| !top_folders.iter().any(|f| Path::new(&v.path).starts_with(f)))
-                                            .map(|v| Task::File(Job { id: v.id, from: PathBuf::from(&v.path), to_dir: dir.path.clone(), folder_id: dir.root })),
+                                            .map(|v| Task::File(Job { id: v.id, from: PathBuf::from(&v.path), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root })),
                                     );
                                     if jobs.is_empty() {
                                         *error = Some("The videos are already here");
@@ -1507,7 +1529,7 @@ impl Manager {
         let fraction = if copying { self.progress.done as f32 / self.progress.total as f32 } else { 0.0 };
         egui::Modal::new(ui.scope_id().with("manage_progress")).show(&ctx, |ui| {
             ui.set_width(380.0);
-            let index = (self.progress.moved + self.progress.failed + 1).min(self.progress.jobs.max(1));
+            let index = (self.progress.moved + self.progress.failed + self.progress.partial + 1).min(self.progress.jobs.max(1));
             ui.label(tf("Moving {} of {}", &[&index, &self.progress.jobs]));
             ui.colored_label(theme::text_2(), self.progress.name.as_str());
             ui.add_space(6.0);
@@ -1618,7 +1640,10 @@ fn rename_video(from: &Path, stem: &str) -> Result<PathBuf, &'static str> {
     if to.exists() && !same_file {
         return Err("That name is already taken");
     }
-    std::fs::rename(from, &to).map_err(|_| "Couldn't rename this file")?;
+    let renamed = if same_file { std::fs::rename(from, &to) } else { crate::file_move::rename_exclusive(from, &to) };
+    renamed.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists { "That name is already taken" } else { "Couldn't rename this file" }
+    })?;
     Ok(to)
 }
 

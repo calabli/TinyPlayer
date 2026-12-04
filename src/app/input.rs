@@ -58,13 +58,22 @@ impl App {
             }
             return;
         }
+        if cmd && shift && keys.contains(&Key::P) {
+            let incognito = !self.tracker.incognito;
+            self.set_incognito(incognito);
+            self.show_osd(ctx, if incognito { tr("Private mode on") } else { tr("Private mode off") });
+            return;
+        }
         // In multi-view, keys (full screen too) go to the focused slot.
         if self.multi.on {
             let toggle_frameless = !cmd && keys.contains(&Key::H) && self.multi.video_count(player) > 0;
-            if let Some(text) = self.multi.handle_keys(ctx, &keys, player) {
+            let (message, exit_frameless) = self.multi.handle_keys(ctx, &keys, player, self.frameless);
+            if let Some(text) = message {
                 self.show_osd(ctx, text);
             }
-            if toggle_frameless {
+            if exit_frameless {
+                self.set_frameless(ctx, false);
+            } else if toggle_frameless {
                 self.set_frameless(ctx, !self.tracker.settings.frameless);
             }
             return;
@@ -83,7 +92,6 @@ impl App {
         let mut want_zoom: Option<f64> = None;
         let mut want_view_reset = false;
         let mut want_vr = false;
-        let mut want_private = false;
         let mut want_chapter: Option<bool> = None;
 
 
@@ -105,7 +113,6 @@ impl App {
             }
             match key {
                 Key::O if cmd => open_dialog = true,
-                Key::P if cmd && shift => want_private = true,
                 Key::D if cmd && !s.idle => want_fav = true,
                 Key::E if cmd && !s.idle => want_reveal = true,
                 Key::Home if !s.idle => {
@@ -251,10 +258,6 @@ impl App {
         }
         if want_vr {
             self.toggle_vr(ctx);
-        }
-        if want_private {
-            self.tracker.incognito = !self.tracker.incognito;
-            self.show_osd(ctx, if self.tracker.incognito { tr("Private mode on") } else { tr("Private mode off") });
         }
         if want_on_top {
             self.toggle_on_top(ctx);

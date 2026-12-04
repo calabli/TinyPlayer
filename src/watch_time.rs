@@ -5,10 +5,11 @@
 //! it is playing. Time counts once while any of them plays, so four panes
 //! playing for ten minutes add ten minutes, not forty.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::history::{self, Store};
+use crate::history::Store;
 
 /// Gaps longer than this between ticks (sleep, a hung frame) aren't counted.
 const MAX_STEP: f64 = 1.0;
@@ -21,25 +22,36 @@ struct Clock {
     playing: u32,
     last: Option<Instant>,
     /// Counted but not written yet.
-    pending: f64,
+    pending: BTreeMap<i64, f64>,
 }
 
 impl Clock {
     const fn new() -> Self {
-        Self { playing: 0, last: None, pending: 0.0 }
+        Self { playing: 0, last: None, pending: BTreeMap::new() }
     }
 
-    fn advance(&mut self, now: Instant) {
+    fn advance(&mut self, now: Instant, wall_secs: f64) {
         if let Some(t) = self.last {
-            self.pending += now.saturating_duration_since(t).as_secs_f64().min(MAX_STEP);
+            let elapsed = now.saturating_duration_since(t).as_secs_f64().min(MAX_STEP);
+            // Local hour boundaries fall on minute boundaries, including
+            // zones whose UTC offset is not a whole hour.
+            let start = wall_secs - elapsed;
+            let minute = (start.floor() as i64).div_euclid(60) * 60;
+            let boundary = (minute + 60) as f64;
+            if elapsed > 0.0 {
+                *self.pending.entry(minute).or_default() += wall_secs.min(boundary) - start;
+                if wall_secs > boundary {
+                    *self.pending.entry(minute + 60).or_default() += wall_secs - boundary;
+                }
+            }
         }
         self.last = Some(now);
     }
 
     /// One tracker's report. `was` is what it reported last time.
-    fn report(&mut self, was: bool, playing: bool, now: Instant) {
+    fn report(&mut self, was: bool, playing: bool, now: Instant, wall_secs: f64) {
         if was {
-            self.advance(now);
+            self.advance(now, wall_secs);
         }
         match (was, playing) {
             (false, true) => {
@@ -58,13 +70,17 @@ impl Clock {
         }
     }
 
-    fn take(&mut self, force: bool) -> Option<f64> {
-        if self.pending >= FLUSH_SECS || (force && self.pending > 0.0) {
-            Some(std::mem::take(&mut self.pending))
+    fn take(&mut self, force: bool) -> BTreeMap<i64, f64> {
+        if force || self.pending.values().sum::<f64>() >= FLUSH_SECS {
+            std::mem::take(&mut self.pending)
         } else {
-            None
+            BTreeMap::new()
         }
     }
+}
+
+fn wall_secs() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |t| t.as_secs_f64())
 }
 
 static CLOCK: Mutex<Clock> = Mutex::new(Clock::new());
@@ -83,7 +99,7 @@ impl Watcher {
     /// Call on every tick. Writes a batch to `store` when one is due, or
     /// right away when `flush` is set (pause, file change, exit).
     pub fn tick(&mut self, playing: bool, store: Option<&Store>, flush: bool) {
-        clock().report(self.playing, playing, Instant::now());
+        clock().report(self.playing, playing, Instant::now(), wall_secs());
         // Stopping writes what's counted; another pane may play on.
         let flush = flush || (self.playing && !playing);
         self.playing = playing;
@@ -96,16 +112,18 @@ impl Watcher {
 impl Drop for Watcher {
     fn drop(&mut self) {
         if self.playing {
-            clock().report(true, false, Instant::now());
+            clock().report(true, false, Instant::now(), wall_secs());
         }
     }
 }
 
 fn write(store: &Store, force: bool) {
-    let Some(secs) = clock().take(force) else { return };
-    if !store.add_watch_time(history::now_secs(), secs) {
-        // Busy: keep it for the next batch.
-        clock().pending += secs;
+    let pending = clock().take(force);
+    for (at, secs) in pending {
+        if !store.add_watch_time(at, secs) {
+            // Busy: keep the original timestamp for the next batch.
+            *clock().pending.entry(at).or_default() += secs;
+        }
     }
 }
 
@@ -116,7 +134,7 @@ pub fn flush(store: &Store) {
 
 /// Forgets what's counted but not written (the stats were just cleared).
 pub fn discard() {
-    clock().pending = 0.0;
+    clock().pending.clear();
 }
 
 #[cfg(test)]
@@ -132,39 +150,49 @@ mod tests {
     fn overlapping_players_count_once() {
         let t0 = Instant::now();
         let mut c = Clock::new();
-        c.report(false, true, t0);
-        c.report(false, true, at(t0, 0.1));
+        c.report(false, true, t0, 0.0);
+        c.report(false, true, at(t0, 0.1), 0.1);
         for i in 1..=100 {
             let t = at(t0, i as f64 * 0.5);
-            c.report(true, true, t);
-            c.report(true, true, t);
+            c.report(true, true, t, i as f64 * 0.5);
+            c.report(true, true, t, i as f64 * 0.5);
         }
-        assert!((c.pending - 50.0).abs() < 0.01, "{}", c.pending);
+        assert!((c.pending.values().sum::<f64>() - 50.0).abs() < 0.01);
     }
 
     #[test]
     fn paused_time_and_long_gaps_dont_count() {
         let t0 = Instant::now();
         let mut c = Clock::new();
-        c.report(false, true, t0);
-        c.report(true, true, at(t0, 0.5));
-        c.report(true, false, at(t0, 1.0));
+        c.report(false, true, t0, 0.0);
+        c.report(true, true, at(t0, 0.5), 0.5);
+        c.report(true, false, at(t0, 1.0), 1.0);
         // Paused for a minute, then playing again.
-        c.report(false, true, at(t0, 61.0));
-        c.report(true, true, at(t0, 61.5));
+        c.report(false, true, at(t0, 61.0), 61.0);
+        c.report(true, true, at(t0, 61.5), 61.5);
         // The machine slept for an hour.
-        c.report(true, true, at(t0, 3661.5));
-        assert!((c.pending - 2.5).abs() < 0.01, "{}", c.pending);
+        c.report(true, true, at(t0, 3661.5), 3661.5);
+        assert!((c.pending.values().sum::<f64>() - 2.5).abs() < 0.01);
     }
 
     #[test]
     fn batches_wait_until_due_unless_forced() {
         let mut c = Clock::new();
-        c.pending = 10.0;
-        assert_eq!(c.take(false), None);
-        assert_eq!(c.take(true), Some(10.0));
-        assert_eq!(c.take(true), None);
-        c.pending = 31.0;
-        assert_eq!(c.take(false), Some(31.0));
+        c.pending.insert(0, 10.0);
+        assert!(c.take(false).is_empty());
+        assert_eq!(c.take(true), BTreeMap::from([(0, 10.0)]));
+        assert!(c.take(true).is_empty());
+        c.pending.insert(0, 31.0);
+        assert_eq!(c.take(false), BTreeMap::from([(0, 31.0)]));
     }
+
+    #[test]
+    fn a_tick_crossing_an_hour_boundary_is_split_before_flushing() {
+        let t0 = Instant::now();
+        let mut c = Clock::new();
+        c.report(false, true, t0, 86_399.5);
+        c.report(true, false, at(t0, 1.0), 86_400.5);
+        assert_eq!(c.take(true), BTreeMap::from([(86_340, 0.5), (86_400, 0.5)]));
+    }
+
 }

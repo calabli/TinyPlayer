@@ -2,24 +2,26 @@
 //! Across disks the file is copied under a temporary name and read back; the
 //! original goes only after the copy is known to be good.
 
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use sha2::{Digest, Sha256};
 
 const CHUNK: usize = 1 << 20;
-const PART_SUFFIX: &str = ".tinyplayer-part";
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct Job {
     pub id: i64,
     pub from: PathBuf,
     pub to_dir: PathBuf,
+    pub to_name: Option<OsString>,
     /// The library folder `to_dir` is in.
     pub folder_id: i64,
 }
@@ -29,6 +31,7 @@ pub struct Job {
 pub struct FolderJob {
     pub from: PathBuf,
     pub to_dir: PathBuf,
+    pub to_name: Option<OsString>,
     pub folder_id: i64,
 }
 
@@ -43,23 +46,128 @@ pub enum Msg {
     Started { name: String },
     Copied { done: u64, total: u64 },
     Verifying,
-    Moved { job: Job, to: PathBuf },
-    FolderMoved { job: FolderJob, to: PathBuf },
+    Moved { job: Job, to: PathBuf, source_left: bool },
+    FolderMoved { job: FolderJob, to: PathBuf, source_left: bool },
     Failed,
     Finished,
 }
 
-/// `name` in `dir`, or the first free `name (2)`, `name (3)`…
-fn free_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
+/// Try the requested filename, then numbered alternatives. The OS reserves
+/// each candidate atomically by refusing a rename over an existing entry.
+fn rename_into(from: &Path, dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or(name);
+    for n in 1.. {
+        let mut candidate = name.to_os_string();
+        if n > 1 {
+            candidate = stem.to_os_string();
+            candidate.push(format!(" ({n})"));
+            if let Some(ext) = path.extension() {
+                candidate.push(".");
+                candidate.push(ext);
+            }
+        }
+        let to = dir.join(candidate);
+        match rename_exclusive(from, &to) {
+            Ok(()) => return Ok(to),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+                || (e.kind() != io::ErrorKind::CrossesDevices && to.symlink_metadata().is_ok()) => {}
+            Err(e) => return Err(e),
+        }
     }
-    let (stem, ext) = match Path::new(name).extension() {
-        Some(e) => (Path::new(name).file_stem().map_or(name.into(), |s| s.to_string_lossy()), format!(".{}", e.to_string_lossy())),
-        None => (name.into(), String::new()),
+    unreachable!()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // Both paths are NUL-terminated and live through the system call.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
     };
-    (2..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap_or(first)
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(windows)]
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::PCWSTR;
+
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let path = std::path::absolute(path)?;
+        let mut chars: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if chars.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            let verbatim = match prefix.kind() {
+                Prefix::Disk(_) => Some((r"\\?\", 0)),
+                Prefix::UNC(..) => Some((r"\\?\UNC\", 2)),
+                _ => None,
+            };
+            if let Some((prefix, skip)) = verbatim {
+                chars = prefix.encode_utf16().chain(chars.into_iter().skip(skip)).collect();
+            }
+        }
+        chars.push(0);
+        Ok(chars)
+    }
+
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // No replace or copy flags: a collision or cross-volume move must fail.
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }
+        .map_err(|e| {
+            let code = e.code().0 as u32;
+            if code & 0xffff_0000 == 0x8007_0000 {
+                io::Error::from_raw_os_error((code & 0xffff) as i32)
+            } else {
+                io::Error::other(e)
+            }
+        })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub(crate) fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+struct Staging(PathBuf);
+
+impl Staging {
+    fn new(dir: &Path) -> io::Result<Self> {
+        loop {
+            let serial = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".tinyplayer-move-{}-{serial}", std::process::id()));
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&path);
+            match created {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Whether moving between these is a rename rather than a copy.
@@ -99,7 +207,7 @@ fn hash_file(path: &Path, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
     }
 }
 
-fn copy_then_verify(from: &Path, part: &Path, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<()> {
+fn copy_then_verify(from: &Path, part: &Path, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<Metadata> {
     let mut src = File::open(from)?;
     let meta = src.metadata()?;
     let mut dst = OpenOptions::new().write(true).create_new(true).open(part)?;
@@ -129,84 +237,121 @@ fn copy_then_verify(from: &Path, part: &Path, cancel: &AtomicBool, tx: &Sender<M
     if hash_file(part, cancel)? != hasher.finalize().to_vec() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(())
+    if done != meta.len() || !same_source(from, &meta) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(meta)
 }
 
-/// Moves one file. Whatever fails, the original is still in place.
-fn move_file(from: &Path, to_dir: &Path, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<PathBuf> {
-    let name = from.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_string_lossy().into_owned();
-    let to = free_path(to_dir, &name);
-    match fs::rename(from, &to) {
-        Ok(()) => return Ok(to),
+/// The original entry still names the regular file we read and its contents
+/// haven't been changed since we opened it.
+fn same_source(path: &Path, copied: &Metadata) -> bool {
+    let Ok(current) = fs::symlink_metadata(path) else { return false };
+    if !current.is_file() || current.len() != copied.len()
+        || !copied.modified().is_ok_and(|mtime| current.modified().ok() == Some(mtime)) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        current.dev() == copied.dev()
+            && current.ino() == copied.ino()
+            && current.ctime() == copied.ctime()
+            && current.ctime_nsec() == copied.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        current.created().ok() == copied.created().ok()
+    }
+}
+
+fn destination_name<'a>(from: &'a Path, name: Option<&'a OsStr>) -> io::Result<&'a OsStr> {
+    name.or_else(|| from.file_name()).ok_or(io::ErrorKind::InvalidInput.into())
+}
+
+fn move_file(from: &Path, to_dir: &Path, to_name: Option<&OsStr>, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<(PathBuf, bool)> {
+    let name = destination_name(from, to_name)?;
+    match rename_into(from, to_dir, name) {
+        Ok(to) => return Ok((to, false)),
         Err(e) if e.kind() != io::ErrorKind::CrossesDevices => return Err(e),
         Err(_) => {}
     }
-    let part = to_dir.join(format!("{name}{PART_SUFFIX}"));
-    let copied = copy_then_verify(from, &part, cancel, tx).and_then(|()| {
-        let to = free_path(to_dir, &name);
-        fs::rename(&part, &to).map(|()| to)
-    });
-    match copied {
-        Err(e) => {
-            let _ = fs::remove_file(&part);
-            Err(e)
-        }
-        Ok(to) => {
-            if let Err(e) = fs::remove_file(from) {
-                // Locked, say. Two copies would be worse than a failed move.
-                let _ = fs::remove_file(&to);
-                return Err(e);
+    let staging = Staging::new(to_dir)?;
+    let part = staging.0.join("file");
+    let copied = copy_then_verify(from, &part, cancel, tx)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let to = rename_into(&part, to_dir, name)?;
+    let source_left = !same_source(from, &copied) || fs::remove_file(from).is_err();
+    Ok((to, source_left))
+}
+
+#[derive(Default)]
+struct CopiedTree {
+    files: Vec<(PathBuf, Metadata)>,
+    dirs: Vec<PathBuf>,
+}
+
+impl CopiedTree {
+    /// Only remove the verified files and then empty directories. New entries
+    /// and changed originals are left in place for the viewer.
+    fn remove_originals(self) -> bool {
+        let mut source_left = false;
+        for (path, metadata) in self.files {
+            if !same_source(&path, &metadata) || fs::remove_file(path).is_err() {
+                source_left = true;
             }
-            Ok(to)
         }
+        for dir in self.dirs {
+            if fs::remove_dir(dir).is_err() {
+                source_left = true;
+            }
+        }
+        source_left
     }
 }
 
-fn copy_tree(from: &Path, to: &Path, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<()> {
+fn copy_tree(from: &Path, to: &Path, cancel: &AtomicBool, tx: &Sender<Msg>, copied: &mut CopiedTree) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
         if kind.is_dir() {
-            copy_tree(&entry.path(), &target, cancel, tx)?;
+            copy_tree(&entry.path(), &target, cancel, tx, copied)?;
         } else if kind.is_file() {
             let _ = tx.send(Msg::Started { name: entry.file_name().to_string_lossy().into_owned() });
-            copy_then_verify(&entry.path(), &target, cancel, tx)?;
+            let metadata = copy_then_verify(&entry.path(), &target, cancel, tx)?;
+            copied.files.push((entry.path(), metadata));
         } else {
             // A link's target could be anywhere, so it can't be moved safely.
             return Err(io::ErrorKind::Unsupported.into());
         }
     }
+    copied.dirs.push(from.to_path_buf());
     Ok(())
 }
 
-/// Moves a folder. Whatever fails, the original is still complete.
-fn move_folder(from: &Path, to_dir: &Path, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<PathBuf> {
-    let name = from.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_string_lossy().into_owned();
-    let to = free_path(to_dir, &name);
-    match fs::rename(from, &to) {
-        Ok(()) => return Ok(to),
+fn move_folder(from: &Path, to_dir: &Path, to_name: Option<&OsStr>, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<(PathBuf, bool)> {
+    let name = destination_name(from, to_name)?;
+    match rename_into(from, to_dir, name) {
+        Ok(to) => return Ok((to, false)),
         Err(e) if e.kind() != io::ErrorKind::CrossesDevices => return Err(e),
         Err(_) => {}
     }
-    let part = to_dir.join(format!("{name}{PART_SUFFIX}"));
-    let copied = copy_tree(from, &part, cancel, tx).and_then(|()| {
-        let to = free_path(to_dir, &name);
-        fs::rename(&part, &to).map(|()| to)
-    });
-    match copied {
-        Err(e) => {
-            let _ = fs::remove_dir_all(&part);
-            Err(e)
-        }
-        Ok(to) => {
-            // The copy is complete and checked, so it stays even if some
-            // originals can't be cleared.
-            let _ = fs::remove_dir_all(from);
-            Ok(to)
-        }
+    let staging = Staging::new(to_dir)?;
+    let part = staging.0.join("folder");
+    let mut copied = CopiedTree::default();
+    copy_tree(from, &part, cancel, tx, &mut copied)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
     }
+    let to = rename_into(&part, to_dir, name)?;
+    Ok((to, copied.remove_originals()))
 }
 
 pub struct Mover {
@@ -235,8 +380,10 @@ impl Mover {
                     let _ = tx.send(Msg::Started { name });
                     wake();
                     let done = match task {
-                        Task::File(job) => move_file(&job.from, &job.to_dir, &stop, &tx).map(|to| Msg::Moved { job, to }),
-                        Task::Folder(job) => move_folder(&job.from, &job.to_dir, &stop, &tx).map(|to| Msg::FolderMoved { job, to }),
+                        Task::File(job) => move_file(&job.from, &job.to_dir, job.to_name.as_deref(), &stop, &tx)
+                            .map(|(to, source_left)| Msg::Moved { job, to, source_left }),
+                        Task::Folder(job) => move_folder(&job.from, &job.to_dir, job.to_name.as_deref(), &stop, &tx)
+                            .map(|(to, source_left)| Msg::FolderMoved { job, to, source_left }),
                     };
                     match done {
                         Ok(msg) => {
@@ -288,15 +435,26 @@ mod tests {
     }
 
     #[test]
-    fn free_names_keep_the_extension() {
-        let dir = temp("names");
-        assert_eq!(free_path(&dir, "a.mp4"), dir.join("a.mp4"));
-        fs::write(dir.join("a.mp4"), b"x").unwrap();
-        assert_eq!(free_path(&dir, "a.mp4"), dir.join("a (2).mp4"));
-        fs::write(dir.join("a (2).mp4"), b"x").unwrap();
-        assert_eq!(free_path(&dir, "a.mp4"), dir.join("a (3).mp4"));
-        fs::write(dir.join("b"), b"x").unwrap();
-        assert_eq!(free_path(&dir, "b"), dir.join("b (2)"));
+    fn concurrent_renames_keep_both_files() {
+        let dir = temp("concurrent");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for file in [&first, &second] {
+                let dir = &dir;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    rename_into(file, dir, OsStr::new("a.mp4")).unwrap();
+                });
+            }
+        });
+        let mut contents = [fs::read(dir.join("a.mp4")).unwrap(), fs::read(dir.join("a (2).mp4")).unwrap()];
+        contents.sort();
+        assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
     }
 
     #[test]
@@ -334,7 +492,7 @@ mod tests {
         fs::write(from.join("day 1/b.mp4"), b"more").unwrap();
         let to = dir.join("copy");
         let (tx, _rx) = mpsc::channel();
-        copy_tree(&from, &to, &AtomicBool::new(false), &tx).unwrap();
+        copy_tree(&from, &to, &AtomicBool::new(false), &tx, &mut CopiedTree::default()).unwrap();
         assert_eq!(fs::read(to.join("a.srt")).unwrap(), b"subs");
         assert_eq!(fs::read(to.join("day 1/b.mp4")).unwrap(), b"more");
     }
@@ -348,7 +506,8 @@ mod tests {
         fs::create_dir(dir.join("t")).unwrap();
         fs::create_dir(dir.join("t/trip")).unwrap();
         let (tx, _rx) = mpsc::channel();
-        let to = move_folder(&from, &dir.join("t"), &AtomicBool::new(false), &tx).unwrap();
+        let (to, source_left) = move_folder(&from, &dir.join("t"), None, &AtomicBool::new(false), &tx).unwrap();
+        assert!(!source_left);
         assert_eq!(to, dir.join("t/trip (2)"));
         assert!(to.join("a.mp4").exists());
         assert!(!from.exists());
@@ -362,10 +521,37 @@ mod tests {
         fs::write(&from, b"new").unwrap();
         fs::write(to_dir.join("a.mp4"), b"old").unwrap();
         let (tx, _rx) = mpsc::channel();
-        let to = move_file(&from, &to_dir, &AtomicBool::new(false), &tx).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (to, source_left) = move_file(&from, &to_dir, None, &cancel, &tx).unwrap();
+        assert!(!source_left);
         assert_eq!(to, to_dir.join("a (2).mp4"));
         assert_eq!(fs::read(to_dir.join("a.mp4")).unwrap(), b"old");
-        assert_eq!(fs::read(to).unwrap(), b"new");
+        assert_eq!(fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
+        let (restored, _) = move_file(&to, &dir, from.file_name(), &cancel, &tx).unwrap();
+        assert_eq!(restored, from);
+        assert_eq!(fs::read(restored).unwrap(), b"new");
     }
+
+    #[test]
+    fn cross_disk_cleanup_keeps_new_entries_and_changed_files() {
+        let dir = temp("cleanup");
+        let from = dir.join("source");
+        let to = dir.join("target");
+        fs::create_dir_all(from.join("sub")).unwrap();
+        fs::write(from.join("unchanged.mp4"), b"video").unwrap();
+        fs::write(from.join("sub/changed.mp4"), b"old").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut copied = CopiedTree::default();
+        copy_tree(&from, &to, &AtomicBool::new(false), &tx, &mut copied).unwrap();
+        fs::write(from.join("sub/new.mp4"), b"new").unwrap();
+        fs::write(from.join("sub/changed.mp4"), b"edited").unwrap();
+        assert!(copied.remove_originals());
+        assert!(!from.join("unchanged.mp4").exists());
+        assert_eq!(fs::read(from.join("sub/new.mp4")).unwrap(), b"new");
+        assert_eq!(fs::read(from.join("sub/changed.mp4")).unwrap(), b"edited");
+        assert_eq!(fs::read(to.join("sub/changed.mp4")).unwrap(), b"old");
+        assert_eq!(fs::read(to.join("unchanged.mp4")).unwrap(), b"video");
+    }
+
 }

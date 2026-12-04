@@ -403,6 +403,7 @@ impl MultiView {
             Some(Content::Main) | None => Ok(false),
             Some(Content::Pane(id)) => {
                 if let Some(p) = self.panes.get_mut(&id) {
+                    p.tracker.set_incognito(incognito);
                     p.open(path);
                 }
                 self.focus = Content::Pane(id);
@@ -422,6 +423,12 @@ impl MultiView {
 
     pub fn video_count(&self, main: &Player) -> usize {
         self.layout.contents().into_iter().filter(|c| !self.is_empty(*c, main)).count()
+    }
+
+    pub fn set_incognito(&mut self, incognito: bool) {
+        for pane in self.panes.values_mut().chain(self.dead.iter_mut()) {
+            pane.tracker.set_incognito(incognito);
+        }
     }
 
     /// Progress tracking and events for the extra players.
@@ -558,9 +565,10 @@ impl MultiView {
         }
     }
 
-    /// Keys for the focused slot. Returns an OSD message, if any.
-    pub fn handle_keys(&mut self, ctx: &egui::Context, keys: &[Key], main: &Player) -> Option<String> {
+    /// Keys for the focused slot. Returns an OSD message and whether to restore the window frame.
+    pub fn handle_keys(&mut self, ctx: &egui::Context, keys: &[Key], main: &Player, frameless: bool) -> (Option<String>, bool) {
         let mut osd = None;
+        let mut exit_frameless = false;
         for key in keys {
             let focus = self.focus;
             match key {
@@ -587,8 +595,12 @@ impl MultiView {
                     }
                     if self.is_filled(focus) {
                         self.toggle_fill(focus, main);
-                    } else if !self.exit_max(main) && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                    } else if !self.exit_max(main) {
+                        if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                        } else {
+                            exit_frameless = frameless;
+                        }
                     }
                     continue;
                 }
@@ -635,7 +647,7 @@ impl MultiView {
                 _ => {}
             }
         }
-        osd
+        (osd, exit_frameless)
     }
 
     /// Releases panes that were closed, while the GL context is current.

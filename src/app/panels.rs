@@ -48,6 +48,11 @@ impl App {
             }
     }
 
+    pub(super) fn set_incognito(&mut self, incognito: bool) {
+        self.tracker.set_incognito(incognito);
+        self.multi.set_incognito(incognito);
+    }
+
     /// The settings window, and what its buttons ask for.
     pub(super) fn show_settings(&mut self, ui: &mut egui::Ui, full: Rect) {
         let ctx = ui.ctx().clone();
@@ -55,18 +60,20 @@ impl App {
         let before = self.tracker.settings.clone();
         let update_status = self.updates.checker.status_text();
         let devices = self.device_volumes.rows();
+        let mut incognito = self.tracker.incognito;
         let act = settings_panel::show(
             ui,
             full,
             &mut self.panel,
             &mut self.tracker.settings,
-            &mut self.tracker.incognito,
+            &mut incognito,
             stats,
             self.tracker.store.as_ref(),
             &update_status,
             &devices,
             self.lock.password.is_some(),
         );
+        self.set_incognito(incognito);
         if act.toggle_lock {
             self.lock.dialog = Some(if self.lock.password.is_some() {
                 LockDialog::Disable { password: String::new(), error: false }
