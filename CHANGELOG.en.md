@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.40
+
+- More behind-the-scenes cleanup of the library, Manage page, multi-view and settings code. Nothing you see changes
+
 ## 0.1.39
 
 - Moving files with the same name at the same time preserves both copies. Cross-drive moves leave new or changed source files in place. Undo tries to restore the original filename first
