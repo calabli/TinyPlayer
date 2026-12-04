@@ -4,6 +4,11 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.45
+
+- Temporary problems such as a full disk or a read-only library no longer lose the moves left unrecorded at the last exit. They're applied on a later scan, so the videos keep their tags and watch history
+- When a busy database keeps the library from being cleared, a file move in progress is no longer interrupted
+
 ## 0.1.44
 
 - Dragging or clicking the seek bar no longer flashes a SEEK time message in the middle of the screen
