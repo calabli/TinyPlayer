@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.43
+
+- When a changed video gets a new thumbnail, the old thumbnail file is deleted, so thumbnails no longer take up more and more space
+
 ## 0.1.42
 
 - Fixed moving or renaming videos on exFAT and FAT external drives on macOS
