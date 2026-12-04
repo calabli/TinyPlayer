@@ -82,29 +82,8 @@ impl App {
         let right = left + SIDEBAR_W;
         let mut action: Option<SideAction> = None;
 
-        // Native macOS segmented control header
         let hy = side.top() + 26.0;
-        let n = self.playlist.len();
-        let seg = Rect::from_min_size(pos2(left + 12.0, hy - 13.0), vec2(188.0, 26.0));
-        p.rect_filled(seg, 9.0, Color32::from_black_alpha(78));
-        p.rect_stroke(seg, 9.0, Stroke::new(0.5, Color32::from_white_alpha(24)), StrokeKind::Inside);
-        let tabs = [(false, format!("{} · {n}", tr("Playlist"))), (true, format!("{} · {}", tr("Marks"), self.marks.len()))];
-        for (idx, (marks, label)) in tabs.into_iter().enumerate() {
-            let on = self.side.marks == marks;
-            let r = Rect::from_min_size(seg.min + vec2(2.0 + idx as f32 * 92.0, 2.0), vec2(92.0, 22.0));
-            let resp = ui.interact(r, ui.scope_id().with(("side_tab", marks)), Sense::click());
-            if on {
-                p.rect_filled(r, 7.0, Color32::from_white_alpha((52.0 * a) as u8));
-            }
-            p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), if on { Color32::WHITE } else if resp.hovered() { TEXT } else { TEXT_2 });
-            if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                self.side.marks = marks;
-                self.side.scroll = 0.0;
-            }
-        }
+        self.side_tabs(ui, &p, side, hy, a);
         if self.side.marks {
             self.draw_marks(ui, side, a);
             return;
@@ -128,7 +107,51 @@ impl App {
             action = Some(SideAction::ToggleShuffle);
         }
 
-        // List
+        self.playlist_rows(ui, side, a, &mut action);
+        p.text(
+            pos2(left + 16.0, side.bottom() - 17.0),
+            Align2::LEFT_CENTER,
+            tr("Drag to reorder · L to hide"),
+            FontId::proportional(10.0),
+            TEXT_3.gamma_multiply(a),
+        );
+
+        self.apply_side_action(&ctx, action);
+    }
+
+    /// The Playlist / Marks switch at the top.
+    fn side_tabs(&mut self, ui: &mut egui::Ui, p: &egui::Painter, side: Rect, hy: f32, a: f32) {
+        let ctx = ui.ctx().clone();
+        let left = side.left();
+        let n = self.playlist.len();
+        let seg = Rect::from_min_size(pos2(left + 12.0, hy - 13.0), vec2(188.0, 26.0));
+        p.rect_filled(seg, 9.0, Color32::from_black_alpha(78));
+        p.rect_stroke(seg, 9.0, Stroke::new(0.5, Color32::from_white_alpha(24)), StrokeKind::Inside);
+        let tabs = [(false, format!("{} · {n}", tr("Playlist"))), (true, format!("{} · {}", tr("Marks"), self.marks.len()))];
+        for (idx, (marks, label)) in tabs.into_iter().enumerate() {
+            let on = self.side.marks == marks;
+            let r = Rect::from_min_size(seg.min + vec2(2.0 + idx as f32 * 92.0, 2.0), vec2(92.0, 22.0));
+            let resp = ui.interact(r, ui.scope_id().with(("side_tab", marks)), Sense::click());
+            if on {
+                p.rect_filled(r, 7.0, Color32::from_white_alpha((52.0 * a) as u8));
+            }
+            p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), if on { Color32::WHITE } else if resp.hovered() { TEXT } else { TEXT_2 });
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.side.marks = marks;
+                self.side.scroll = 0.0;
+            }
+        }
+    }
+
+    /// The playlist rows: play, remove, and drag to reorder.
+    fn playlist_rows(&mut self, ui: &mut egui::Ui, side: Rect, a: f32, action: &mut Option<SideAction>) {
+        let ctx = ui.ctx().clone();
+        let left = side.left();
+        let right = left + SIDEBAR_W;
+        let n = self.playlist.len();
         let list = Rect::from_min_max(pos2(left, side.top() + 48.0), pos2(right, side.bottom() - 34.0));
         let max_scroll = (n as f32 * ROW_H - list.height()).max(0.0);
         if self.side.scroll_to_current {
@@ -199,14 +222,14 @@ impl App {
                 let cresp = ui.interact(close_rect, ui.scope_id().with(("pl_rm", i)), Sense::click());
                 icons::draw(&lp, Icon::Close, close_rect.center(), 12.0, if cresp.hovered() { ACCENT } else { TEXT_3 });
                 if cresp.clicked() {
-                    action = Some(SideAction::Remove(i));
+                    *action = Some(SideAction::Remove(i));
                 }
             }
 
             if resp.drag_started() {
                 self.side.drag_from = Some(i);
             } else if resp.clicked() && action.is_none() {
-                action = Some(SideAction::Play(i));
+                *action = Some(SideAction::Play(i));
             }
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(if dragging { CursorIcon::Grabbing } else { CursorIcon::PointingHand });
@@ -220,21 +243,16 @@ impl App {
             lp.line_segment([pos2(left + 8.0, y), pos2(right - 8.0, y)], Stroke::new(2.0, ACCENT));
             if released {
                 let target = if to > from { to - 1 } else { to };
-                action = Some(SideAction::Move(from, target));
+                *action = Some(SideAction::Move(from, target));
                 self.side.drag_from = None;
             }
         } else if self.side.drag_from.is_some() && released {
             self.side.drag_from = None;
         }
+    }
 
-        p.text(
-            pos2(left + 16.0, side.bottom() - 17.0),
-            Align2::LEFT_CENTER,
-            tr("Drag to reorder · L to hide"),
-            FontId::proportional(10.0),
-            TEXT_3.gamma_multiply(a),
-        );
-
+    /// Does what was clicked in the sidebar.
+    fn apply_side_action(&mut self, ctx: &egui::Context, action: Option<SideAction>) {
         match action {
             Some(SideAction::Play(i)) => self.play_index(i),
             Some(SideAction::Move(from, to)) => self.playlist.move_item(from, to),
@@ -255,7 +273,7 @@ impl App {
                 self.tracker.save_settings();
                 self.sync_playlist_settings();
                 let on = self.tracker.settings.shuffle;
-                self.show_osd(&ctx, if on { "SHUFFLE  ON" } else { "SHUFFLE  OFF" });
+                self.show_osd(ctx, if on { "SHUFFLE  ON" } else { "SHUFFLE  OFF" });
             }
             Some(SideAction::CycleLoop) => {
                 let next = self.tracker.settings.loop_mode.cycle();
@@ -267,7 +285,7 @@ impl App {
                     LoopMode::All => "LOOP  ALL",
                     LoopMode::One => "LOOP  ONE",
                 };
-                self.show_osd(&ctx, label);
+                self.show_osd(ctx, label);
             }
             None => {}
         }

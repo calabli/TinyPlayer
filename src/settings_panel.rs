@@ -83,59 +83,12 @@ pub fn show(
 
     // ---- macOS System Settings Sidebar ----
     let nav = Rect::from_min_size(panel.min, vec2(NAV_W, panel.height()));
-    p.rect_filled(nav, egui::CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }, theme::panel());
-    p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(0.5, theme::line()));
-    p.text(nav.min + vec2(16.0, 24.0), Align2::LEFT_CENTER, "Settings", FontId::proportional(12.0), theme::text_3());
-    let pages = [
-        (Page::Playback, tr("Play"), Color32::from_rgb(0x0A, 0x84, 0xFF), Icon::Play),
-        (Page::Audio, tr("Audio"), Color32::from_rgb(0xFF, 0x37, 0x5F), Icon::Volume),
-        (Page::Video, tr("Video"), Color32::from_rgb(0x5E, 0x5C, 0xE6), Icon::Fullscreen),
-        (Page::Subtitles, tr("Subtitles"), Color32::from_rgb(0xFF, 0x9F, 0x0A), Icon::List),
-        (Page::Interface, tr("Interface"), Color32::from_rgb(0x64, 0xD2, 0xFF), Icon::Settings),
-        (Page::Library, tr("Library"), Color32::from_rgb(0xBF, 0x5A, 0xF2), Icon::Folder),
-        (Page::History, tr("History"), Color32::from_rgb(0x30, 0xD1, 0x58), Icon::Repeat),
-        (Page::Stats, tr("Statistics"), Color32::from_rgb(0xFF, 0x64, 0x82), Icon::Chart),
-        (Page::Shortcuts, tr("Shortcuts"), Color32::from_rgb(0x8E, 0x8E, 0x93), Icon::StarFilled),
-    ];
-    let mut page_title = tr("Play");
-    for (i, (page, name, dot, icon)) in pages.into_iter().enumerate() {
-        let item = Rect::from_min_size(nav.min + vec2(8.0, 44.0 + 34.0 * i as f32), vec2(NAV_W - 16.0, 30.0));
-        let resp = ui.interact(item, ui.scope_id().with(("settings_nav", i)), Sense::click());
-        let on = st.page == page;
-        if on {
-            page_title = name;
-            p.rect_filled(item, 9.0, ACCENT);
-        } else if resp.hovered() {
-            p.rect_filled(item, 9.0, theme::tint(14));
-        }
-        let badge = Rect::from_center_size(pos2(item.left() + 15.0, item.center().y), vec2(18.0, 18.0));
-        p.rect_filled(badge, 5.0, if on { Color32::from_white_alpha(64) } else { dot });
-        icons::draw(&p, icon, badge.center(), 10.0, Color32::WHITE);
-        let c = if on { Color32::WHITE } else if resp.hovered() { theme::text() } else { theme::text_2() };
-        p.text(item.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), c);
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            st.page = page;
-        }
-    }
+    let page_title = draw_nav(ui, &p, nav, st);
 
     // Page title at top-left of right pane (macOS System Settings header)
     p.text(pos2(nav.right() + 24.0, panel.top() + 24.0), Align2::LEFT_CENTER, page_title, FontId::proportional(16.0), theme::text());
 
-    // Close button
-    let close = Rect::from_center_size(pos2(panel.right() - 22.0, panel.top() + 22.0), vec2(26.0, 26.0));
-    let cresp = ui.interact(close, ui.scope_id().with("settings_close"), Sense::click());
-    if cresp.hovered() {
-        p.circle_filled(close.center(), 13.0, theme::tint(18));
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let cc = if cresp.hovered() { ACCENT } else { theme::text_2() };
-    let d = 5.0;
-    p.line_segment([close.center() + vec2(-d, -d), close.center() + vec2(d, d)], Stroke::new(1.4, cc));
-    p.line_segment([close.center() + vec2(-d, d), close.center() + vec2(d, -d)], Stroke::new(1.4, cc));
-    if cresp.clicked() {
+    if close_button(ui, &p, panel) {
         out.close = true;
     }
 
@@ -145,17 +98,7 @@ pub fn show(
         return out;
     }
     if st.page == Page::Audio {
-        let left = nav.right() + 24.0;
-        let right = panel.right() - 24.0;
-        let y = panel.top() + 44.0;
-        let r = Rect::from_min_max(pos2(left, y), pos2(right, y + ROW_H));
-        draw_row_label(&p, r, tr("Volume per device"), tr("Headphones, speakers and other outputs each keep their own volume"), true);
-        if toggle(ui, &p, r, "device_volume", settings.device_volume, true) {
-            settings.device_volume = !settings.device_volume;
-            out.settings_changed = true;
-        }
-        let area = Rect::from_min_max(pos2(left, y + ROW_H + 8.0), pos2(right, panel.bottom() - 16.0));
-        device_list(ui, area, devices, settings.device_volume, &mut out);
+        audio_page(ui, &p, panel, nav.right(), settings, devices, &mut out);
         return out;
     }
 
@@ -194,310 +137,417 @@ pub fn show(
                 }
                 let left = card_left + 16.0;
                 let right = card_right - 16.0;
-                let mut y = canvas.top();
-                let row = |y: f32| Rect::from_min_max(pos2(left, y), pos2(right, y + ROW_H));
-                let label = |r: Rect, title: &str, desc: &str, enabled: bool| draw_row_label(&p, r, title, desc, enabled);
+                let mut rows = Rows { p: p.clone(), left, right, y: canvas.top() };
+                match st.page {
+                    Page::Playback => playback_page(ui, &mut rows, settings, &mut out),
+                    Page::Video => video_page(ui, &mut rows, settings, &mut out),
+                    Page::Subtitles => subtitles_page(ui, &mut rows, settings, &mut out),
+                    Page::Interface => interface_page(ui, &mut rows, settings, update_status, &mut out),
+                    Page::Library => library_page(ui, &mut rows, locked, &mut out),
+                    Page::Shortcuts => shortcuts_page(&rows),
+                    Page::History => history_page(ui, &mut rows, st, settings, incognito, stats, now, &mut out),
+                    Page::Audio | Page::Stats => {}
+                }
+            });
+    });
+    out
+}
 
-    if st.page == Page::Playback {
-        let r = row(y);
-        label(r, tr("Queue the folder"), tr("Opening one file also queues the rest of its folder, in name order"), true);
-        if toggle(ui, &p, r, "fill_folder", settings.fill_folder, true) {
-            settings.fill_folder = !settings.fill_folder;
-            out.settings_changed = true;
-        }
-        y += ROW_H;
+/// Rows down a settings page, one `ROW_H` apart.
+struct Rows {
+    p: egui::Painter,
+    left: f32,
+    right: f32,
+    y: f32,
+}
 
-        let r = row(y);
-        label(r, tr("After playback"), "", true);
-        let modes = [LoopMode::Off, LoopMode::All, LoopMode::One];
-        let sel = modes.iter().position(|m| *m == settings.loop_mode).unwrap_or(0);
-        if let Some(i) = segment(ui, &p, r, "loop_mode", &[tr("Next"), tr("Loop list"), tr("Loop one")], sel, true) {
-            settings.loop_mode = modes[i];
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Shuffle"), tr("Every file plays once before any repeats"), true);
-        if toggle(ui, &p, r, "shuffle", settings.shuffle, true) {
-            settings.shuffle = !settings.shuffle;
-            out.settings_changed = true;
-        }
-        return;
+impl Rows {
+    /// The next row's rect.
+    fn next(&mut self) -> Rect {
+        let r = Rect::from_min_max(pos2(self.left, self.y), pos2(self.right, self.y + ROW_H));
+        self.y += ROW_H;
+        r
     }
+}
 
-    if st.page == Page::Video {
-        let r = row(y);
-        label(r, tr("Hardware decoding"), tr("Uses the GPU to save power and CPU. Turn off if the picture looks wrong"), true);
-        if toggle(ui, &p, r, "hwdec", settings.hwdec, true) {
-            settings.hwdec = !settings.hwdec;
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Aspect ratio"), "", true);
-        let opts = ["auto", "16:9", "4:3", "2.35:1", "21:9", "stretch"];
-        let sel = opts.iter().position(|o| *o == settings.aspect).unwrap_or(0);
-        if let Some(i) = segment(ui, &p, r, "aspect", &[tr("Original"), "16:9", "4:3", "2.35:1", "21:9", tr("Stretch")], sel, true) {
-            settings.aspect = opts[i].to_string();
-            out.settings_changed = true;
-        }
-        return;
+/// The page list on the left. Returns the open page's title.
+fn draw_nav(ui: &mut egui::Ui, p: &egui::Painter, nav: Rect, st: &mut PanelState) -> &'static str {
+p.rect_filled(nav, egui::CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }, theme::panel());
+p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(0.5, theme::line()));
+p.text(nav.min + vec2(16.0, 24.0), Align2::LEFT_CENTER, "Settings", FontId::proportional(12.0), theme::text_3());
+let pages = [
+    (Page::Playback, tr("Play"), Color32::from_rgb(0x0A, 0x84, 0xFF), Icon::Play),
+    (Page::Audio, tr("Audio"), Color32::from_rgb(0xFF, 0x37, 0x5F), Icon::Volume),
+    (Page::Video, tr("Video"), Color32::from_rgb(0x5E, 0x5C, 0xE6), Icon::Fullscreen),
+    (Page::Subtitles, tr("Subtitles"), Color32::from_rgb(0xFF, 0x9F, 0x0A), Icon::List),
+    (Page::Interface, tr("Interface"), Color32::from_rgb(0x64, 0xD2, 0xFF), Icon::Settings),
+    (Page::Library, tr("Library"), Color32::from_rgb(0xBF, 0x5A, 0xF2), Icon::Folder),
+    (Page::History, tr("History"), Color32::from_rgb(0x30, 0xD1, 0x58), Icon::Repeat),
+    (Page::Stats, tr("Statistics"), Color32::from_rgb(0xFF, 0x64, 0x82), Icon::Chart),
+    (Page::Shortcuts, tr("Shortcuts"), Color32::from_rgb(0x8E, 0x8E, 0x93), Icon::StarFilled),
+];
+let mut page_title = tr("Play");
+for (i, (page, name, dot, icon)) in pages.into_iter().enumerate() {
+    let item = Rect::from_min_size(nav.min + vec2(8.0, 44.0 + 34.0 * i as f32), vec2(NAV_W - 16.0, 30.0));
+    let resp = ui.interact(item, ui.scope_id().with(("settings_nav", i)), Sense::click());
+    let on = st.page == page;
+    if on {
+        page_title = name;
+        p.rect_filled(item, 9.0, ACCENT);
+    } else if resp.hovered() {
+        p.rect_filled(item, 9.0, theme::tint(14));
     }
-
-    if st.page == Page::Subtitles {
-        let r = row(y);
-        label(r, tr("Auto-load subtitles"), tr("Loads .srt, .ass and similar files named after the video"), true);
-        if toggle(ui, &p, r, "sub_auto", settings.sub_auto, true) {
-            settings.sub_auto = !settings.sub_auto;
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Size|subtitle"), "", true);
-        let sizes = [36u32, 46, 58, 72];
-        let sel = sizes.iter().position(|v| *v == settings.sub_size).unwrap_or(1);
-        if let Some(i) = segment(ui, &p, r, "sub_size", &[tr("Small"), tr("Medium"), tr("Large"), tr("Huge")], sel, true) {
-            settings.sub_size = sizes[i];
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Position"), "", true);
-        let poss = [100u32, 95, 88];
-        let sel = poss.iter().position(|v| *v == settings.sub_pos).unwrap_or(0);
-        if let Some(i) = segment(ui, &p, r, "sub_pos", &[tr("Bottom"), tr("Higher"), tr("Highest")], sel, true) {
-            settings.sub_pos = poss[i];
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Preferred language"), tr("Picked first when a file has several tracks"), true);
-        let langs = ["auto", "zh", "en"];
-        let sel = langs.iter().position(|v| *v == settings.sub_lang).unwrap_or(0);
-        if let Some(i) = segment(ui, &p, r, "sub_lang", &[tr("Auto"), tr("Chinese"), tr("English")], sel, true) {
-            settings.sub_lang = langs[i].to_string();
-            out.settings_changed = true;
-        }
-        return;
+    let badge = Rect::from_center_size(pos2(item.left() + 15.0, item.center().y), vec2(18.0, 18.0));
+    p.rect_filled(badge, 5.0, if on { Color32::from_white_alpha(64) } else { dot });
+    icons::draw(p, icon, badge.center(), 10.0, Color32::WHITE);
+    let c = if on { Color32::WHITE } else if resp.hovered() { theme::text() } else { theme::text_2() };
+    p.text(item.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), c);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-
-    if st.page == Page::Interface {
-        let r = row(y);
-        label(r, tr("Theme"), tr("Library and settings only. Playback controls stay dark"), true);
-        let themes = ["dark", "light", "system"];
-        let sel = themes.iter().position(|v| *v == settings.theme).unwrap_or(0);
-        if let Some(i) = segment(ui, &p, r, "theme", &[tr("Dark"), tr("Light"), tr("System")], sel, true) {
-            settings.theme = themes[i].to_string();
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, crate::i18n::LANGUAGE_LABEL, "", true);
-        let names = crate::i18n::LANGUAGE_NAMES;
-        let sel = names.iter().position(|(code, _)| *code == settings.language).unwrap_or(0);
-        if let Some(i) = segment(ui, &p, r, "language", &[names[0].1, names[1].1], sel, true) {
-            settings.language = names[i].0.to_string();
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Several windows"), tr("Opening a video starts another window, each playing on its own (Ctrl/⌘+N for an empty one)"), true);
-        if toggle(ui, &p, r, "multi_window", settings.multi_window, true) {
-            settings.multi_window = !settings.multi_window;
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Remember window layout"), tr("Reopens the window at its last size and place. Off: a small window in the middle"), true);
-        if toggle(ui, &p, r, "remember_window", settings.remember_window, true) {
-            settings.remember_window = !settings.remember_window;
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Check for updates"), tr("Asks GitHub at most once a day. Sends no usage data"), true);
-        if toggle(ui, &p, r, "auto_update", settings.auto_update, true) {
-            settings.auto_update = !settings.auto_update;
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, tr("Download updates"), tr("Downloads in the background, then installs on restart or exit"), settings.auto_update);
-        if toggle(ui, &p, r, "auto_download", settings.auto_download, settings.auto_update) {
-            settings.auto_download = !settings.auto_download;
-            out.settings_changed = true;
-        }
-        y += ROW_H;
-
-        let r = row(y);
-        label(r, &tf("Version {}", &[&crate::update::CURRENT_VERSION]), update_status, true);
-        if text_link(ui, &p, r.right_center(), "check_update", tr("Check now"), ACCENT).clicked {
-            out.check_update = true;
-        }
-        return;
+    if resp.clicked() {
+        st.page = page;
     }
+}
+    page_title
+}
 
-    if st.page == Page::Library {
-        let r = row(y);
-        label(r, tr("Library password"), tr("Asks for a password before opening the library"), true);
-        if toggle(ui, &p, r, "library_lock", locked, true) {
-            out.toggle_lock = true;
-        }
-        y += ROW_H;
-        let r = row(y);
-        label(r, tr("Clear library"), tr("Removes all folders, tags, and sets. Video files stay."), true);
-        if text_link(ui, &p, pos2(right, r.center().y), "clear_library", tr("Clear"), Color32::from_rgb(0xF8, 0x51, 0x49)).clicked {
-            out.clear_library = true;
-        }
-        return;
-    }
+/// The close button in the top-right corner. Returns true when clicked.
+fn close_button(ui: &mut egui::Ui, p: &egui::Painter, panel: Rect) -> bool {
+let close = Rect::from_center_size(pos2(panel.right() - 22.0, panel.top() + 22.0), vec2(26.0, 26.0));
+let cresp = ui.interact(close, ui.scope_id().with("settings_close"), Sense::click());
+if cresp.hovered() {
+    p.circle_filled(close.center(), 13.0, theme::tint(18));
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+}
+let cc = if cresp.hovered() { ACCENT } else { theme::text_2() };
+let d = 5.0;
+p.line_segment([close.center() + vec2(-d, -d), close.center() + vec2(d, d)], Stroke::new(1.4, cc));
+p.line_segment([close.center() + vec2(-d, d), close.center() + vec2(d, -d)], Stroke::new(1.4, cc));
+    cresp.clicked()
+}
 
-    if st.page == Page::Shortcuts {
-        let cmd = crate::theme::CMD;
-        let keys: Vec<(String, &str)> = vec![
-            ("Space / K".into(), tr("Play / pause")),
-            ("← / →".into(), tr("Seek 5 s")),
-            (format!("{cmd}← / →"), tr("Seek 60 s")),
-            (tr("↑ / ↓ / wheel").into(), tr("Volume ±5%")),
-            ("M".into(), tr("Mute")),
-            ("F / Enter".into(), tr("Full screen")),
-            ("Esc".into(), tr("Exit full screen")),
-            ("Home".into(), tr("Back to start")),
-            ("[ / ]".into(), tr("Slower / faster")),
-            ("Backspace".into(), tr("Reset to 1.0×")),
-            ("C".into(), tr("Next subtitle")),
-            ("N / P".into(), tr("Next / previous")),
-            ("L".into(), tr("Playlist")),
-            ("G".into(), tr("Chapters, bookmarks")),
-            ("= / - / 0".into(), tr("Zoom in / out / reset")),
-            ("Shift+← / →".into(), tr("Previous / next chapter")),
-            (format!("{cmd}B"), tr("Add bookmark")),
-            (", / .".into(), tr("Previous / next frame")),
-            ("B".into(), tr("A-B loop")),
-            ("V".into(), tr("VR panorama")),
-            (format!("{cmd}Shift + P"), tr("Private mode")),
-            ("T".into(), tr("Always on top")),
-            ("I".into(), tr("Picture-in-picture")),
-            ("H".into(), tr("Frameless playback")),
-            ("Z".into(), tr("Enlarge a slot (multi-view)")),
-            (format!("{cmd}O"), tr("Open file")),
-            (format!("{cmd}N"), tr("New window")),
-            (format!("{cmd}D"), tr("Toggle favorite")),
-            (format!("{cmd}E"), tr("Show in folder")),
-            (format!("{cmd}S"), tr("Screenshot to desktop")),
-            (format!("{cmd}K"), tr("Search library")),
-            (format!("{cmd},"), tr("Settings")),
-        ];
-        let col_w = (right - left) / 2.0;
-        let per_col = keys.len().div_ceil(2);
-        for (i, (k, what)) in keys.iter().enumerate() {
-            let col = (i / per_col) as f32;
-            let rowi = (i % per_col) as f32;
-            let x = left + col * col_w;
-            let yy = y + 14.0 + rowi * 30.0;
-            let g = p.layout_no_wrap(k.clone(), FontId::monospace(10.5), ACCENT);
-            let kr = Rect::from_min_size(pos2(x, yy - g.size().y / 2.0 - 3.0), g.size() + vec2(12.0, 6.0));
-            p.rect_filled(kr, 6.0, theme::surface());
-            p.rect_stroke(kr, 6.0, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
-            p.galley(kr.min + vec2(6.0, 3.0), g, ACCENT);
-            p.text(pos2(x + 122.0, yy), Align2::LEFT_CENTER, *what, FontId::proportional(12.0), theme::text_2());
-        }
-        return;
-    }
-
-    let dep = settings.remember;
-
-    let r = row(y);
-    label(r, tr("Remember position"), tr("Continue where you left off in the same file"), true);
-    if toggle(ui, &p, r, "remember", settings.remember, true) {
-        settings.remember = !settings.remember;
+/// Volume per output device.
+fn audio_page(ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, nav_right: f32, settings: &mut Settings, devices: &[DeviceRow], out: &mut Actions) {
+    let left = nav_right + 24.0;
+    let right = panel.right() - 24.0;
+    let y = panel.top() + 44.0;
+    let r = Rect::from_min_max(pos2(left, y), pos2(right, y + ROW_H));
+    draw_row_label(p, r, tr("Volume per device"), tr("Headphones, speakers and other outputs each keep their own volume"), true);
+    if toggle(ui, p, r, "device_volume", settings.device_volume, true) {
+        settings.device_volume = !settings.device_volume;
         out.settings_changed = true;
     }
-    y += ROW_H;
+    let area = Rect::from_min_max(pos2(left, y + ROW_H + 8.0), pos2(right, panel.bottom() - 16.0));
+    device_list(ui, area, devices, settings.device_volume, out);
+}
 
-    let r = row(y);
+/// Queue, loop and shuffle.
+fn playback_page(ui: &mut egui::Ui, rows: &mut Rows, settings: &mut Settings, out: &mut Actions) {
+    let p = rows.p.clone();
+    let label = |r: Rect, title: &str, desc: &str, enabled: bool| draw_row_label(&p, r, title, desc, enabled);
+    let r = rows.next();
+    label(r, tr("Queue the folder"), tr("Opening one file also queues the rest of its folder, in name order"), true);
+    if toggle(ui, &p, r, "fill_folder", settings.fill_folder, true) {
+        settings.fill_folder = !settings.fill_folder;
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("After playback"), "", true);
+    let modes = [LoopMode::Off, LoopMode::All, LoopMode::One];
+    let sel = modes.iter().position(|m| *m == settings.loop_mode).unwrap_or(0);
+    if let Some(i) = segment(ui, &p, r, "loop_mode", &[tr("Next"), tr("Loop list"), tr("Loop one")], sel, true) {
+        settings.loop_mode = modes[i];
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Shuffle"), tr("Every file plays once before any repeats"), true);
+    if toggle(ui, &p, r, "shuffle", settings.shuffle, true) {
+        settings.shuffle = !settings.shuffle;
+        out.settings_changed = true;
+    }
+}
+
+/// Decoding and aspect ratio.
+fn video_page(ui: &mut egui::Ui, rows: &mut Rows, settings: &mut Settings, out: &mut Actions) {
+    let p = rows.p.clone();
+    let label = |r: Rect, title: &str, desc: &str, enabled: bool| draw_row_label(&p, r, title, desc, enabled);
+    let r = rows.next();
+    label(r, tr("Hardware decoding"), tr("Uses the GPU to save power and CPU. Turn off if the picture looks wrong"), true);
+    if toggle(ui, &p, r, "hwdec", settings.hwdec, true) {
+        settings.hwdec = !settings.hwdec;
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Aspect ratio"), "", true);
+    let opts = ["auto", "16:9", "4:3", "2.35:1", "21:9", "stretch"];
+    let sel = opts.iter().position(|o| *o == settings.aspect).unwrap_or(0);
+    if let Some(i) = segment(ui, &p, r, "aspect", &[tr("Original"), "16:9", "4:3", "2.35:1", "21:9", tr("Stretch")], sel, true) {
+        settings.aspect = opts[i].to_string();
+        out.settings_changed = true;
+    }
+}
+
+/// Subtitle loading, size, position and language.
+fn subtitles_page(ui: &mut egui::Ui, rows: &mut Rows, settings: &mut Settings, out: &mut Actions) {
+    let p = rows.p.clone();
+    let label = |r: Rect, title: &str, desc: &str, enabled: bool| draw_row_label(&p, r, title, desc, enabled);
+    let r = rows.next();
+    label(r, tr("Auto-load subtitles"), tr("Loads .srt, .ass and similar files named after the video"), true);
+    if toggle(ui, &p, r, "sub_auto", settings.sub_auto, true) {
+        settings.sub_auto = !settings.sub_auto;
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Size|subtitle"), "", true);
+    let sizes = [36u32, 46, 58, 72];
+    let sel = sizes.iter().position(|v| *v == settings.sub_size).unwrap_or(1);
+    if let Some(i) = segment(ui, &p, r, "sub_size", &[tr("Small"), tr("Medium"), tr("Large"), tr("Huge")], sel, true) {
+        settings.sub_size = sizes[i];
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Position"), "", true);
+    let poss = [100u32, 95, 88];
+    let sel = poss.iter().position(|v| *v == settings.sub_pos).unwrap_or(0);
+    if let Some(i) = segment(ui, &p, r, "sub_pos", &[tr("Bottom"), tr("Higher"), tr("Highest")], sel, true) {
+        settings.sub_pos = poss[i];
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Preferred language"), tr("Picked first when a file has several tracks"), true);
+    let langs = ["auto", "zh", "en"];
+    let sel = langs.iter().position(|v| *v == settings.sub_lang).unwrap_or(0);
+    if let Some(i) = segment(ui, &p, r, "sub_lang", &[tr("Auto"), tr("Chinese"), tr("English")], sel, true) {
+        settings.sub_lang = langs[i].to_string();
+        out.settings_changed = true;
+    }
+}
+
+/// Theme, language, windows and updates.
+fn interface_page(ui: &mut egui::Ui, rows: &mut Rows, settings: &mut Settings, update_status: &str, out: &mut Actions) {
+    let p = rows.p.clone();
+    let label = |r: Rect, title: &str, desc: &str, enabled: bool| draw_row_label(&p, r, title, desc, enabled);
+    let r = rows.next();
+    label(r, tr("Theme"), tr("Library and settings only. Playback controls stay dark"), true);
+    let themes = ["dark", "light", "system"];
+    let sel = themes.iter().position(|v| *v == settings.theme).unwrap_or(0);
+    if let Some(i) = segment(ui, &p, r, "theme", &[tr("Dark"), tr("Light"), tr("System")], sel, true) {
+        settings.theme = themes[i].to_string();
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, crate::i18n::LANGUAGE_LABEL, "", true);
+    let names = crate::i18n::LANGUAGE_NAMES;
+    let sel = names.iter().position(|(code, _)| *code == settings.language).unwrap_or(0);
+    if let Some(i) = segment(ui, &p, r, "language", &[names[0].1, names[1].1], sel, true) {
+        settings.language = names[i].0.to_string();
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Several windows"), tr("Opening a video starts another window, each playing on its own (Ctrl/⌘+N for an empty one)"), true);
+    if toggle(ui, &p, r, "multi_window", settings.multi_window, true) {
+        settings.multi_window = !settings.multi_window;
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Remember window layout"), tr("Reopens the window at its last size and place. Off: a small window in the middle"), true);
+    if toggle(ui, &p, r, "remember_window", settings.remember_window, true) {
+        settings.remember_window = !settings.remember_window;
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Check for updates"), tr("Asks GitHub at most once a day. Sends no usage data"), true);
+    if toggle(ui, &p, r, "auto_update", settings.auto_update, true) {
+        settings.auto_update = !settings.auto_update;
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Download updates"), tr("Downloads in the background, then installs on restart or exit"), settings.auto_update);
+    if toggle(ui, &p, r, "auto_download", settings.auto_download, settings.auto_update) {
+        settings.auto_download = !settings.auto_download;
+        out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, &tf("Version {}", &[&crate::update::CURRENT_VERSION]), update_status, true);
+    if text_link(ui, &p, r.right_center(), "check_update", tr("Check now"), ACCENT).clicked {
+        out.check_update = true;
+    }
+}
+
+/// The library password, and clearing the library.
+fn library_page(ui: &mut egui::Ui, rows: &mut Rows, locked: bool, out: &mut Actions) {
+    let p = rows.p.clone();
+    let label = |r: Rect, title: &str, desc: &str, enabled: bool| draw_row_label(&p, r, title, desc, enabled);
+    let right = rows.right;
+    let r = rows.next();
+    label(r, tr("Library password"), tr("Asks for a password before opening the library"), true);
+    if toggle(ui, &p, r, "library_lock", locked, true) {
+        out.toggle_lock = true;
+    }
+    let r = rows.next();
+    label(r, tr("Clear library"), tr("Removes all folders, tags, and sets. Video files stay."), true);
+    if text_link(ui, &p, pos2(right, r.center().y), "clear_library", tr("Clear"), Color32::from_rgb(0xF8, 0x51, 0x49)).clicked {
+        out.clear_library = true;
+    }
+}
+
+/// Keyboard shortcuts in two columns.
+fn shortcuts_page(rows: &Rows) {
+    let p = &rows.p;
+    let (left, right, y) = (rows.left, rows.right, rows.y);
+    let cmd = crate::theme::CMD;
+    let keys: Vec<(String, &str)> = vec![
+        ("Space / K".into(), tr("Play / pause")),
+        ("← / →".into(), tr("Seek 5 s")),
+        (format!("{cmd}← / →"), tr("Seek 60 s")),
+        (tr("↑ / ↓ / wheel").into(), tr("Volume ±5%")),
+        ("M".into(), tr("Mute")),
+        ("F / Enter".into(), tr("Full screen")),
+        ("Esc".into(), tr("Exit full screen")),
+        ("Home".into(), tr("Back to start")),
+        ("[ / ]".into(), tr("Slower / faster")),
+        ("Backspace".into(), tr("Reset to 1.0×")),
+        ("C".into(), tr("Next subtitle")),
+        ("N / P".into(), tr("Next / previous")),
+        ("L".into(), tr("Playlist")),
+        ("G".into(), tr("Chapters, bookmarks")),
+        ("= / - / 0".into(), tr("Zoom in / out / reset")),
+        ("Shift+← / →".into(), tr("Previous / next chapter")),
+        (format!("{cmd}B"), tr("Add bookmark")),
+        (", / .".into(), tr("Previous / next frame")),
+        ("B".into(), tr("A-B loop")),
+        ("V".into(), tr("VR panorama")),
+        (format!("{cmd}Shift + P"), tr("Private mode")),
+        ("T".into(), tr("Always on top")),
+        ("I".into(), tr("Picture-in-picture")),
+        ("H".into(), tr("Frameless playback")),
+        ("Z".into(), tr("Enlarge a slot (multi-view)")),
+        (format!("{cmd}O"), tr("Open file")),
+        (format!("{cmd}N"), tr("New window")),
+        (format!("{cmd}D"), tr("Toggle favorite")),
+        (format!("{cmd}E"), tr("Show in folder")),
+        (format!("{cmd}S"), tr("Screenshot to desktop")),
+        (format!("{cmd}K"), tr("Search library")),
+        (format!("{cmd},"), tr("Settings")),
+    ];
+    let col_w = (right - left) / 2.0;
+    let per_col = keys.len().div_ceil(2);
+    for (i, (k, what)) in keys.iter().enumerate() {
+        let col = (i / per_col) as f32;
+        let rowi = (i % per_col) as f32;
+        let x = left + col * col_w;
+        let yy = y + 14.0 + rowi * 30.0;
+        let g = p.layout_no_wrap(k.clone(), FontId::monospace(10.5), ACCENT);
+        let kr = Rect::from_min_size(pos2(x, yy - g.size().y / 2.0 - 3.0), g.size() + vec2(12.0, 6.0));
+        p.rect_filled(kr, 6.0, theme::surface());
+        p.rect_stroke(kr, 6.0, Stroke::new(1.0, theme::line()), StrokeKind::Inside);
+        p.galley(kr.min + vec2(6.0, 3.0), g, ACCENT);
+        p.text(pos2(x + 122.0, yy), Align2::LEFT_CENTER, *what, FontId::proportional(12.0), theme::text_2());
+    }
+}
+
+/// Saved positions, private mode, and clearing history or play stats.
+#[allow(clippy::too_many_arguments)]
+fn history_page(
+    ui: &mut egui::Ui,
+    rows: &mut Rows,
+    st: &mut PanelState,
+    settings: &mut Settings,
+    incognito: &mut bool,
+    stats: (i64, i64),
+    now: f64,
+    out: &mut Actions,
+) {
+    let p = rows.p.clone();
+    let label = |r: Rect, title: &str, desc: &str, enabled: bool| draw_row_label(&p, r, title, desc, enabled);
+    let (left, right) = (rows.left, rows.right);
+    let dep = settings.remember;
+
+    let r = rows.next();
+    label(r, tr("Remember position"), tr("Continue where you left off in the same file"), true);
+    if toggle(ui, &p, r, "remember", settings.remember, true) {
+    settings.remember = !settings.remember;
+    out.settings_changed = true;
+    }
+
+    let r = rows.next();
     label(r, tr("When resuming"), "", dep);
     let modes = [ResumeMode::Auto, ResumeMode::Ask, ResumeMode::Start];
     let sel = modes.iter().position(|m| *m == settings.resume_mode).unwrap_or(0);
     if let Some(i) = segment(ui, &p, r, "resume_mode", &[tr("Auto"), tr("Ask"), tr("Restart")], sel, dep) {
-        settings.resume_mode = modes[i];
-        out.settings_changed = true;
+    settings.resume_mode = modes[i];
+    out.settings_changed = true;
     }
-    y += ROW_H;
 
-    let r = row(y);
+    let r = rows.next();
     label(r, tr("Skip short videos"), tr("No position saved for files shorter than this"), dep);
     let mins = [0u32, 180, 600];
     let sel = mins.iter().position(|m| *m == settings.min_duration).unwrap_or(1);
     if let Some(i) = segment(ui, &p, r, "min_dur", &[tr("Off|short"), tr("3 min"), tr("10 min")], sel, dep) {
-        settings.min_duration = mins[i];
-        out.settings_changed = true;
+    settings.min_duration = mins[i];
+    out.settings_changed = true;
     }
-    y += ROW_H;
 
-    let r = row(y);
+    let r = rows.next();
     label(r, tr("Clear when finished"), tr("Past 95% counts as watched, and the position is removed"), dep);
     if toggle(ui, &p, r, "clear_finished", settings.clear_finished, dep) {
-        settings.clear_finished = !settings.clear_finished;
-        out.settings_changed = true;
+    settings.clear_finished = !settings.clear_finished;
+    out.settings_changed = true;
     }
-    y += ROW_H;
 
-    let r = row(y);
+    let r = rows.next();
     label(r, tr("Clear history on exit"), tr("Clears positions and recents on exit. Play counts stay"), true);
     if toggle(ui, &p, r, "clear_on_exit", settings.clear_on_exit, true) {
-        settings.clear_on_exit = !settings.clear_on_exit;
-        out.settings_changed = true;
+    settings.clear_on_exit = !settings.clear_on_exit;
+    out.settings_changed = true;
     }
-    y += ROW_H;
 
-    let r = row(y);
+    let r = rows.next();
     label(r, tr("Private mode"), tr("Records nothing and hides watch history and titles in system media controls until restart"), true);
     if toggle(ui, &p, r, "incognito", *incognito, true) {
-        *incognito = !*incognito;
+    *incognito = !*incognito;
     }
-    y += ROW_H;
 
     // ---- Footer ----
-    let fy = y + 30.0;
+    let fy = rows.y + 30.0;
     p.text(
-        pos2(left, fy),
-        Align2::LEFT_CENTER,
-        tf("{} positions saved · {} plays", &[&stats.0, &stats.1]),
-        FontId::monospace(11.0),
-        theme::text_2(),
+    pos2(left, fy),
+    Align2::LEFT_CENTER,
+    tf("{} positions saved · {} plays", &[&stats.0, &stats.1]),
+    FontId::monospace(11.0),
+    theme::text_2(),
     );
     let armed = now < st.confirm_stats_until;
     let stats_label = if armed { tr("Click again to confirm") } else { tr("Clear play stats") };
     let r2 = text_link(ui, &p, pos2(right, fy), "clear_stats", stats_label, if armed { Color32::from_rgb(0xF8, 0x51, 0x49) } else { theme::text_2() });
     if r2.clicked {
-        if armed {
-            out.clear_stats = true;
-            st.confirm_stats_until = 0.0;
-        } else {
-            st.confirm_stats_until = now + 3.0;
-        }
+    if armed {
+        out.clear_stats = true;
+        st.confirm_stats_until = 0.0;
+    } else {
+        st.confirm_stats_until = now + 3.0;
+    }
     }
     if armed {
-        ui.ctx().request_repaint_after_secs((st.confirm_stats_until - now) as f32);
+    ui.ctx().request_repaint_after_secs((st.confirm_stats_until - now) as f32);
     }
     let r1 = text_link(ui, &p, pos2(r2.left - 20.0, fy), "clear_history", tr("Clear positions now"), ACCENT);
     if r1.clicked {
-        out.clear_history = true;
+    out.clear_history = true;
     }
-            });
-    });
-    out
 }
 
 fn draw_row_label(p: &egui::Painter, r: Rect, title: &str, desc: &str, enabled: bool) {

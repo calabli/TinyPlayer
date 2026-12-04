@@ -46,6 +46,7 @@ mod chrome;
 mod sidebar;
 mod multi;
 mod panels;
+mod events;
 use lock::*;
 use controls::*;
 use chrome::*;
@@ -630,44 +631,9 @@ impl eframe::App for App {
             self.quick.close();
         }
         if multi {
-            // Multi-view draws its own bar and per-slot controls.
-            self.quick.close();
-            self.side.open = false;
-            let mv_idle_in = HIDE_AFTER - (now - self.last_activity);
-            let mv_show = mv_idle_in > 0.0 || pointer.is_some_and(|q| q.y < stage.top() + 50.0);
-            let mv_tb_alpha = ctx.animate_bool_with_time(ui.scope_id().with("mv_titlebar"), mv_show, 0.15);
-            crate::mac_open::set_titlebar_alpha(mv_tb_alpha, true);
-            if mv_idle_in > 0.0 {
-                ctx.request_repaint_after_secs(mv_idle_in as f32);
-            }
-        } else if s.idle && self.show_library && !self.library_locked() && self.library.has_folders() {
-            crate::mac_open::set_titlebar_alpha(1.0, false);
-            self.library.lockable = self.lock.password.is_some();
-            match self.library.show(ui, stage) {
-                LibAction::Play(path) => self.pending_open.push(path),
-                LibAction::PlayAll(paths) => self.play_all(&paths),
-                LibAction::AddFolder => self.add_folder_dialog(),
-                LibAction::OpenFile => self.open_dialog(),
-                LibAction::Settings => self.settings_open = true,
-                LibAction::Home => self.show_library = false,
-                LibAction::Lock => {
-                    self.lock.unlocked = false;
-                    self.show_library = false;
-                }
-                LibAction::None => {}
-            }
+            self.multi_titlebar(ui, stage, now, pointer);
         } else if s.idle {
-            crate::mac_open::set_titlebar_alpha(1.0, false);
-            let hide = self.tracker.incognito || self.library_locked();
-            let recent = if hide { &[][..] } else { &self.recent };
-            match draw_empty_state(ui, stage, recent, self.library.has_folders()) {
-                EmptyAction::Open => self.open_dialog(),
-                EmptyAction::AddFolder => self.add_folder_dialog(),
-                EmptyAction::Library => self.open_library(),
-                EmptyAction::Recent(path) => self.pending_open.push(path),
-                EmptyAction::Settings => self.settings_open = true,
-                EmptyAction::None => {}
-            }
+            self.show_idle_page(ui, stage);
         } else {
             window_controls_alpha = self.draw_playback(ui, &painter, &lay, &s, surface.hovered());
         }
@@ -714,46 +680,11 @@ impl eframe::App for App {
         self.library.poll_background(ctx);
         self.multi.pump();
         let Some(player) = &mut self.player else { return };
+        let events = player.pump();
         let now = ctx.input(|i| i.time);
-        for ev in player.pump() {
+        for ev in events {
             match ev {
-                Event::FileLoaded => {
-                    self.resume_prompt = None;
-                    self.current_fav = self.library.is_favorite_path(&player.state.path);
-                    self.ab = AbLoop::default();
-                    player.set_ab_loop(self.ab);
-                    self.view = View::default();
-                    player.set_view(self.view);
-                    if self.vr.format.take().is_some() {
-                        player.set_panorama(false, &self.tracker.settings);
-                    }
-                    self.vr.pending = true;
-                    self.quick.crop = Crop::Off;
-                    player.set_crop(None);
-                    let key = crate::history::file_key(&player.state.path);
-                    let bookmarks = match (&key, &self.tracker.store) {
-                        (Some(k), Some(st)) => st.bookmarks(k),
-                        _ => Vec::new(),
-                    };
-                    self.marks = Marks { key, chapters: player.chapters(), bookmarks };
-                    let resume = self.tracker.file_loaded(&player.state);
-                    let taken = self.take_over.take().filter(|(path, _, _)| *path == player.state.path);
-                    if let Some((_, pos, paused)) = taken {
-                        // Taken over from a multi-view slot: it just carries on.
-                        player.seek_to(pos, true);
-                        player.mpv.set_flag("pause", paused);
-                    } else {
-                        match resume {
-                            Resume::Resumed(pos) => {
-                                player.seek_to(pos, true);
-                                let msg = tf("Resumed at {} · Home to restart", &[&fmt_time(pos)]);
-                                self.osd = Some((msg, now, 3.5));
-                            }
-                            Resume::Ask(pos) => self.resume_prompt = Some((pos, now)),
-                            Resume::None => {}
-                        }
-                    }
-                }
+                Event::FileLoaded => self.on_file_loaded(now),
                 Event::EndFile => {
                     self.tracker.finish();
                     self.recent_dirty = true;
@@ -763,30 +694,7 @@ impl eframe::App for App {
                 _ => {}
             }
         }
-        let opened = crate::mac_open::take();
-        if !opened.is_empty() {
-            if self.tracker.settings.multi_window && !player.state.idle {
-                // macOS hands a file to the running app instead of starting
-                // another. A window that's playing keeps its video; one with
-                // nothing open takes the file.
-                crate::single_instance::open_new_window(&opened);
-            } else {
-                self.pending_open.extend(opened);
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
-        }
-        if let Some(rx) = &self.instance_rx {
-            while let Ok(files) = rx.try_recv() {
-                self.pending_open.extend(files);
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
-        }
-        while let Ok((generation, name, files)) = self.fill_rx.try_recv() {
-            if self.playlist.merge_folder(generation, &name, files) {
-                self.side.scroll_to_current = true;
-            }
-        }
+        self.take_incoming(ctx);
         if self.library.take_rescan() {
             self.scanner.scan();
         }
@@ -799,6 +707,7 @@ impl eframe::App for App {
             }
         }
         self.hover_thumbs.receive(ctx);
+        let Some(player) = &mut self.player else { return };
         if now - self.last_refresh_check > REFRESH_CHECK_SECS {
             self.last_refresh_check = now;
             player.sync_refresh();
@@ -818,33 +727,7 @@ impl eframe::App for App {
         let eof_edge = eof && !self.was_eof;
         self.was_eof = eof;
         let idle = player.state.idle;
-        let clock = std::time::Instant::now();
-        match self.sleep.tick(clock) {
-            Some(crate::sleep_timer::Due::Warn) => self.show_osd(ctx, tr("Sleep timer: pausing in 1 minute")),
-            Some(crate::sleep_timer::Due::Pause) => {
-                if let Some(p) = &self.player {
-                    p.mpv.set_flag("pause", true);
-                    if self.multi.on {
-                        self.multi.pause_all(p);
-                    }
-                }
-                self.show_osd(ctx, tr("Sleep timer: paused"));
-            }
-            None => {}
-        }
-        if let Some(left) = self.sleep.left(clock) {
-            // Wake up for the warning and the pause even if nothing else repaints.
-            let next = if left > 60 { left - 60 } else { left };
-            ctx.request_repaint_after_secs(next as f32 + 0.2);
-        }
-        if eof_edge {
-            if self.sleep.video_ended(clock) {
-                // Stays on the last frame instead of going on to the next video.
-                self.show_osd(ctx, tr("Sleep timer: stopped at the end of the video"));
-            } else {
-                self.on_eof();
-            }
-        }
+        self.tick_sleep_timer(ctx, eof_edge);
         if idle && self.recent_dirty {
             self.recent = self.tracker.recent(5);
             self.recent_dirty = false;

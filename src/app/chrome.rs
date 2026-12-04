@@ -219,55 +219,10 @@ pub(super) fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], 
     // Apple TV "Up Next" horizontal poster cards shelf.
     let mut content_bottom = frame.bottom();
     if show_cards {
-        // As many cards as fit side by side, up to every recent entry.
-        let shelf_w = 900.0f32.min(full.width() - 48.0);
-        let gap = 12.0;
-        let cols = (((shelf_w + gap) / (150.0 + gap)).floor() as usize).clamp(1, recent.len());
-        let item_w = ((shelf_w - gap * (cols as f32 - 1.0)) / cols as f32).min(200.0);
-        let row_w = item_w * cols as f32 + gap * (cols as f32 - 1.0);
-        let row_left = c.x - row_w / 2.0;
-        let top_y = frame.bottom() + 28.0;
-        p.text(pos2(row_left + 2.0, top_y), Align2::LEFT_CENTER, tr("Continue watching"), FontId::proportional(13.0), theme::text());
-        let thumb_h = 74.0;
-        let card_y = top_y + 18.0;
-        content_bottom = card_y + thumb_h + 40.0;
-        for (i, e) in recent.iter().take(cols).enumerate() {
-            let x = row_left + i as f32 * (item_w + gap);
-            let card = Rect::from_min_size(pos2(x, card_y), vec2(item_w, thumb_h + 40.0));
-            let thumb = Rect::from_min_size(card.min, vec2(item_w, thumb_h));
-            let r = ui.interact(card, ui.scope_id().with(("recent", i)), Sense::click());
-            let hovered = r.hovered();
-            // Poster backdrop
-            p.rect_filled(thumb, 12.0, theme::panel());
-            p.rect_stroke(thumb, 12.0, Stroke::new(if hovered { 1.5 } else { 0.5 }, if hovered { ACCENT } else { theme::line() }), StrokeKind::Inside);
-            if hovered {
-                p.circle_filled(thumb.center(), 15.0, Color32::from_white_alpha(230));
-                icons::draw(&p, Icon::Play, thumb.center() + vec2(1.0, 0.0), 14.0, Color32::from_rgb(0x16, 0x16, 0x18));
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            } else {
-                icons::draw(&p, Icon::Play, thumb.center() + vec2(1.0, 0.0), 16.0, theme::text_3());
-            }
-            // Duration badge
-            let dur_g = p.layout_no_wrap(fmt_time(e.duration), FontId::monospace(10.0), Color32::from_white_alpha(220));
-            let badge_r = Rect::from_min_size(thumb.right_bottom() - dur_g.size() - vec2(12.0, 11.0), dur_g.size() + vec2(8.0, 4.0));
-            p.rect_filled(badge_r, 5.0, Color32::from_black_alpha(145));
-            p.galley(badge_r.min + vec2(4.0, 2.0), dur_g, Color32::WHITE);
-            // Crisp white Apple TV progress bar
-            let frac = if e.duration > 0.0 { (e.position / e.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
-            let bar_bg = Rect::from_min_max(pos2(thumb.left() + 8.0, thumb.bottom() - 5.0), pos2(thumb.right() - 8.0, thumb.bottom() - 2.0));
-            p.rect_filled(bar_bg, 1.5, theme::tint(40));
-            if frac > 0.0 {
-                let bar_fg = Rect::from_min_max(bar_bg.min, pos2(bar_bg.left() + frac * bar_bg.width(), bar_bg.max.y));
-                p.rect_filled(bar_fg, 1.5, if theme::is_light() { ACCENT } else { Color32::WHITE });
-            }
-            // Title + position below thumbnail
-            let title = elide(&p, &e.title, FontId::proportional(12.0), item_w - 4.0);
-            p.text(pos2(card.left() + 2.0, thumb.bottom() + 14.0), Align2::LEFT_CENTER, title, FontId::proportional(12.0), theme::text());
-            let sub = format!("{} / {}", fmt_time(e.position), fmt_time(e.duration));
-            p.text(pos2(card.left() + 2.0, thumb.bottom() + 30.0), Align2::LEFT_CENTER, sub, FontId::monospace(10.0), theme::text_2());
-            if r.clicked() {
-                action = EmptyAction::Recent(e.path.clone());
-            }
+        let (bottom, picked) = continue_shelf(ui, &p, full, c.x, frame.bottom(), recent);
+        content_bottom = bottom;
+        if let Some(path) = picked {
+            action = EmptyAction::Recent(path);
         }
     }
 
@@ -285,6 +240,67 @@ pub(super) fn draw_empty_state(ui: &mut egui::Ui, full: Rect, recent: &[Entry], 
     action
 }
 
+/// "Continue watching": as many recent files as fit side by side. Returns the
+/// shelf's bottom edge, and the file clicked.
+fn continue_shelf(ui: &mut egui::Ui, p: &egui::Painter, full: Rect, center_x: f32, top: f32, recent: &[Entry]) -> (f32, Option<String>) {
+    let mut picked = None;
+    let shelf_w = 900.0f32.min(full.width() - 48.0);
+    let gap = 12.0;
+    let cols = (((shelf_w + gap) / (150.0 + gap)).floor() as usize).clamp(1, recent.len());
+    let item_w = ((shelf_w - gap * (cols as f32 - 1.0)) / cols as f32).min(200.0);
+    let row_w = item_w * cols as f32 + gap * (cols as f32 - 1.0);
+    let row_left = center_x - row_w / 2.0;
+    let top_y = top + 28.0;
+    p.text(pos2(row_left + 2.0, top_y), Align2::LEFT_CENTER, tr("Continue watching"), FontId::proportional(13.0), theme::text());
+    let thumb_h = 74.0;
+    let card_y = top_y + 18.0;
+    for (i, e) in recent.iter().take(cols).enumerate() {
+        let x = row_left + i as f32 * (item_w + gap);
+        let card = Rect::from_min_size(pos2(x, card_y), vec2(item_w, thumb_h + 40.0));
+        if recent_card(ui, p, card, thumb_h, i, e) {
+            picked = Some(e.path.clone());
+        }
+    }
+    (card_y + thumb_h + 40.0, picked)
+}
+
+/// One recent file: poster, duration, progress, title and position.
+fn recent_card(ui: &mut egui::Ui, p: &egui::Painter, card: Rect, thumb_h: f32, i: usize, e: &Entry) -> bool {
+    let item_w = card.width();
+    let thumb = Rect::from_min_size(card.min, vec2(item_w, thumb_h));
+    let r = ui.interact(card, ui.scope_id().with(("recent", i)), Sense::click());
+    let hovered = r.hovered();
+    // Poster backdrop
+    p.rect_filled(thumb, 12.0, theme::panel());
+    p.rect_stroke(thumb, 12.0, Stroke::new(if hovered { 1.5 } else { 0.5 }, if hovered { ACCENT } else { theme::line() }), StrokeKind::Inside);
+    if hovered {
+        p.circle_filled(thumb.center(), 15.0, Color32::from_white_alpha(230));
+        icons::draw(p, Icon::Play, thumb.center() + vec2(1.0, 0.0), 14.0, Color32::from_rgb(0x16, 0x16, 0x18));
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    } else {
+        icons::draw(p, Icon::Play, thumb.center() + vec2(1.0, 0.0), 16.0, theme::text_3());
+    }
+    // Duration badge
+    let dur_g = p.layout_no_wrap(fmt_time(e.duration), FontId::monospace(10.0), Color32::from_white_alpha(220));
+    let badge_r = Rect::from_min_size(thumb.right_bottom() - dur_g.size() - vec2(12.0, 11.0), dur_g.size() + vec2(8.0, 4.0));
+    p.rect_filled(badge_r, 5.0, Color32::from_black_alpha(145));
+    p.galley(badge_r.min + vec2(4.0, 2.0), dur_g, Color32::WHITE);
+    // Crisp white Apple TV progress bar
+    let frac = if e.duration > 0.0 { (e.position / e.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let bar_bg = Rect::from_min_max(pos2(thumb.left() + 8.0, thumb.bottom() - 5.0), pos2(thumb.right() - 8.0, thumb.bottom() - 2.0));
+    p.rect_filled(bar_bg, 1.5, theme::tint(40));
+    if frac > 0.0 {
+        let bar_fg = Rect::from_min_max(bar_bg.min, pos2(bar_bg.left() + frac * bar_bg.width(), bar_bg.max.y));
+        p.rect_filled(bar_fg, 1.5, if theme::is_light() { ACCENT } else { Color32::WHITE });
+    }
+    // Title + position below thumbnail
+    let title = elide(p, &e.title, FontId::proportional(12.0), item_w - 4.0);
+    p.text(pos2(card.left() + 2.0, thumb.bottom() + 14.0), Align2::LEFT_CENTER, title, FontId::proportional(12.0), theme::text());
+    let sub = format!("{} / {}", fmt_time(e.position), fmt_time(e.duration));
+    p.text(pos2(card.left() + 2.0, thumb.bottom() + 30.0), Align2::LEFT_CENTER, sub, FontId::monospace(10.0), theme::text_2());
+    r.clicked()
+}
+
 pub(super) fn draw_error(p: &egui::Painter, full: Rect, err: &str) {
     let c = full.center();
     p.text(c - vec2(0.0, 14.0), Align2::CENTER_CENTER, tr("Couldn't load the playback engine"), FontId::proportional(15.0), theme::text());
@@ -292,6 +308,54 @@ pub(super) fn draw_error(p: &egui::Painter, full: Rect, err: &str) {
 }
 
 impl App {
+    /// Multi-view draws its own bar and per-slot controls; the title bar fades
+    /// with them.
+    pub(super) fn multi_titlebar(&mut self, ui: &mut egui::Ui, stage: Rect, now: f64, pointer: Option<egui::Pos2>) {
+        let ctx = ui.ctx().clone();
+        self.quick.close();
+        self.side.open = false;
+        let mv_idle_in = HIDE_AFTER - (now - self.last_activity);
+        let mv_show = mv_idle_in > 0.0 || pointer.is_some_and(|q| q.y < stage.top() + 50.0);
+        let mv_tb_alpha = ctx.animate_bool_with_time(ui.scope_id().with("mv_titlebar"), mv_show, 0.15);
+        crate::mac_open::set_titlebar_alpha(mv_tb_alpha, true);
+        if mv_idle_in > 0.0 {
+            ctx.request_repaint_after_secs(mv_idle_in as f32);
+        }
+    }
+
+    /// Nothing playing: the library, or the start page.
+    pub(super) fn show_idle_page(&mut self, ui: &mut egui::Ui, stage: Rect) {
+        if self.show_library && !self.library_locked() && self.library.has_folders() {
+            crate::mac_open::set_titlebar_alpha(1.0, false);
+            self.library.lockable = self.lock.password.is_some();
+            match self.library.show(ui, stage) {
+                LibAction::Play(path) => self.pending_open.push(path),
+                LibAction::PlayAll(paths) => self.play_all(&paths),
+                LibAction::AddFolder => self.add_folder_dialog(),
+                LibAction::OpenFile => self.open_dialog(),
+                LibAction::Settings => self.settings_open = true,
+                LibAction::Home => self.show_library = false,
+                LibAction::Lock => {
+                    self.lock.unlocked = false;
+                    self.show_library = false;
+                }
+                LibAction::None => {}
+            }
+        } else {
+            crate::mac_open::set_titlebar_alpha(1.0, false);
+            let hide = self.tracker.incognito || self.library_locked();
+            let recent = if hide { &[][..] } else { &self.recent };
+            match draw_empty_state(ui, stage, recent, self.library.has_folders()) {
+                EmptyAction::Open => self.open_dialog(),
+                EmptyAction::AddFolder => self.add_folder_dialog(),
+                EmptyAction::Library => self.open_library(),
+                EmptyAction::Recent(path) => self.pending_open.push(path),
+                EmptyAction::Settings => self.settings_open = true,
+                EmptyAction::None => {}
+            }
+        }
+    }
+
     /// Back button, title, tags, the multi-view switch, and the buttons after the title.
     pub(super) fn draw_player_top_bar(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, s: &crate::player::State, stage: Rect, alpha: f32, frameless: bool) {
         let ctx = ui.ctx().clone();

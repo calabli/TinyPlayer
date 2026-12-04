@@ -67,6 +67,7 @@
 | `app/panels.rs` | 快捷设置面板和设置窗口的动作处理 |
 | `app/lock.rs` | 打开文件/文件夹、进入媒体库、媒体库密码对话框 |
 | `app/update_dialog.rs` | 启动时的自动检查更新和更新对话框 |
+| `app/events.rs` | 播放器事件和后台消息：文件打开时的重置与续播、访达或后续启动交来的文件、睡眠定时 |
 | `player.rs` | 播放状态和命令：mpv 选项、属性监听、设置应用（硬解、增强、插帧、音频滤镜、全景时的快速模式、翻转） |
 | `mpv.rs` | libmpv 的最小 FFI：运行时加载、命令/属性/事件、唤醒回调；OpenGL 渲染上下文 |
 | `video.rs` | 离屏 FBO 目标；VR 全景时多一遍着色器投影 |
@@ -86,13 +87,32 @@
 | `probe.rs` | 无窗口 mpv（`vo=image`）读取时长、分辨率并截缩略图 |
 | `scanner.rs` | 媒体库后台扫描与缩略图生成（最多 3 个探测进程） |
 | `library.rs` | 媒体库存储：文件夹、视频、标签、收藏夹、集合 |
-| `library_ui.rs` | 媒体库首页、文件夹视图；公共的 `elide` 文本截断 |
-| `library_manage.rs` | 管理页：集合、列表视图、批量操作、重命名、剪切、重复检查入口 |
+| `library_ui.rs` | 媒体库首页：`LibraryView` 的字段、数据加载与缓存、整页布局；公共的 `elide` 文本截断、在访达/资源管理器中显示。各部分拆在 `library_ui/` 下 |
+| `library_ui/top_bar.rs` | 顶栏（搜索、模式切换、按钮）和扫描状态行 |
+| `library_ui/nav.rs` | 左侧导航：视图、收藏夹、标签、文件夹 |
+| `library_ui/grid.rs` | 缩略图网格、筛选、空媒体库页 |
+| `library_ui/cards.rs` | 网格里的单个视频卡片和文件夹卡片 |
+| `library_ui/folders.rs` | 文件夹浏览：面包屑、子文件夹、文件夹里的视频 |
+| `library_ui/thumbs.rs` | 缩略图：后台解码、有上限的纹理缓存 |
+| `library_ui/popups.rs` | 标签编辑和收藏夹选择弹窗 |
+| `library_manage.rs` | 管理页：`Manager` 的字段、左侧导航、页面切换、磁盘变化检测。各部分拆在 `library_manage/` 下 |
+| `library_manage/videos.rs` | 视频页：按文件夹列出、排序、选择、批量操作栏 |
+| `library_manage/dup_page.rs` | 重复视频页：查找、筛选、标记要删除的 |
+| `library_manage/dialogs.rs` | 新建集合、移动、移到废纸篓、重命名、加标签、加入收藏夹等对话框，移动进度和可撤销的提示 |
+| `library_manage/moves.rs` | 后台移动文件、撤销移动、把移动写入媒体库 |
+| `library_manage/widgets.rs` | 管理页共用的小按钮 |
 | `library_lock.rs` | 媒体库密码（加盐慢哈希） |
 | `duplicates.rs` | 按时长、大小、名称模糊比较找可能重复 |
 | `file_move.rs` | 后台移动文件：同盘重命名；跨盘复制到临时名、SHA-256 校验后再删除原文件 |
 | `background.rs` | 播放期间暂停后台工作的闸门 |
-| `multiview.rs` | 多屏同播：额外 Pane、迷你控制条、拖放替换、联动、只听选中；关闭 Pane 时回收视频目标 |
+| `multiview.rs` | 多屏同播：`MultiView` 的字段、进入/退出、格子位置计算。各部分拆在 `multiview/` 下 |
+| `multiview/pane.rs` | 一个额外 Pane：自己的 Player 和视频目标；关闭时回收视频目标 |
+| `multiview/slots.rs` | 各格子里的内容：加载、声音（只听选中）、放大、联动暂停和跳转 |
+| `multiview/draw.rs` | 画多屏：各格视频、拖放提示、隐藏鼠标 |
+| `multiview/slot_chrome.rs` | 每格的标题栏和工具按钮、浮动格的缩放角、迷你控制条 |
+| `multiview/drag.rs` | 拖动分隔线、交换格子 |
+| `multiview/keys.rs` | 多屏下的快捷键 |
+| `multiview/top_bar.rs` | 多屏顶栏、恢复按钮、添加视频菜单 |
 | `split_layout.rs` | 多屏布局树、浮动小窗、预设（纯计算，无绘制） |
 | `float_window.rs` | 无边框/画中画窗口的拖动缩放、最小化、跟随桌面空间（macOS 用原生 API） |
 | `quick_panel.rs` | 播放时的快捷设置面板 |

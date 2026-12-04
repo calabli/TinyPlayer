@@ -277,6 +277,13 @@ pub fn show(ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, nav_right: f32, s
     }
 }
 
+/// Padding inside the chart cards, and their header height.
+const CARD_PAD: f32 = 12.0;
+const CARD_HEADER_H: f32 = 22.0;
+const TILE_H: f32 = 64.0;
+/// Room for weekday names left of the grids.
+const GRID_LABEL_W: f32 = 30.0;
+
 fn calendar_glyph(p: &egui::Painter, c: egui::Pos2, color: Color32) {
     let r = Rect::from_center_size(c, vec2(11.0, 10.0));
     p.rect_stroke(r, 2.0, Stroke::new(1.2, color), StrokeKind::Inside);
@@ -309,8 +316,50 @@ fn draw_body(ui: &mut egui::Ui, p: &egui::Painter, l: &Loaded, left: f32, right:
         p.text(c + vec2(0.0, 22.0), Align2::CENTER_CENTER, tr("Play something and this page shows how long and when you watch"), FontId::proportional(11.0), theme::text_3());
         return;
     }
+    draw_tiles(p, l, total, watched, left, right, top);
 
-    // ---- Three numbers, chosen per range ----
+    // ---- Heights: the bars and the bottom grid share what's left ----
+    let (pad, header_h) = (CARD_PAD, CARD_HEADER_H);
+    let tile_h = TILE_H;
+    let hourly = days.len() <= HOURLY_MAX_DAYS;
+    let y1 = top + tile_h + 10.0;
+    let bars_fixed = pad * 2.0 + header_h + 18.0;
+    // Bottom card without its rows: header, axis, and for the calendar the
+    // month names and the hour strip.
+    let grid_fixed = pad * 2.0 + header_h + 18.0 + if hourly { 0.0 } else { 14.0 + 8.0 + 10.0 };
+    let (row_min, row_max) = if hourly { (9.0, 15.0) } else { (7.0, 12.0) };
+    let spare = (bottom - y1 - 10.0 - bars_fixed - grid_fixed).max(0.0);
+    let bars_h = (spare - row_max * 7.0).clamp(40.0, 100.0);
+    let row_h = ((spare - bars_h) / 7.0).clamp(row_min, row_max);
+
+    let bars_bottom = draw_bars(ui, p, l, left, right, y1, bars_fixed + bars_h, bars_h);
+
+    // ---- Bottom grid ----
+    let y2 = bars_bottom + 10.0;
+    let rows_h = if hourly { row_h * 7.0 } else { (row_h + 2.0) * 7.0 };
+    let card = Rect::from_min_max(pos2(left, y2), pos2(right, y2 + grid_fixed + rows_h));
+    p.rect_filled(card, 12.0, theme::panel());
+    let inner = card.shrink(pad);
+    let mut hours = [0.0f64; 24];
+    for d in days {
+        for (h, v) in d.hours.iter().enumerate() {
+            hours[h] += v;
+        }
+    }
+    let peak = hours.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(h, _)| h);
+    let grid_top = inner.top() + header_h;
+    if hourly {
+        draw_hour_grid(ui, p, l, inner, grid_top, row_h, peak);
+    } else {
+        draw_day_calendar(ui, p, l, inner, grid_top, row_h, peak, &hours);
+    }
+}
+
+/// The three numbers at the top, chosen per range.
+fn draw_tiles(p: &egui::Painter, l: &Loaded, total: f64, watched: usize, left: f32, right: f32, top: f32) {
+    let days = &l.days;
+    let today = l.today;
+    let n = days.len().max(1);
     let grey = theme::text_3();
     let tiles: [(String, String, String, Color32); 3] = match l.range {
         Range::Week | Range::Month => {
@@ -347,7 +396,7 @@ fn draw_body(ui: &mut egui::Ui, p: &egui::Painter, l: &Loaded, left: f32, right:
         }
     };
     let tile_w = (right - left - 20.0) / 3.0;
-    let tile_h = 64.0;
+    let tile_h = TILE_H;
     for (i, (label, value, sub, color)) in tiles.into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(left + i as f32 * (tile_w + 10.0), top), vec2(tile_w, tile_h));
         p.rect_filled(r, 12.0, theme::panel());
@@ -355,24 +404,16 @@ fn draw_body(ui: &mut egui::Ui, p: &egui::Painter, l: &Loaded, left: f32, right:
         p.text(r.min + vec2(14.0, 34.0), Align2::LEFT_CENTER, value, FontId::proportional(18.0), theme::text());
         p.text(r.min + vec2(14.0, 52.0), Align2::LEFT_CENTER, sub, FontId::proportional(10.5), color);
     }
+}
 
-    // ---- Heights: the bars and the bottom grid share what's left ----
-    let pad = 12.0;
-    let header_h = 22.0;
-    let hourly = days.len() <= HOURLY_MAX_DAYS;
-    let y1 = top + tile_h + 10.0;
-    let bars_fixed = pad * 2.0 + header_h + 18.0;
-    // Bottom card without its rows: header, axis, and for the calendar the
-    // month names and the hour strip.
-    let grid_fixed = pad * 2.0 + header_h + 18.0 + if hourly { 0.0 } else { 14.0 + 8.0 + 10.0 };
-    let (row_min, row_max) = if hourly { (9.0, 15.0) } else { (7.0, 12.0) };
-    let spare = (bottom - y1 - 10.0 - bars_fixed - grid_fixed).max(0.0);
-    let bars_h = (spare - row_max * 7.0).clamp(40.0, 100.0);
-    let row_h = ((spare - bars_h) / 7.0).clamp(row_min, row_max);
-
-    // ---- Bars ----
+/// Time watched per day, week or month. Returns the card's bottom edge.
+#[allow(clippy::too_many_arguments)]
+fn draw_bars(ui: &mut egui::Ui, p: &egui::Painter, l: &Loaded, left: f32, right: f32, y1: f32, card_h: f32, bars_h: f32) -> f32 {
+    let days = &l.days;
+    let today = l.today;
+    let (pad, header_h) = (CARD_PAD, CARD_HEADER_H);
     let (unit, items) = buckets(days);
-    let card = Rect::from_min_max(pos2(left, y1), pos2(right, y1 + bars_fixed + bars_h));
+    let card = Rect::from_min_max(pos2(left, y1), pos2(right, y1 + card_h));
     p.rect_filled(card, 12.0, theme::panel());
     let inner = card.shrink(pad);
     let most = items.iter().map(|b| b.secs).fold(0.0, f64::max);
@@ -422,95 +463,93 @@ fn draw_body(ui: &mut egui::Ui, p: &egui::Painter, l: &Loaded, left: f32, right:
         };
         resp.on_hover_text(format!("{when} \u{b7} {}", amount(b.secs)));
     }
+    card.bottom()
+}
 
-    // ---- Bottom grid ----
-    let y2 = card.bottom() + 10.0;
-    let rows_h = if hourly { row_h * 7.0 } else { (row_h + 2.0) * 7.0 };
-    let card = Rect::from_min_max(pos2(left, y2), pos2(right, y2 + grid_fixed + rows_h));
-    p.rect_filled(card, 12.0, theme::panel());
-    let inner = card.shrink(pad);
-    let mut hours = [0.0f64; 24];
-    for d in days {
+/// Up to a week: one row per day, one cell per hour.
+fn draw_hour_grid(ui: &mut egui::Ui, p: &egui::Painter, l: &Loaded, inner: Rect, grid_top: f32, row_h: f32, peak: usize) {
+    let days = &l.days;
+    let today = l.today;
+    let label_w = GRID_LABEL_W;
+    p.text(inner.left_top() + vec2(0.0, 6.0), Align2::LEFT_CENTER, tr("When you watch"), FontId::proportional(12.0), theme::text_2());
+    p.text(inner.right_top() + vec2(0.0, 6.0), Align2::RIGHT_CENTER, tf("Most often {}:00–{}:00", &[&peak, &(peak + 1)]), FontId::proportional(11.0), theme::text_3());
+    let hottest = days.iter().flat_map(|d| d.hours).fold(0.0, f64::max);
+    let cell_w = (inner.width() - label_w - 2.0 * 23.0) / 24.0;
+    for (r, d) in days.iter().enumerate() {
+        let y = grid_top + r as f32 * row_h;
+        let is_today = d.date == today;
+        let name = if is_today { tr("Today") } else { weekday_name(d.date.weekday()) };
+        p.text(pos2(inner.left(), y + (row_h - 2.0) / 2.0), Align2::LEFT_CENTER, name, FontId::proportional(10.5), if is_today { theme::text() } else { theme::text_3() });
         for (h, v) in d.hours.iter().enumerate() {
-            hours[h] += v;
+            let cell = Rect::from_min_size(pos2(inner.left() + label_w + h as f32 * (cell_w + 2.0), y), vec2(cell_w, row_h - 2.0));
+            grid_cell(ui, p, cell, 3.0, shade(*v, hottest), ("watch_hour", r, h), format!("{} {} {}:00–{}:00 \u{b7} {}", short_date(d.date, today), weekday_name(d.date.weekday()), h, h + 1, amount(*v)));
         }
     }
-    let peak = hours.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(h, _)| h);
-    let label_w = 30.0;
-    let grid_top = inner.top() + header_h;
-    if hourly {
-        p.text(inner.left_top() + vec2(0.0, 6.0), Align2::LEFT_CENTER, tr("When you watch"), FontId::proportional(12.0), theme::text_2());
-        p.text(inner.right_top() + vec2(0.0, 6.0), Align2::RIGHT_CENTER, tf("Most often {}:00–{}:00", &[&peak, &(peak + 1)]), FontId::proportional(11.0), theme::text_3());
-        let hottest = days.iter().flat_map(|d| d.hours).fold(0.0, f64::max);
-        let cell_w = (inner.width() - label_w - 2.0 * 23.0) / 24.0;
-        for (r, d) in days.iter().enumerate() {
-            let y = grid_top + r as f32 * row_h;
-            let is_today = d.date == today;
-            let name = if is_today { tr("Today") } else { weekday_name(d.date.weekday()) };
-            p.text(pos2(inner.left(), y + (row_h - 2.0) / 2.0), Align2::LEFT_CENTER, name, FontId::proportional(10.5), if is_today { theme::text() } else { theme::text_3() });
-            for (h, v) in d.hours.iter().enumerate() {
-                let cell = Rect::from_min_size(pos2(inner.left() + label_w + h as f32 * (cell_w + 2.0), y), vec2(cell_w, row_h - 2.0));
-                grid_cell(ui, p, cell, 3.0, shade(*v, hottest), ("watch_hour", r, h), format!("{} {} {}:00–{}:00 \u{b7} {}", short_date(d.date, today), weekday_name(d.date.weekday()), h, h + 1, amount(*v)));
-            }
-        }
-        hour_axis(p, inner.left() + label_w, cell_w, grid_top + row_h * 7.0 + 7.0);
-    } else {
-        p.text(inner.left_top() + vec2(0.0, 6.0), Align2::LEFT_CENTER, tr("Day by day"), FontId::proportional(12.0), theme::text_2());
-        p.text(inner.right_top() + vec2(0.0, 6.0), Align2::RIGHT_CENTER, tf("Longest run {} days · most often around {}:00", &[&longest_run(days), &peak]), FontId::proportional(11.0), theme::text_3());
-        // Weeks across, Monday to Sunday down. Very long ranges keep the
-        // most recent weeks that still fit at a readable size.
-        let width = inner.width() - label_w;
-        let max_weeks = (width / 5.0).floor() as i64;
-        let mut start = l.from.monday();
-        let mut weeks = (start.span(l.to) as i64 + 6) / 7;
-        if weeks > max_weeks {
-            start = start.add((weeks - max_weeks) * 7);
-            weeks = max_weeks;
-        }
-        let col_w = width / weeks as f32;
-        let cell_w = (col_w - 2.0).max(3.0);
-        let months_y = grid_top + 6.0;
-        let cal_top = grid_top + 14.0;
-        let busiest = days.iter().map(|d| d.secs).fold(0.0, f64::max);
-        let mut last_month = None;
-        for w in 0..weeks {
-            let x = inner.left() + label_w + w as f32 * col_w;
-            // Month name over the week its first day falls in.
-            if let Some(d) = (0..7).map(|i| start.add(w * 7 + i)).find(|d| *d >= l.from && *d <= l.to) {
-                let starts = last_month != Some((d.y, d.m)) && (w == 0 || d.d <= 7);
-                if starts && x + 24.0 <= inner.right() {
-                    p.text(pos2(x, months_y), Align2::LEFT_CENTER, month_name(d.m), FontId::proportional(10.5), theme::text_3());
-                    last_month = Some((d.y, d.m));
-                }
-            }
-            for r in 0..7 {
-                let d = start.add(w * 7 + r);
-                if d < l.from || d > l.to {
-                    continue;
-                }
-                let secs = days.get((d.days() - l.from.days()) as usize).map_or(0.0, |x| x.secs);
-                let cell = Rect::from_min_size(pos2(x, cal_top + r as f32 * (row_h + 2.0)), vec2(cell_w, row_h));
-                let resp = grid_cell(ui, p, cell, 2.0, shade(secs, busiest), ("watch_day", w as usize, r as usize), format!("{} {} \u{b7} {}", full_date(d), weekday_name(d.weekday()), amount(secs)));
-                if d == today && !resp {
-                    p.rect_stroke(cell, 2.0, Stroke::new(1.0, theme::text_2()), StrokeKind::Inside);
-                }
-            }
-        }
-        for r in (0..7).step_by(2) {
-            p.text(pos2(inner.left(), cal_top + r as f32 * (row_h + 2.0) + row_h / 2.0), Align2::LEFT_CENTER, weekday_name(r as u8), FontId::proportional(10.5), theme::text_3());
-        }
-        // One strip for the time of day over the whole range.
-        let strip_y = cal_top + (row_h + 2.0) * 7.0 + 8.0;
-        p.text(pos2(inner.left(), strip_y + 5.0), Align2::LEFT_CENTER, tr("Hours"), FontId::proportional(10.5), theme::text_3());
-        let hottest = hours.iter().copied().fold(0.0, f64::max);
-        let cell_w = (inner.width() - label_w - 2.0 * 23.0) / 24.0;
-        for (h, v) in hours.iter().enumerate() {
-            let cell = Rect::from_min_size(pos2(inner.left() + label_w + h as f32 * (cell_w + 2.0), strip_y), vec2(cell_w, 10.0));
-            let tip = if *v > 0.0 { tf("{}:00–{}:00 · {} in all", &[&h, &(h + 1), &watch_duration(*v)]) } else { format!("{}:00–{}:00 \u{b7} {}", h, h + 1, tr("Not watched")) };
-            grid_cell(ui, p, cell, 3.0, shade(*v, hottest), ("watch_strip", h, 0), tip);
-        }
-        hour_axis(p, inner.left() + label_w, cell_w, strip_y + 18.0);
+    hour_axis(p, inner.left() + label_w, cell_w, grid_top + row_h * 7.0 + 7.0);
+}
+
+/// Longer ranges: a calendar with one cell per day, and one strip for the
+/// time of day over the whole range.
+#[allow(clippy::too_many_arguments)]
+fn draw_day_calendar(ui: &mut egui::Ui, p: &egui::Painter, l: &Loaded, inner: Rect, grid_top: f32, row_h: f32, peak: usize, hours: &[f64; 24]) {
+    let days = &l.days;
+    let today = l.today;
+    let label_w = GRID_LABEL_W;
+    p.text(inner.left_top() + vec2(0.0, 6.0), Align2::LEFT_CENTER, tr("Day by day"), FontId::proportional(12.0), theme::text_2());
+    p.text(inner.right_top() + vec2(0.0, 6.0), Align2::RIGHT_CENTER, tf("Longest run {} days · most often around {}:00", &[&longest_run(days), &peak]), FontId::proportional(11.0), theme::text_3());
+    // Weeks across, Monday to Sunday down. Very long ranges keep the
+    // most recent weeks that still fit at a readable size.
+    let width = inner.width() - label_w;
+    let max_weeks = (width / 5.0).floor() as i64;
+    let mut start = l.from.monday();
+    let mut weeks = (start.span(l.to) as i64 + 6) / 7;
+    if weeks > max_weeks {
+        start = start.add((weeks - max_weeks) * 7);
+        weeks = max_weeks;
     }
+    let col_w = width / weeks as f32;
+    let cell_w = (col_w - 2.0).max(3.0);
+    let months_y = grid_top + 6.0;
+    let cal_top = grid_top + 14.0;
+    let busiest = days.iter().map(|d| d.secs).fold(0.0, f64::max);
+    let mut last_month = None;
+    for w in 0..weeks {
+        let x = inner.left() + label_w + w as f32 * col_w;
+        // Month name over the week its first day falls in.
+        if let Some(d) = (0..7).map(|i| start.add(w * 7 + i)).find(|d| *d >= l.from && *d <= l.to) {
+            let starts = last_month != Some((d.y, d.m)) && (w == 0 || d.d <= 7);
+            if starts && x + 24.0 <= inner.right() {
+                p.text(pos2(x, months_y), Align2::LEFT_CENTER, month_name(d.m), FontId::proportional(10.5), theme::text_3());
+                last_month = Some((d.y, d.m));
+            }
+        }
+        for r in 0..7 {
+            let d = start.add(w * 7 + r);
+            if d < l.from || d > l.to {
+                continue;
+            }
+            let secs = days.get((d.days() - l.from.days()) as usize).map_or(0.0, |x| x.secs);
+            let cell = Rect::from_min_size(pos2(x, cal_top + r as f32 * (row_h + 2.0)), vec2(cell_w, row_h));
+            let resp = grid_cell(ui, p, cell, 2.0, shade(secs, busiest), ("watch_day", w as usize, r as usize), format!("{} {} \u{b7} {}", full_date(d), weekday_name(d.weekday()), amount(secs)));
+            if d == today && !resp {
+                p.rect_stroke(cell, 2.0, Stroke::new(1.0, theme::text_2()), StrokeKind::Inside);
+            }
+        }
+    }
+    for r in (0..7).step_by(2) {
+        p.text(pos2(inner.left(), cal_top + r as f32 * (row_h + 2.0) + row_h / 2.0), Align2::LEFT_CENTER, weekday_name(r as u8), FontId::proportional(10.5), theme::text_3());
+    }
+    // One strip for the time of day over the whole range.
+    let strip_y = cal_top + (row_h + 2.0) * 7.0 + 8.0;
+    p.text(pos2(inner.left(), strip_y + 5.0), Align2::LEFT_CENTER, tr("Hours"), FontId::proportional(10.5), theme::text_3());
+    let hottest = hours.iter().copied().fold(0.0, f64::max);
+    let cell_w = (inner.width() - label_w - 2.0 * 23.0) / 24.0;
+    for (h, v) in hours.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(inner.left() + label_w + h as f32 * (cell_w + 2.0), strip_y), vec2(cell_w, 10.0));
+        let tip = if *v > 0.0 { tf("{}:00–{}:00 · {} in all", &[&h, &(h + 1), &watch_duration(*v)]) } else { format!("{}:00–{}:00 \u{b7} {}", h, h + 1, tr("Not watched")) };
+        grid_cell(ui, p, cell, 3.0, shade(*v, hottest), ("watch_strip", h, 0), tip);
+    }
+    hour_axis(p, inner.left() + label_w, cell_w, strip_y + 18.0);
 }
 
 /// A grid square with a tooltip. Returns whether it's hovered.
@@ -584,7 +623,40 @@ fn draw_picker(ui: &mut egui::Ui, p: &egui::Painter, st: &mut StatsState, store:
     p.rect_filled(pop, 14.0, if theme::is_light() { Color32::WHITE } else { Color32::from_rgb(0x2A, 0x2A, 0x2D) });
     p.rect_stroke(pop, 14.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
 
-    // Presets.
+    let sep_x = picker_presets(ui, p, pk, pop, presets_w, today);
+
+    let cal_left = sep_x + 12.0;
+    let cal_right = cal_left + cell * 7.0;
+    let hy = pop.top() + 12.0 + 13.0;
+    picker_month_header(ui, p, pk, cal_left, cal_right, hy, first, today);
+    picker_days(ui, p, pk, cal_left, hy, cell, today);
+
+    // Footer: what's chosen, Cancel and Done.
+    let fy = pop.bottom() - 24.0;
+    p.line_segment([pos2(pop.left() + 12.0, fy - 20.0), pos2(pop.right() - 12.0, fy - 20.0)], Stroke::new(0.5, theme::line()));
+    let chosen = match pk.to {
+        Some(b) => tf("{}, {} days", &[&range_text(pk.from, b, today), &pk.from.span(b)]),
+        None => tr("Now pick the last day").to_string(),
+    };
+    p.text(pos2(pop.left() + 18.0, fy), Align2::LEFT_CENTER, chosen, FontId::proportional(11.0), theme::text_2());
+    let done = button(ui, p, pos2(pop.right() - 12.0, fy), "watch_done", tr("Done"), true, pk.to.is_some());
+    let cancel = button(ui, p, pos2(done.0 - 6.0, fy), "watch_cancel", tr("Cancel"), false, true);
+
+    let outside = was_open
+        && ui.input(|i| i.pointer.any_click())
+        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|q| !pop.contains(q) && !seg_rect.contains(q) && !chip_rect.contains(q));
+    if done.1 {
+        if let Some(b) = pk.to {
+            st.range = Range::Custom(pk.from, b);
+        }
+        st.picker = None;
+    } else if cancel.1 || outside {
+        st.picker = None;
+    }
+}
+
+/// One-click ranges down the left. Returns the x of the line after them.
+fn picker_presets(ui: &mut egui::Ui, p: &egui::Painter, pk: &mut Picker, pop: Rect, presets_w: f32, today: Date) -> f32 {
     let mut clicked_preset = None;
     for (i, name) in PRESETS.iter().enumerate() {
         let r = Rect::from_min_size(pos2(pop.left() + 10.0, pop.top() + 12.0 + i as f32 * 30.0), vec2(presets_w - 10.0, 26.0));
@@ -613,11 +685,12 @@ fn draw_picker(ui: &mut egui::Ui, p: &egui::Painter, st: &mut StatsState, store:
         pk.month = b.first_of_month();
         pk.preset = Some(i);
     }
+    sep_x
+}
 
-    // Month header.
-    let cal_left = sep_x + 12.0;
-    let cal_right = cal_left + cell * 7.0;
-    let hy = pop.top() + 12.0 + 13.0;
+/// The month name, with arrows limited to months that have records.
+#[allow(clippy::too_many_arguments)]
+fn picker_month_header(ui: &mut egui::Ui, p: &egui::Painter, pk: &mut Picker, cal_left: f32, cal_right: f32, hy: f32, first: Date, today: Date) {
     p.text(pos2((cal_left + cal_right) / 2.0, hy), Align2::CENTER_CENTER, month_title(pk.month), FontId::proportional(13.0), theme::text());
     let can_back = pk.month > first.first_of_month();
     let can_forward = pk.month < today.first_of_month();
@@ -636,8 +709,11 @@ fn draw_picker(ui: &mut egui::Ui, p: &egui::Painter, st: &mut StatsState, store:
             pk.month = pk.month.add_months(if forward { 1 } else { -1 });
         }
     }
+}
 
-    // Weekday names and days.
+/// Weekday names and the days of the month. A first click starts a range,
+/// a second ends it.
+fn picker_days(ui: &mut egui::Ui, p: &egui::Painter, pk: &mut Picker, cal_left: f32, hy: f32, cell: f32, today: Date) {
     let wd_y = hy + 24.0;
     for i in 0..7u8 {
         p.text(pos2(cal_left + (i as f32 + 0.5) * cell, wd_y), Align2::CENTER_CENTER, weekday_name(i), FontId::proportional(10.5), theme::text_3());
@@ -698,29 +774,6 @@ fn draw_picker(ui: &mut egui::Ui, p: &egui::Painter, st: &mut StatsState, store:
             }
             None => pk.to = Some(d),
         }
-    }
-
-    // Footer: what's chosen, Cancel and Done.
-    let fy = pop.bottom() - 24.0;
-    p.line_segment([pos2(pop.left() + 12.0, fy - 20.0), pos2(pop.right() - 12.0, fy - 20.0)], Stroke::new(0.5, theme::line()));
-    let chosen = match pk.to {
-        Some(b) => tf("{}, {} days", &[&range_text(pk.from, b, today), &pk.from.span(b)]),
-        None => tr("Now pick the last day").to_string(),
-    };
-    p.text(pos2(pop.left() + 18.0, fy), Align2::LEFT_CENTER, chosen, FontId::proportional(11.0), theme::text_2());
-    let done = button(ui, p, pos2(pop.right() - 12.0, fy), "watch_done", tr("Done"), true, pk.to.is_some());
-    let cancel = button(ui, p, pos2(done.0 - 6.0, fy), "watch_cancel", tr("Cancel"), false, true);
-
-    let outside = was_open
-        && ui.input(|i| i.pointer.any_click())
-        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|q| !pop.contains(q) && !seg_rect.contains(q) && !chip_rect.contains(q));
-    if done.1 {
-        if let Some(b) = pk.to {
-            st.range = Range::Custom(pk.from, b);
-        }
-        st.picker = None;
-    } else if cancel.1 || outside {
-        st.picker = None;
     }
 }
 
