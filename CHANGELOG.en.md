@@ -4,7 +4,7 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
-## 0.1.37
+## 0.1.38
 
 - Reorganized the player window's code behind the scenes. Nothing you see changes, but future fixes and improvements get easier and safer
 
