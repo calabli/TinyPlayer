@@ -12,6 +12,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::history::now_secs;
 
+pub(crate) mod move_journal;
+
 #[derive(Clone, Debug)]
 pub struct Folder {
     pub id: i64,
@@ -42,6 +44,7 @@ pub struct Video {
     pub path: String,
     pub title: String,
     pub folder_id: i64,
+    key: String,
     pub duration: f64,
     pub width: i64,
     pub height: i64,
@@ -64,6 +67,49 @@ impl Video {
             Some(p) if self.duration > 0.0 => Some((p / self.duration).clamp(0.0, 1.0) as f32),
             _ => None,
         }
+    }
+}
+
+/// The indexed identity captured before a filesystem operation starts.
+#[derive(Clone)]
+pub(crate) struct MoveSource {
+    pub id: i64,
+    pub path: String,
+    key: String,
+    pub folder_id: i64,
+    size: i64,
+}
+
+#[derive(Clone)]
+pub(crate) struct MoveRecord {
+    pub id: i64,
+    pub from: String,
+    pub source_key: String,
+    pub to: String,
+    pub target_key: String,
+    pub folder_id: i64,
+}
+
+impl MoveSource {
+    pub fn moved(&self, to: &Path, folder_id: i64) -> MoveRecord {
+        let path = display_path(to);
+        let key = crate::history::file_key(&path).unwrap_or_else(|| format!("{path}|{}", self.size));
+        MoveRecord { id: self.id, from: self.path.clone(), source_key: self.key.clone(), to: path, target_key: key, folder_id }
+    }
+
+    /// Overlay a completed move that has not made it to the database yet.
+    pub fn apply(&mut self, moved: &MoveRecord) {
+        if self.id == moved.id && self.path == moved.from && self.key == moved.source_key {
+            self.path.clone_from(&moved.to);
+            self.key.clone_from(&moved.target_key);
+            self.folder_id = moved.folder_id;
+        }
+    }
+}
+
+impl From<&Video> for MoveSource {
+    fn from(v: &Video) -> Self {
+        Self { id: v.id, path: v.path.clone(), key: v.key.clone(), folder_id: v.folder_id, size: v.size }
     }
 }
 
@@ -152,16 +198,15 @@ const VIDEOS_SQL: &str = "SELECT v.id, v.path, v.title, v.folder_id, v.duration,
                     (SELECT GROUP_CONCAT(t.name, char(31)) FROM video_tags vt JOIN tags t ON t.id = vt.tag_id
                       WHERE vt.video_id = v.id),
                     (SELECT GROUP_CONCAT(ci.collection_id) FROM collection_items ci WHERE ci.video_id = v.id),
-                    v.size, v.mtime
+                    v.size, v.mtime, v.key
              FROM videos v LEFT JOIN history h ON h.key = v.key
              WHERE v.missing = 0 AND v.folder_id IN (SELECT id FROM folders)";
 
 impl Library {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let db = Connection::open(path).map_err(|e| e.to_string())?;
-        db.busy_timeout(BUSY_TIMEOUT).map_err(|e| e.to_string())?;
-        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
-            .map_err(|e| e.to_string())?;
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         // history.rs owns these tables; make sure they exist for the joins below.
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS history (key TEXT PRIMARY KEY, path TEXT NOT NULL,
@@ -169,9 +214,8 @@ impl Library {
                  updated_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS play_events (id INTEGER PRIMARY KEY, key TEXT NOT NULL,
                  path TEXT NOT NULL, started_at INTEGER NOT NULL, watched_secs REAL NOT NULL DEFAULT 0);",
-        )
-        .map_err(|e| e.to_string())?;
-        db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        )?;
+        db.execute_batch(SCHEMA)?;
         // Before 0.1.21 the first collection was stored under its Chinese
         // name; it's keyed by its English name now, and translated when shown.
         let _ = db.execute("UPDATE collections SET name = 'Favorites' WHERE name = ?1", ["\u{9ED8}\u{8BA4}\u{6536}\u{85CF}"]);
@@ -315,58 +359,81 @@ impl Library {
 
     /// Starts a write transaction, waiting at most `wait` for another
     /// connection to let go of the lock.
-    fn begin_within(&self, wait: Duration) -> bool {
-        let _ = self.db.busy_timeout(wait);
-        let ok = self.db.execute_batch("BEGIN IMMEDIATE").is_ok();
-        let _ = self.db.busy_timeout(BUSY_TIMEOUT);
-        ok
+    fn write_transaction(&self, wait: Duration) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        self.db.busy_timeout(wait)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate);
+        self.db.busy_timeout(BUSY_TIMEOUT)?;
+        tx
     }
 
-    /// Records that a file now lives at `to`. History is keyed by path, so
-    /// its progress, plays, bookmarks and VR format move with it.
-    ///
-    /// All of it happens in one transaction, waiting at most `wait` for the
-    /// lock. Returns false if the database stayed busy and nothing was
-    /// written, so the caller can try again later.
-    pub fn record_move(&self, id: i64, to: &Path, folder_id: i64, wait: Duration) -> bool {
-        let Ok(old) = self.db.query_row("SELECT key FROM videos WHERE id = ?1", [id], |r| r.get::<_, String>(0)) else {
-            return true;
+    /// Applies a completed filesystem move if the original row still matches.
+    /// Returns false on a database error, so the record can be retried.
+    pub(crate) fn record_move(&self, moved: &MoveRecord, wait: Duration) -> bool {
+        self.apply_move(moved, wait).is_ok()
+    }
+
+    fn apply_move(&self, moved: &MoveRecord, wait: Duration) -> rusqlite::Result<()> {
+        let tx = self.write_transaction(wait)?;
+        let old = tx.query_row(
+            "SELECT 1 FROM videos WHERE id = ?1 AND path = ?2 AND key = ?3",
+            params![moved.id, moved.from, moved.source_key],
+            |_| Ok(()),
+        ).optional()?;
+        if old.is_none() {
+            return Ok(());
+        }
+
+        let to = Path::new(&moved.to);
+        let title = to.file_stem().map_or_else(|| moved.to.clone(), |s| s.to_string_lossy().into_owned());
+        // The history key has the canonical path even when the displayed
+        // path has an alias (for example /var on macOS).
+        let canonical = moved.target_key.rsplit_once('|').map(|(path, _)| display_path(Path::new(path)));
+        let contains_target = |root: &str| {
+            to.starts_with(root) || canonical.as_ref().is_some_and(|path| Path::new(path).starts_with(root))
         };
-        let path = display_path(to);
-        let size = std::fs::metadata(to).map_or(0, |m| m.len());
-        let key = crate::history::file_key(&path).unwrap_or_else(|| format!("{path}|{size}"));
-        let title = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
-        if !self.begin_within(wait) {
-            return false;
+        let selected = tx.query_row("SELECT path FROM folders WHERE id = ?1", [moved.folder_id],
+            |r| r.get::<_, String>(0)).optional()?;
+        let folder_id = if selected.as_deref().is_some_and(contains_target) {
+            Some(moved.folder_id)
+        } else {
+            let mut stmt = tx.prepare("SELECT id, path FROM folders")?;
+            let folders = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            folders.into_iter().filter(|(_, root)| {
+                contains_target(root)
+            })
+                .max_by_key(|(_, root)| Path::new(root).components().count())
+                .map(|(id, _)| id)
+        };
+        let Some(folder_id) = folder_id else { return Ok(()) };
+        if let Some(stale) = tx.query_row(
+            "SELECT id FROM videos WHERE path = ?1 AND id != ?2",
+            params![moved.to, moved.id],
+            |r| r.get::<_, i64>(0),
+        ).optional()? {
+            tx.execute("DELETE FROM video_tags WHERE video_id = ?1", [stale])?;
+            tx.execute("DELETE FROM collection_items WHERE video_id = ?1", [stale])?;
+            tx.execute("DELETE FROM videos WHERE id = ?1", [stale])?;
         }
-        // A row left for a file that used to be at the new path (deleted, or
-        // not rescanned yet) would block the update; that file is gone now.
-        if let Ok(stale) = self.db.query_row("SELECT id FROM videos WHERE path = ?1 AND id != ?2", params![path, id], |r| r.get::<_, i64>(0)) {
-            self.remove_video(stale);
+        tx.execute(
+            "UPDATE videos SET path = ?2, key = ?3, title = ?4, folder_id = ?5, missing = 0 WHERE id = ?1",
+            params![moved.id, moved.to, moved.target_key, title, folder_id],
+        )?;
+        tx.execute(
+            "UPDATE OR REPLACE history SET key = ?1, path = ?2, title = ?3 WHERE key = ?4",
+            params![moved.target_key, moved.to, title, moved.source_key],
+        )?;
+        for table in ["play_events", "bookmarks"] {
+            tx.execute(
+                &format!("UPDATE {table} SET key = ?1, path = ?2 WHERE key = ?3"),
+                params![moved.target_key, moved.to, moved.source_key],
+            )?;
         }
-        let updated = self.db.execute(
-            "UPDATE videos SET path = ?2, key = ?3, title = ?4, folder_id = ?5 WHERE id = ?1",
-            params![id, path, key, title, folder_id],
-        );
-        if !matches!(updated, Ok(n) if n > 0) {
-            let _ = self.db.execute_batch("ROLLBACK");
-            return true;
-        }
-        for table in ["history", "play_events", "bookmarks"] {
-            let verb = if table == "history" { "UPDATE OR REPLACE" } else { "UPDATE" };
-            let sql = format!("{verb} {table} SET key = ?1, path = ?2 WHERE key = ?3");
-            let _ = self.db.execute(&sql, params![key, path, old]);
-        }
-        let _ = self.db.execute("UPDATE history SET title = ?1 WHERE key = ?2", params![title, key]);
-        let _ = self.db.execute(
+        tx.execute(
             "UPDATE OR REPLACE settings SET k = ?1 WHERE k = ?2",
-            params![format!("vr:{key}"), format!("vr:{old}")],
-        );
-        if self.db.execute_batch("COMMIT").is_err() {
-            let _ = self.db.execute_batch("ROLLBACK");
-            return false;
-        }
-        true
+            params![format!("vr:{}", moved.target_key), format!("vr:{}", moved.source_key)],
+        )?;
+        tx.commit()
     }
 
     pub fn folders(&self) -> Vec<Folder> {
@@ -390,7 +457,7 @@ impl Library {
 
     /// Inserts or refreshes a file found by the scanner. Returns true if the
     /// file is new or changed (and so needs probing).
-    pub fn upsert_file(&self, folder_id: i64, path: &Path, size: u64, mtime: i64) -> bool {
+    fn upsert_file(&self, folder_id: i64, path: &Path, size: u64, mtime: i64) -> rusqlite::Result<bool> {
         let p = display_path(path);
         // Reads the disk, so only for files that need it.
         let key = || crate::history::file_key(&p).unwrap_or_else(|| format!("{p}|{size}"));
@@ -399,33 +466,48 @@ impl Library {
             .query_row("SELECT id, size, mtime, missing, folder_id FROM videos WHERE path = ?1", [&p], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
-            .optional()
-            .ok()
-            .flatten();
+            .optional()?;
         match existing {
             Some((id, s, m, missing, old_folder)) if s == size as i64 && m == mtime => {
                 if missing != 0 || old_folder != folder_id {
-                    let _ = self.db.execute("UPDATE videos SET missing = 0, folder_id = ?2 WHERE id = ?1", params![id, folder_id]);
+                    self.db.execute("UPDATE videos SET missing = 0, folder_id = ?2 WHERE id = ?1", params![id, folder_id])?;
                 }
-                false
+                Ok(false)
             }
             Some((id, ..)) => {
-                let _ = self.db.execute(
+                self.db.execute(
                     "UPDATE videos SET folder_id = ?2, size = ?3, mtime = ?4, key = ?5, probed = 0, missing = 0 WHERE id = ?1",
                     params![id, folder_id, size as i64, mtime, key()],
-                );
-                true
+                )?;
+                Ok(true)
             }
             None => {
                 let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone());
-                let _ = self.db.execute(
+                self.db.execute(
                     "INSERT INTO videos (folder_id, path, key, title, size, mtime, added_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![folder_id, p, key(), title, size as i64, mtime, now_secs()],
-                );
-                true
+                )?;
+                Ok(true)
             }
         }
+    }
+
+    /// Writes a complete scan batch, or leaves it untouched for the scanner
+    /// to retry. An old scan may finish after its watched folder was removed.
+    pub fn write_scan_batch(&self, folder: &Folder, files: &[(PathBuf, u64, i64)]) -> rusqlite::Result<()> {
+        let tx = self.write_transaction(MOVE_WAIT)?;
+        let exists = tx.query_row(
+            "SELECT 1 FROM folders WHERE id = ?1 AND path = ?2",
+            params![folder.id, folder.path],
+            |_| Ok(()),
+        ).optional()?.is_some();
+        if exists {
+            for (path, size, mtime) in files {
+                self.upsert_file(folder.id, path, *size, *mtime)?;
+            }
+        }
+        tx.commit()
     }
 
     /// Flags unseen videos as missing while the scan still owns this folder.
@@ -525,6 +607,7 @@ impl Library {
                     .unwrap_or_default(),
                 size: r.get(14)?,
                 mtime: r.get(15)?,
+                key: r.get(16)?,
             })
         })
         .map(|it| it.flatten().collect())
@@ -696,7 +779,7 @@ mod tests {
         let from = dir.join("a/film.mp4");
         std::fs::write(&from, b"12345").unwrap();
         let folder = lib.add_folder(dir.to_str().unwrap()).unwrap();
-        lib.upsert_file(folder, &from, 5, 1);
+        lib.upsert_file(folder, &from, 5, 1).unwrap();
         let old = crate::history::file_key(from.to_str().unwrap()).unwrap();
         let id = lib.videos()[0].id;
         store.save_position(&old, from.to_str().unwrap(), "film", 12.0, 60.0);
@@ -707,7 +790,9 @@ mod tests {
 
         let to = dir.join("b/film (2).mp4");
         std::fs::rename(&from, &to).unwrap();
-        lib.record_move(id, &to, folder, BUSY_TIMEOUT);
+        let moved = MoveSource::from(&lib.videos()[0]).moved(&to, folder);
+        assert_eq!(id, moved.id);
+        assert!(lib.record_move(&moved, BUSY_TIMEOUT));
 
         let new = crate::history::file_key(to.to_str().unwrap()).unwrap();
         let v = &lib.videos()[0];
@@ -732,7 +817,7 @@ mod tests {
         let file = dir.join("a.mp4");
         std::fs::write(&file, b"x").unwrap();
         let folder = lib.add_folder(dir.to_str().unwrap()).unwrap();
-        lib.upsert_file(folder, &file, 1, 1);
+        lib.upsert_file(folder, &file, 1, 1).unwrap();
         lib.add_tag(lib.videos()[0].id, "t");
         lib.create_collection("Watch later");
         lib.create_folder_set("s", &[folder]);
@@ -746,10 +831,10 @@ mod tests {
         assert!(file.exists());
 
         // A scan still running when the library was cleared.
-        lib.upsert_file(folder, &file, 1, 1);
+        lib.upsert_file(folder, &file, 1, 1).unwrap();
         assert!(lib.videos().is_empty());
         lib.remove_orphans();
-        lib.upsert_file(99, &file, 1, 1);
+        lib.upsert_file(99, &file, 1, 1).unwrap();
         lib.remove_orphans();
         assert!(lib.pending_probe().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -769,8 +854,8 @@ mod tests {
         std::fs::write(&a, b"12345").unwrap();
         std::fs::write(&b, b"67890").unwrap();
         let folder = lib.add_folder(dir.to_str().unwrap()).unwrap();
-        lib.upsert_file(folder, &a, 5, 1);
-        lib.upsert_file(folder, &b, 5, 1);
+        lib.upsert_file(folder, &a, 5, 1).unwrap();
+        lib.upsert_file(folder, &b, 5, 1).unwrap();
         let videos = lib.videos();
         let id_a = videos.iter().find(|v| v.title == "a").unwrap().id;
         let old = crate::history::file_key(a.to_str().unwrap()).unwrap();
@@ -780,7 +865,8 @@ mod tests {
 
         // A row for b.mp4 is left over, but the moved file is there now: the
         // stale row goes and the history follows the file.
-        lib.record_move(id_a, &b, folder, BUSY_TIMEOUT);
+        let moved = MoveSource::from(videos.iter().find(|v| v.id == id_a).unwrap()).moved(&b, folder);
+        assert!(lib.record_move(&moved, BUSY_TIMEOUT));
 
         let new = crate::history::file_key(b.to_str().unwrap()).unwrap();
         assert!(store.position(&old).is_none());
@@ -805,7 +891,7 @@ mod tests {
         let b = dir.join("b.mp4");
         std::fs::write(&a, b"12345").unwrap();
         let folder = lib.add_folder(dir.to_str().unwrap()).unwrap();
-        lib.upsert_file(folder, &a, 5, 1);
+        lib.upsert_file(folder, &a, 5, 1).unwrap();
         let id = lib.videos()[0].id;
         let old = crate::history::file_key(a.to_str().unwrap()).unwrap();
         store.save_position(&old, a.to_str().unwrap(), "a", 20.0, 60.0);
@@ -814,12 +900,14 @@ mod tests {
         // Another connection (a scan) holds the write lock.
         let other = Connection::open(&db).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        assert!(!lib.record_move(id, &b, folder, MOVE_WAIT));
+        let moved = MoveSource::from(&lib.videos()[0]).moved(&b, folder);
+        assert_eq!(id, moved.id);
+        assert!(!lib.record_move(&moved, MOVE_WAIT));
         assert_eq!(lib.videos()[0].path, display_path(&a));
         assert!(store.position(&old).is_some());
 
         other.execute_batch("COMMIT").unwrap();
-        assert!(lib.record_move(id, &b, folder, MOVE_WAIT));
+        assert!(lib.record_move(&moved, MOVE_WAIT));
         assert_eq!(lib.videos()[0].path, display_path(&b));
         assert!(store.position(&old).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -871,9 +959,9 @@ mod tests {
         assert_eq!(lib.add_folder(&media.to_string_lossy()), Some(fid), "adding twice is a no-op");
 
         let canon = std::fs::canonicalize(&file).unwrap();
-        assert!(lib.upsert_file(fid, &canon, 1, 100), "new file needs probing");
-        assert!(!lib.upsert_file(fid, &canon, 1, 100), "unchanged file is skipped");
-        assert!(lib.upsert_file(fid, &canon, 2, 200), "changed file is re-probed");
+        assert!(lib.upsert_file(fid, &canon, 1, 100).unwrap(), "new file needs probing");
+        assert!(!lib.upsert_file(fid, &canon, 1, 100).unwrap(), "unchanged file is skipped");
+        assert!(lib.upsert_file(fid, &canon, 2, 200).unwrap(), "changed file is re-probed");
 
         let v = &lib.videos()[0];
         assert_eq!(v.title, "\u{7B2C}1\u{8BB2}");
@@ -914,7 +1002,7 @@ mod tests {
         let parent_id = lib.add_folder(parent.to_str().unwrap()).unwrap();
         let child_id = lib.add_folder(child.to_str().unwrap()).unwrap();
         let old = child.canonicalize().unwrap().join("old.mp4");
-        lib.upsert_file(child_id, &old, 1, 1);
+        lib.upsert_file(child_id, &old, 1, 1).unwrap();
         let old_id = lib.videos()[0].id;
         assert!(lib.toggle_favorite(old_id));
 
@@ -926,7 +1014,7 @@ mod tests {
         lib.remove_folder(parent_id).unwrap();
         assert!(!lib.is_favorite(old_id));
         let new_id = lib.add_folder(child.to_str().unwrap()).unwrap();
-        lib.upsert_file(new_id, &child.join("new.mp4"), 2, 2);
+        lib.upsert_file(new_id, &child.join("new.mp4"), 2, 2).unwrap();
         assert!(lib.videos()[0].collections.is_empty());
     }
 
@@ -935,11 +1023,11 @@ mod tests {
         let (lib, dir) = temp_lib("late-probe");
         let media = dir.join("media");
         let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
-        lib.upsert_file(folder, &media.join("old.mp4"), 1, 1);
+        lib.upsert_file(folder, &media.join("old.mp4"), 1, 1).unwrap();
         let stale = lib.pending_probe().remove(0);
         lib.clear();
         let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
-        lib.upsert_file(folder, &media.join("new.mp4"), 2, 2);
+        lib.upsert_file(folder, &media.join("new.mp4"), 2, 2).unwrap();
         let current = lib.pending_probe().remove(0);
         assert_eq!(stale.id, current.id);
 
@@ -947,6 +1035,39 @@ mod tests {
         lib.set_probe_result(&stale, Some(&crate::probe::Info { duration: 99.0, ..Default::default() }));
         assert_eq!(lib.videos()[0].duration, 0.0);
         assert_eq!(lib.pending_probe(), [current]);
+    }
+
+
+    #[test]
+    fn a_late_move_cannot_take_an_unrelated_videos_reused_id() {
+        let (lib, dir) = temp_lib("late-move");
+        let store = crate::history::Store::open(&dir.join("t.db")).unwrap();
+        let old_root = dir.join("media");
+        let new_root = dir.join("replacement");
+        std::fs::create_dir(&new_root).unwrap();
+        let old_root_id = lib.add_folder(old_root.to_str().unwrap()).unwrap();
+        let new_root_id = lib.add_folder(new_root.to_str().unwrap()).unwrap();
+        let from = old_root.join("old.mp4");
+        let to = new_root.join("old.mp4");
+        std::fs::write(&from, b"old").unwrap();
+        lib.upsert_file(old_root_id, &from, 3, 1).unwrap();
+        let original = MoveSource::from(&lib.videos()[0]);
+        std::fs::rename(from, &to).unwrap();
+        let move_record = original.moved(&to, new_root_id);
+
+        lib.remove_folder(old_root_id).unwrap();
+        let unrelated = new_root.join("unrelated.mp4");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        lib.upsert_file(new_root_id, &unrelated, 9, 2).unwrap();
+        let key = crate::history::file_key(unrelated.to_str().unwrap()).unwrap();
+        store.save_position(&key, unrelated.to_str().unwrap(), "unrelated", 30.0, 600.0);
+        assert_eq!(lib.videos()[0].id, move_record.id);
+        assert!(lib.toggle_favorite(move_record.id));
+
+        assert!(lib.record_move(&move_record, MOVE_WAIT));
+        assert_eq!(lib.videos()[0].path, display_path(&unrelated));
+        assert!(lib.is_favorite(move_record.id));
+        assert_eq!(store.position(&key).unwrap().position, 30.0);
     }
 
 }

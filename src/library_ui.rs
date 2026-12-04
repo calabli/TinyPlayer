@@ -136,6 +136,7 @@ struct Cached {
 struct Work {
     scanned: Option<usize>,
     probing: Option<(usize, usize)>,
+    failed: bool,
     /// When thumbnails started and how many were done then, for the estimate.
     started: Option<(Instant, usize)>,
 }
@@ -203,6 +204,7 @@ impl LibraryView {
     }
 
     pub fn scanned(&mut self, found: usize) {
+        self.work.failed = false;
         self.work.scanned = Some(found);
     }
 
@@ -216,9 +218,13 @@ impl LibraryView {
         self.work = Work::default();
     }
 
+    pub fn scan_failed(&mut self) {
+        self.work = Work { failed: true, ..Work::default() };
+    }
+
     /// Forgets every folder, video, tag, collection and set. Files stay.
     pub fn clear(&mut self) {
-        self.manager.shut_down(&egui::Context::default(), self.lib.as_ref(), &self.videos);
+        self.manager.shut_down(self.lib.as_ref());
         if let Some(lib) = &self.lib {
             lib.clear();
         }
@@ -232,8 +238,8 @@ impl LibraryView {
         self.dirty = true;
     }
 
-    pub fn shut_down(&mut self, ctx: &egui::Context) {
-        self.manager.shut_down(ctx, self.lib.as_ref(), &self.videos);
+    pub fn shut_down(&mut self) {
+        self.manager.shut_down(self.lib.as_ref());
     }
 
     /// True once when the folders should be scanned again.
@@ -308,18 +314,12 @@ impl LibraryView {
     /// Drains background move updates even when the library view isn't on
     /// screen, so finished moves are recorded in the database right away.
     pub fn poll_background(&mut self, ctx: &egui::Context) {
-        if self.manager.poll(ctx, self.lib.as_ref(), &self.videos) {
+        if self.manager.poll(ctx, self.lib.as_ref()) {
             self.dirty = true;
         }
     }
 
-    /// On exit: moves the library hasn't recorded yet go in now.
-    pub fn flush_moves(&mut self) {
-        self.manager.flush_records(self.lib.as_ref());
-    }
-
     pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect) -> Action {
-        self.poll_background(ui.ctx());
         self.rescan |= self.manager.watch_disks(ui.ctx(), &self.folders);
         self.reload_if_dirty();
         self.receive_thumbs(ui.ctx());

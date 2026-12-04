@@ -2,7 +2,29 @@
 
 use super::*;
 
+#[derive(Default)]
+pub(super) struct SettingsOverlay {
+    pub(super) open: bool,
+    pub(super) stats: Option<(i64, i64)>,
+    panel: PanelState,
+}
+
 impl App {
+    pub(super) fn draw_overlays(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let ctx = ui.ctx().clone();
+        if self.settings_overlay.open {
+            self.show_settings(ui, full);
+        } else {
+            self.settings_overlay.stats = None;
+        }
+
+        self.lock_dialogs(&ctx, ui.scope_id().with("lock_dialog"));
+
+        if self.update_dialog_visible() {
+            self.draw_update_dialog(ui, full);
+        }
+    }
+
     /// The quick settings panel above the control bar.
     pub(super) fn show_quick_panel(&mut self, ui: &mut egui::Ui, stage: Rect, now: f64) {
         let ctx = ui.ctx().clone();
@@ -28,7 +50,7 @@ impl App {
                         self.osd = Some(("SUBTITLE  LOADED".into(), now, OSD_SECS));
                     }
                 if act.more_settings {
-                    self.settings_open = true;
+                    self.settings_overlay.open = true;
                 }
                 if let Some(mode) = act.sleep {
                     self.sleep.set(mode, std::time::Instant::now());
@@ -56,7 +78,7 @@ impl App {
     /// The settings window, and what its buttons ask for.
     pub(super) fn show_settings(&mut self, ui: &mut egui::Ui, full: Rect) {
         let ctx = ui.ctx().clone();
-        let stats = *self.settings_stats.get_or_insert_with(|| self.tracker.stats());
+        let stats = *self.settings_overlay.stats.get_or_insert_with(|| self.tracker.stats());
         let before = self.tracker.settings.clone();
         let update_status = self.updates.checker.status_text();
         let devices = self.device_volumes.rows();
@@ -64,7 +86,7 @@ impl App {
         let act = settings_panel::show(
             ui,
             full,
-            &mut self.panel,
+            &mut self.settings_overlay.panel,
             &mut self.tracker.settings,
             &mut incognito,
             stats,
@@ -108,7 +130,7 @@ impl App {
             if let Some(st) = &self.tracker.store {
                 st.clear_history();
             }
-            self.settings_stats = None;
+            self.settings_overlay.stats = None;
             self.recent_dirty = true;
             self.show_osd(&ctx, "HISTORY  CLEARED");
         }
@@ -116,12 +138,12 @@ impl App {
             if let Some(st) = &self.tracker.store {
                 st.clear_play_stats();
             }
-            self.settings_stats = None;
+            self.settings_overlay.stats = None;
             self.show_osd(&ctx, "PLAY STATS  CLEARED");
         }
         if act.close {
-            self.settings_open = false;
-            self.settings_stats = None;
+            self.settings_overlay.open = false;
+            self.settings_overlay.stats = None;
         }
     }
 }

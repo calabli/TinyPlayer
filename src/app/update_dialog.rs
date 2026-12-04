@@ -13,6 +13,12 @@ pub(super) struct Updates {
     pub(super) check_manual: bool,
 }
 
+impl Updates {
+    fn visible(&self, media_open: bool, settings_open: bool) -> bool {
+        self.dialog && (settings_open || !media_open)
+    }
+}
+
 pub(super) enum UpdateAction {
     Download,
     Later,
@@ -23,6 +29,13 @@ pub(super) enum UpdateAction {
 }
 
 impl App {
+    pub(super) fn update_dialog_visible(&self) -> bool {
+        let media_open = self.player.as_ref().is_some_and(|player| {
+            !player.state.idle || (self.multi.on && self.multi.video_count(player) > 0)
+        });
+        self.updates.visible(media_open, self.settings_overlay.open)
+    }
+
     pub(super) fn auto_update_check(&mut self, ctx: &egui::Context, now: f64) {
         if self.updates.check_done {
             return;
@@ -199,5 +212,20 @@ impl App {
             Some(UpdateAction::Close) => self.updates.dialog = false,
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_waits_while_any_video_is_open() {
+        let updates = Updates {
+            checker: Updater::new(), dialog: true, check_done: true, check_manual: false,
+        };
+        assert!(!updates.visible(true, false));
+        assert!(updates.visible(false, false));
+        assert!(updates.visible(true, true));
     }
 }

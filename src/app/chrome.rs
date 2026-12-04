@@ -333,7 +333,7 @@ impl App {
                 LibAction::PlayAll(paths) => self.play_all(&paths),
                 LibAction::AddFolder => self.add_folder_dialog(),
                 LibAction::OpenFile => self.open_dialog(),
-                LibAction::Settings => self.settings_open = true,
+                LibAction::Settings => self.settings_overlay.open = true,
                 LibAction::Home => self.show_library = false,
                 LibAction::Lock => {
                     self.lock.unlocked = false;
@@ -350,7 +350,7 @@ impl App {
                 EmptyAction::AddFolder => self.add_folder_dialog(),
                 EmptyAction::Library => self.open_library(),
                 EmptyAction::Recent(path) => self.pending_open.push(path),
-                EmptyAction::Settings => self.settings_open = true,
+                EmptyAction::Settings => self.settings_overlay.open = true,
                 EmptyAction::None => {}
             }
         }
@@ -399,7 +399,7 @@ impl App {
     /// settings and the edge handle. Returns how visible the window controls are.
     pub(super) fn draw_playback(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, lay: &FrameLayout, s: &crate::player::State, surface_hovered: bool) -> f32 {
         let ctx = ui.ctx().clone();
-        let FrameLayout { full, stage, now, pointer, frameless, beside_sidebar, show_side, edge_handle } = *lay;
+        let FrameLayout { full, stage, now, pointer, frameless, beside_sidebar, show_side, edge_handle, .. } = *lay;
         let mut window_controls_alpha = 0.0;
         let resume_hover = self.resume_prompt.is_some_and(|(_, at)| now - at <= RESUME_PROMPT_SECS);
         let (at_top, at_bottom) = playback_edges(stage, pointer, frameless && resume_hover);
@@ -416,7 +416,7 @@ impl App {
         };
         let top_alpha = ctx.animate_bool_with_time(ui.scope_id().with("top_chrome"), top, 0.15);
         let bottom_alpha = ctx.animate_bool_with_time(ui.scope_id().with("bottom_chrome"), bottom, 0.15);
-        crate::mac_open::set_titlebar_alpha(if self.settings_open { 1.0 } else { top_alpha }, true);
+        crate::mac_open::set_titlebar_alpha(if self.settings_overlay.open { 1.0 } else { top_alpha }, true);
         // Lift subtitles above the control bar while it's showing.
         // sub-margin-y is in mpv's 720-line script units; 22 is mpv's default.
         let margin = if bottom { 22 + (BAR_H / stage.height().max(1.0) * 720.0).round() as i32 } else { 22 };
@@ -433,10 +433,10 @@ impl App {
             ctx.request_repaint_after_secs(idle_in as f32);
         }
 
-        if s.paused && !s.eof && !self.pip.on && !frameless {
+        if s.paused && !s.eof && !self.window.pip.on && !frameless {
             icons::draw(painter, Icon::Play, full.center(), 40.0, Color32::from_white_alpha(220));
         }
-        if self.pip.on {
+        if self.window.pip.on {
             if bottom_alpha > 0.0 {
                 self.draw_pip_controls(ui, full, bottom_alpha);
             }
@@ -446,7 +446,7 @@ impl App {
                 window_controls_alpha = top_alpha;
             }
         }
-        if !self.pip.on && bottom_alpha > 0.0 {
+        if !self.window.pip.on && bottom_alpha > 0.0 {
             self.draw_controls(ui, stage, bottom_alpha);
         }
         if !frameless || bottom {
@@ -458,7 +458,7 @@ impl App {
         }
 
         // Edge handle: "‹" while paused opens the playlist, "›" closes it.
-        let show_handle = !self.pip.on && if frameless {
+        let show_handle = !self.window.pip.on && if frameless {
             show_side || pointer.is_some_and(|p| edge_handle.contains(p))
         } else {
             self.side.open || s.paused

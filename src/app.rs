@@ -44,6 +44,7 @@ mod input;
 mod controls;
 mod chrome;
 mod sidebar;
+mod playlist_metadata;
 mod multi;
 mod panels;
 mod events;
@@ -53,7 +54,8 @@ use chrome::*;
 use sidebar::*;
 use picture::Panoramic;
 use update_dialog::Updates;
-use window::Pip;
+use panels::SettingsOverlay;
+use window::NativeWindow;
 
 const HIDE_AFTER: f64 = 2.0;
 const OSD_SECS: f64 = 1.5;
@@ -97,6 +99,7 @@ struct FrameLayout {
     beside_sidebar: bool,
     show_side: bool,
     edge_handle: Rect,
+    side_t: f32,
 }
 
 type ProcAddr = Arc<dyn Fn(&std::ffi::CStr) -> *const std::ffi::c_void + Send + Sync>;
@@ -114,14 +117,11 @@ pub struct App {
     osd: Option<(String, f64, f64)>,
     seek_preview: Option<f64>,
     shown_title: String,
-    /// The window title last sent to the OS.
-    window_title: String,
+    window: NativeWindow,
+    settings_overlay: SettingsOverlay,
     tracker: Tracker,
     /// (saved position, time shown) while asking whether to resume.
     resume_prompt: Option<(f64, f64)>,
-    settings_open: bool,
-    settings_stats: Option<(i64, i64)>,
-    panel: PanelState,
     recent: Vec<Entry>,
     recent_dirty: bool,
     playlist: Playlist,
@@ -140,8 +140,6 @@ pub struct App {
     /// Current mpv sub-margin-y (raised while the control bar shows).
     sub_margin: i32,
     instance_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
-    /// Last normal (not fullscreen) window placement, saved on exit.
-    window_place: Option<crate::WindowPlace>,
     ab: AbLoop,
     marks: Marks,
     view: View,
@@ -151,15 +149,11 @@ pub struct App {
     show_library: bool,
     lock: LibraryLock,
     vr: Panoramic,
-    /// The title bar is currently hidden.
-    frameless: bool,
     /// When the video was clicked, while waiting to see if a second click follows.
     pending_click: Option<f64>,
     updates: Updates,
     crop_detect: CropDetect,
     last_refresh_check: f64,
-    always_on_top: bool,
-    pip: Pip,
     output_monitor: OutputMonitor,
     device_volumes: DeviceVolumes,
     output_device: Option<OutputDevice>,
@@ -230,12 +224,10 @@ impl App {
             osd: None,
             seek_preview: None,
             shown_title: String::new(),
-            window_title: "TinyPlayer".into(),
+            window: NativeWindow::default(),
+            settings_overlay: SettingsOverlay::default(),
             tracker,
             resume_prompt: None,
-            settings_open: false,
-            settings_stats: None,
-            panel: PanelState::default(),
             recent: Vec::new(),
             recent_dirty: true,
             playlist,
@@ -251,7 +243,6 @@ impl App {
             quick: QuickPanel::default(),
             sub_margin: 22,
             instance_rx,
-            window_place: None,
             ab: AbLoop::default(),
             marks: Marks::default(),
             view: View::default(),
@@ -259,7 +250,6 @@ impl App {
             show_library: false,
             lock: LibraryLock { password: library_lock, unlocked: false, dialog: None },
             vr: Panoramic::default(),
-            frameless: false,
             pending_click: None,
             updates: Updates {
                 checker: Updater::new(),
@@ -270,8 +260,6 @@ impl App {
             },
             crop_detect: CropDetect::new(),
             last_refresh_check: 0.0,
-            always_on_top: false,
-            pip: Pip { on: false, restore: None, side: PIP_MAX_SIDE, resize: None },
             output_monitor: OutputMonitor::start(cc.egui_ctx.clone()),
             device_volumes,
             output_device: None,
@@ -452,6 +440,7 @@ impl App {
         }
         let paths: Vec<String> = std::mem::take(&mut self.pending_open);
         let fill = self.tracker.settings.fill_folder;
+        self.side.metadata.reset();
         if let Some(i) = self.playlist.set_files(&paths, fill) {
             self.play_index(i);
         }
@@ -471,6 +460,7 @@ impl App {
 
     /// Queues exactly `paths` (no folder auto-fill) and starts the first.
     fn play_all(&mut self, paths: &[String]) {
+        self.side.metadata.reset();
         if let Some(i) = self.playlist.set_files(paths, false) {
             self.play_index(i);
         }
@@ -513,8 +503,9 @@ impl App {
     /// Called when the current file reaches its end.
     fn on_eof(&mut self) {
         let cur = self.playlist.current;
+        let has_override = self.playlist.next_up().is_some();
         match self.playlist.next(true) {
-            Some(i) if Some(i) == cur => {
+            Some(i) if Some(i) == cur && !has_override => {
                 // Repeat one: rewind instead of reloading.
                 if let Some(p) = &self.player {
                     p.seek_to(0.0, true);
@@ -547,7 +538,7 @@ impl eframe::App for App {
         if self.resume_prompt.is_some_and(|(_, at)| now - at > RESUME_PROMPT_SECS) {
             self.resume_prompt = None;
         }
-        let was_pip = self.pip.on;
+        let was_pip = self.window.pip.on;
         self.handle_input(&ctx);
         self.sync_window_frame(&ctx);
         self.library.hide_history = self.tracker.incognito;
@@ -560,28 +551,8 @@ impl eframe::App for App {
         let painter = ui.painter().clone();
         let playing = self.player.as_ref().is_some_and(|p| !p.state.idle);
         painter.rect_filled(full, 0.0, if playing { Color32::BLACK } else { theme::bg() });
-        // The playlist sidebar floats over the video (the video never resizes);
-        // only the chrome (bars, OSD, prompts) moves aside to stay visible.
-        let frameless = self.frameless && !self.pip.on;
-        let (now, pointer) = ctx.input(|i| (i.time, i.pointer.hover_pos()));
-        let max_side_w = SIDEBAR_W.min(full.width() * 0.5);
-        let edge_handle = edge_handle_rect(full);
-        let beside_sidebar = pointer.is_some_and(|p| {
-            edge_handle.contains(p)
-                || (self.side.rect.is_positive()
-                    && (self.side.rect.contains(p)
-                        || edge_handle.translate(vec2(self.side.rect.left() - full.right(), 0.0)).contains(p)))
-        });
-        let side_left = self.side.reveal_until - now;
-        let show_side = self.side.open
-            && (!frameless || beside_sidebar || self.side.drag_from.is_some() || side_left > 0.0);
-        if frameless && show_side && side_left > 0.0 {
-            ctx.request_repaint_after_secs(side_left as f32);
-        }
-        let side_t = ctx.animate_bool_with_time(ui.scope_id().with("sidebar"), show_side, 0.18);
-        let side_w = (SIDEBAR_W * side_t).min(max_side_w).round();
-        let stage = Rect::from_min_max(full.min, pos2(full.right() - side_w, full.bottom()));
-        let lay = FrameLayout { full, stage, now, pointer, frameless, beside_sidebar, show_side, edge_handle };
+        let lay = self.frame_layout(ui, full);
+        let FrameLayout { stage, now, pointer, frameless, .. } = lay;
 
         if let Some(err) = &self.error {
             draw_error(&painter, full, err);
@@ -612,11 +583,11 @@ impl eframe::App for App {
         // Panes closed by turning multi-view off (by key or by the bar above)
         // stop and free here, in the same frame.
         self.multi.reap(frame.gl().map(|g| g.as_ref()));
-        if self.pip.on && !s.idle {
+        if self.window.pip.on && !s.idle {
             let aspect = if s.width > 0 && s.height > 0 { s.width as f32 / s.height as f32 } else { 0.0 };
             self.pip_resize_grips(ui, full, aspect);
         }
-        if self.pip.on && (s.idle || surface.double_clicked()) {
+        if self.window.pip.on && (s.idle || surface.double_clicked()) {
             self.toggle_pip(&ctx);
         } else if surface.double_clicked() && !s.idle && !multi {
             let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -640,12 +611,7 @@ impl eframe::App for App {
 
         self.draw_osd_layer(&ctx, &painter, stage);
 
-        if side_w > 0.5 {
-            let side = Rect::from_min_max(pos2(stage.right(), full.top()), full.max);
-            self.draw_sidebar(ui, side, side_t);
-        } else {
-            self.side.rect = Rect::NOTHING;
-        }
+        self.draw_frame_sidebar(ui, &lay);
         // On the video, left of the playlist: over the playlist they'd sit on
         // its loop and shuffle buttons.
         if window_controls_alpha > 0.0 {
@@ -659,25 +625,16 @@ impl eframe::App for App {
             painter.text(full.center(), Align2::CENTER_CENTER, tr("Drop to play"), FontId::proportional(16.0), TEXT);
         }
 
-        if self.settings_open {
-            self.show_settings(ui, full);
-        } else {
-            self.settings_stats = None;
-        }
-
-        self.lock_dialogs(&ctx, ui.scope_id().with("lock_dialog"));
-
-        // Never in front of a video, unless the viewer asked just now.
-        let quiet = s.idle || self.settings_open;
-        if self.updates.dialog && quiet {
-            self.draw_update_dialog(ui, full);
-        }
+        self.draw_overlays(ui, full);
     }
 
     /// Runs on every wakeup, even while the window is minimized, so progress
     /// and play counts stay accurate during background playback.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.library.poll_background(ctx);
+        if self.side.metadata.poll(ctx, &mut self.playlist) {
+            self.side.scroll_to_current = true;
+        }
         self.multi.pump();
         let Some(player) = &mut self.player else { return };
         let events = player.pump();
@@ -703,6 +660,7 @@ impl eframe::App for App {
                 ScanMsg::Changed => self.library.mark_dirty(),
                 ScanMsg::Scanning(found) => self.library.scanned(found),
                 ScanMsg::Probing(done, total) => self.library.probed(done, total),
+                ScanMsg::Failed => self.library.scan_failed(),
                 ScanMsg::Idle => self.library.scan_finished(),
             }
         }
@@ -714,6 +672,9 @@ impl eframe::App for App {
         }
         self.tracker.tick(&player.state);
         let st = &player.state;
+        if !st.idle {
+            self.side.metadata.set_playing_duration(&st.path, st.duration);
+        }
         let (awake_playing, awake_video) = if self.multi.on {
             self.multi.playback_state(player)
         } else {
@@ -746,10 +707,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
-        self.library.flush_moves();
         self.tracker.flush_settings();
         // Only the first window's place is kept; the others open beside it.
-        if let (Some(place), Some(store)) = (self.window_place, &self.tracker.store)
+        if let (Some(place), Some(store)) = (self.window.place, &self.tracker.store)
             && !crate::single_instance::is_extra()
             && self.tracker.settings.remember_window
         {
@@ -771,8 +731,8 @@ impl eframe::App for App {
         if crate::single_instance::is_extra() {
             let _ = std::fs::remove_dir_all(crate::history::data_dir().join(format!("preview-tmp{}", crate::single_instance::work_tag())));
         }
-        self.library.shut_down(&egui::Context::default());
         self.scanner.quit();
+        self.library.shut_down();
         self.tracker.shutdown();
         self.multi.shut_down(gl);
         if let (Some(v), Some(gl)) = (self.video.take(), gl) {

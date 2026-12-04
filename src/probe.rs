@@ -2,6 +2,7 @@
 //! headless libmpv instance (`vo=image`). Runs on a background thread.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::mpv::{Event, Format, Mpv, PropValue};
@@ -26,6 +27,55 @@ pub struct Prober {
     mpv: Option<Mpv>,
     /// Scratch directory mpv writes frames into; emptied per file.
     out_dir: PathBuf,
+}
+
+/// Reads duration without drawing, decoding a thumbnail or opening audio output.
+/// One instance can be reused for a batch of local playlist entries.
+pub struct DurationProbe {
+    mpv: Option<Mpv>,
+}
+
+impl DurationProbe {
+    pub fn new() -> Result<Self, String> {
+        let mpv = Mpv::new(&[
+            ("vo", "null"), ("ao", "null"), ("pause", "yes"), ("idle", "yes"),
+            ("hwdec", "no"), ("sid", "no"), ("terminal", "no"), ("config", "no"),
+            ("load-scripts", "no"), ("ytdl", "no"), ("input-default-bindings", "no"),
+        ])?;
+        Ok(Self { mpv: Some(mpv) })
+    }
+
+    pub fn duration(&mut self, path: &str, cancel: &AtomicBool) -> Option<f64> {
+        let mpv = self.mpv.as_ref()?;
+        mpv.command(&["loadfile", path, "replace"]).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut loaded = false;
+        while !cancel.load(Ordering::Relaxed) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match mpv.wait_event(left.as_secs_f64().min(0.1)) {
+                Some(Event::FileLoaded) => loaded = true,
+                Some(Event::EndFile | Event::Shutdown) => return None,
+                _ => {}
+            }
+            if loaded
+                && let Some(secs) = mpv.get_string("duration").and_then(|s| s.parse::<f64>().ok())
+                    .filter(|s| s.is_finite() && *s > 0.0) {
+                    let _ = mpv.command(&["stop"]);
+                    if !wait_end(mpv, Duration::from_millis(250)) {
+                        self.mpv = Self::new().ok().and_then(|fresh| fresh.mpv);
+                    }
+                    return Some(secs);
+                }
+        }
+        if !cancel.load(Ordering::Relaxed) {
+            // Drop the timed-out handle so a late event can't describe the next file.
+            self.mpv = Self::new().ok().and_then(|fresh| fresh.mpv);
+        }
+        None
+    }
 }
 
 impl Prober {
@@ -182,4 +232,20 @@ mod tests {
         assert!(info.width > 0 && info.height > 0);
         assert!(dest.exists(), "thumbnail written");
     }
+
+    #[test]
+    #[ignore]
+    fn reads_consecutive_playlist_durations() {
+        let Some(file) = std::env::var_os("TP_PROBE_FILE") else { return };
+        let cancel = AtomicBool::new(false);
+        let mut probe = DurationProbe::new().expect("libmpv");
+        let first = probe.duration(&file.to_string_lossy(), &cancel).expect("first duration");
+        assert!(first > 0.0);
+        if let Some(other) = std::env::var_os("TP_DURATION_OTHER") {
+            let second = probe.duration(&other.to_string_lossy(), &cancel).expect("second duration");
+            assert!(second > 0.0 && (second - first).abs() > 1.0);
+        }
+        assert_eq!(probe.duration(&file.to_string_lossy(), &cancel), Some(first));
+    }
+
 }

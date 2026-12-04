@@ -108,7 +108,6 @@ Space play/pause · ←/→ seek · ↑/↓ volume · F full screen	Space 播放
 Couldn't load the playback engine	播放内核加载失败
 Playlist is empty	列表为空
 Drop files or folders to play	拖入文件或文件夹即可播放
-Drag to reorder · L to hide	拖动排序 · L 收起
 No chapters or bookmarks	没有章节或书签
 {}B to bookmark · G to hide	{}B 添加书签 · G 收起
 Off	关闭
@@ -353,6 +352,7 @@ Player	播放页
 Lock	锁定
 Processing videos {} / {} · {}%	正在处理视频 {} / {} · {}%
 Scanning folders, found {} videos	正在扫描文件夹，已找到 {} 个视频
+Couldn't finish scanning the library	媒体库扫描未完成
 Less than a minute left	还剩不到 1 分钟
 About {} min left	还剩约 {} 分钟
 About {} h {} min left	还剩约 {} 小时 {} 分钟
@@ -423,6 +423,8 @@ Enter a set name	输入集合名称
 Choose at least one folder	至少选一个文件夹
 Create set	创建集合
 Search folders	搜索目标文件夹
+Loading folders…	正在加载文件夹…
+Couldn't list folders	无法列出文件夹
 This is another disk: files are copied and checked before the originals go	目标在另一块磁盘，要先复制并校验，再删除原文件
 A file with this name exists. Both are kept and the new one is renamed.	目标已有同名文件，将保留两者并自动改名
 Move here	剪切到这里
@@ -551,3 +553,14 @@ Sep	9月
 Oct	10月
 Nov	11月
 Dec	12月
+Sort playlist	排序
+Cancel sorting	取消排序
+Name (A–Z)	名称升序
+Name (Z–A)	名称降序
+Size (smallest first)	大小升序
+Size (largest first)	大小降序
+Duration (shortest first)	时长升序
+Duration (longest first)	时长降序
+Play next	下次播放
+Cancel play next	取消插播
+Right-click to queue next · Drag to reorder	右键插播 · 拖动排序

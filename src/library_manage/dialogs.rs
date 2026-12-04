@@ -10,45 +10,163 @@ pub(super) struct Dir {
 
 pub(super) enum Dialog {
     NewSet { name: String, picked: Vec<i64>, error: Option<&'static str> },
-    Move {
-        ids: Vec<i64>,
-        folders: Vec<PathBuf>,
-        dirs: Vec<Dir>,
-        filter: String,
-        pick: Option<usize>,
-        new_name: String,
-        error: Option<&'static str>,
-        /// The folders matching a filter text, kept until the text or `dirs` changes.
-        shown: Option<(String, Vec<usize>)>,
-        /// For the picked folder: whether it's on another disk, and whether a
-        /// name there clashes. Asking the disk every frame would be slow.
-        check: Option<(usize, bool, bool)>,
-    },
+    Move(Box<MovePicker>),
     Trash { ids: Vec<i64> },
     Rename { id: i64, stem: String, error: Option<&'static str> },
     Tag { ids: Vec<i64>, name: String, error: Option<&'static str> },
     Collect { ids: Vec<i64>, picked: Vec<i64> },
 }
 
-pub(super) fn walk(root: i64, dir: &Path, depth: usize, out: &mut Vec<Dir>) {
-    if out.len() >= MAX_PICKER_DIRS {
+pub(super) struct MovePicker {
+    ids: Vec<i64>,
+    folders: Vec<PathBuf>,
+    targets: MoveTargets,
+    filter: String,
+    pick: Option<usize>,
+    new_name: String,
+    error: Option<&'static str>,
+    shown: Option<(String, Vec<usize>)>,
+    check: Option<(usize, bool, bool)>,
+}
+
+enum MoveTargets {
+    Loading(DirectorySearch),
+    Ready(Vec<Dir>),
+    Failed,
+}
+
+impl MoveTargets {
+    fn poll(&mut self) {
+        if let Self::Loading(search) = self {
+            match search.rx.try_recv() {
+                Ok(dirs) => *self = Self::Ready(dirs),
+                Err(mpsc::TryRecvError::Disconnected) => *self = Self::Failed,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+}
+
+struct DirectorySearch {
+    rx: Receiver<Vec<Dir>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for DirectorySearch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl MovePicker {
+    pub(super) fn new(ids: Vec<i64>, folders: Vec<PathBuf>, mut roots: Vec<(i64, PathBuf)>, ctx: &egui::Context) -> Self {
+        roots.truncate(MAX_PICKER_DIRS);
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancel.clone();
+        let wake = ctx.clone();
+        let worker = std::thread::Builder::new().name("move-folders".into()).spawn(move || {
+            let mut dirs = Vec::new();
+            let mut roots = roots.into_iter();
+            while let Some((root, path)) = roots.next() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Reserve one entry for every remaining watched root.
+                let limit = MAX_PICKER_DIRS - roots.len();
+                walk(root, &path, 0, limit, &mut dirs, &stop);
+            }
+            let _ = tx.send(dirs);
+            wake.request_repaint();
+        });
+        let targets = if worker.is_ok() {
+            MoveTargets::Loading(DirectorySearch { rx, cancel })
+        } else {
+            MoveTargets::Failed
+        };
+        Self {
+            ids, folders, targets, filter: String::new(), pick: None, new_name: String::new(),
+            error: None, shown: None, check: None,
+        }
+    }
+}
+
+fn walk(root: i64, dir: &Path, depth: usize, limit: usize, out: &mut Vec<Dir>, stop: &std::sync::atomic::AtomicBool) {
+    if out.len() >= limit || stop.load(Ordering::Relaxed) {
         return;
     }
     out.push(Dir { root, path: dir.to_path_buf(), depth });
-    if depth >= MAX_PICKER_DEPTH {
+    if depth >= MAX_PICKER_DEPTH || out.len() >= limit {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut subs: Vec<PathBuf> = entries
+        .take_while(|_| !stop.load(Ordering::Relaxed))
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .take(limit - out.len())
         .map(|e| e.path())
         .collect();
     subs.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
     for sub in subs {
-        walk(root, &sub, depth + 1, out);
+        if out.len() >= limit || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        walk(root, &sub, depth + 1, limit, out, stop);
     }
+}
+
+fn draw_move_folders(
+    ui: &mut egui::Ui,
+    dirs: &[Dir],
+    filter: &mut String,
+    pick: &mut Option<usize>,
+    error: &mut Option<&'static str>,
+    shown: &mut Option<(String, Vec<usize>)>,
+) {
+    ui.add(egui::TextEdit::singleline(filter).hint_text(tr("Search folders")).desired_width(f32::INFINITY));
+    ui.add_space(6.0);
+    if shown.as_ref().is_none_or(|(text, _)| text != filter) {
+        let needle = filter.to_lowercase();
+        let matching = dirs.iter().enumerate().filter(|(_, dir)| dir.path.to_string_lossy().to_lowercase().contains(&needle));
+        *shown = Some((filter.clone(), matching.map(|(i, _)| i).collect()));
+    }
+    let rows: &[usize] = shown.as_ref().map_or(&[], |(_, rows)| rows);
+    let row_h = ui.spacing().interact_size.y;
+    // Only the rows in view are laid out: a library can have thousands of folders.
+    egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show_rows(ui, row_h, rows.len(), |ui, range| {
+        for &i in &rows[range] {
+            let dir = &dirs[i];
+            ui.horizontal(|ui| {
+                ui.add_space(dir.depth as f32 * 14.0);
+                if ui.selectable_label(*pick == Some(i), base_name(&dir.path.to_string_lossy())).clicked() {
+                    *pick = Some(i);
+                    *error = None;
+                }
+            });
+        }
+    });
+}
+
+fn move_jobs(dir: Option<&Dir>, videos: &[&Video], folders: &[PathBuf]) -> Result<Vec<Task>, &'static str> {
+    let dir = dir.ok_or("Choose a folder")?;
+    if folders.iter().any(|f| dir.path.starts_with(f)) {
+        return Err("A folder can't move into itself");
+    }
+    // Moving a parent already moves any selected descendant.
+    let top: Vec<&PathBuf> = folders.iter()
+        .filter(|f| !folders.iter().any(|other| other != *f && f.starts_with(other)))
+        .collect();
+    let mut jobs: Vec<Task> = top.iter()
+        .filter(|f| f.parent() != Some(dir.path.as_path()))
+        .map(|f| Task::Folder(FolderJob { from: (*f).clone(), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root }))
+        .collect();
+    jobs.extend(videos.iter()
+        .filter(|v| Path::new(&v.path).parent() != Some(dir.path.as_path()))
+        .filter(|v| !top.iter().any(|f| Path::new(&v.path).starts_with(f)))
+        .map(|v| Task::File(Job { id: v.id, from: PathBuf::from(&v.path), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root })));
+    if jobs.is_empty() { Err("The videos are already here") } else { Ok(jobs) }
 }
 
 /// Names that work on both Windows and macOS.
@@ -103,7 +221,7 @@ impl Manager {
             ui.set_width(420.0);
             close = match &dialog {
                 Dialog::NewSet { .. } => self.new_set_dialog(ui, d, &mut dialog),
-                Dialog::Move { .. } => self.move_dialog(ui, &ctx, d, &mut dialog),
+                Dialog::Move(_) => self.move_dialog(ui, &ctx, d, &mut dialog),
                 Dialog::Trash { .. } => self.trash_dialog(ui, &ctx, d, &mut dialog),
                 Dialog::Rename { .. } => self.rename_dialog(ui, d, &mut dialog),
                 Dialog::Tag { .. } => self.tag_dialog(ui, &ctx, d, &mut dialog),
@@ -163,32 +281,25 @@ impl Manager {
 
     /// Picking a folder (or making one) to move videos into.
     fn move_dialog(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, d: &Data, dialog: &mut Dialog) -> bool {
-        let Dialog::Move { ids, folders, dirs, filter, pick, new_name, error, shown, check } = dialog else { return false };
+        let Dialog::Move(picker) = dialog else { return false };
+        let MovePicker { ids, folders, targets, filter, pick, new_name, error, shown, check } = picker.as_mut();
+        targets.poll();
+        let dirs = match targets {
+            MoveTargets::Ready(dirs) => dirs,
+            MoveTargets::Loading(_) => {
+                ui.spinner();
+                ui.label(tr("Loading folders…"));
+                return ui.button(tr("Cancel")).clicked();
+            }
+            MoveTargets::Failed => {
+                ui.label(tr("Couldn't list folders"));
+                return ui.button(tr("OK")).clicked();
+            }
+        };
         let mut close = false;
         ui.label(tf("Move {} items to", &[&(ids.len() + folders.len())]));
         ui.add_space(6.0);
-        ui.add(egui::TextEdit::singleline(filter).hint_text(tr("Search folders")).desired_width(f32::INFINITY));
-        ui.add_space(6.0);
-        if shown.as_ref().is_none_or(|(text, _)| text != filter) {
-            let needle = filter.to_lowercase();
-            let matching = dirs.iter().enumerate().filter(|(_, dir)| dir.path.to_string_lossy().to_lowercase().contains(&needle));
-            *shown = Some((filter.clone(), matching.map(|(i, _)| i).collect()));
-        }
-        let rows: &[usize] = shown.as_ref().map_or(&[], |(_, rows)| rows);
-        let row_h = ui.spacing().interact_size.y;
-        // Only the rows in view are laid out: a library can have thousands of folders.
-        egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show_rows(ui, row_h, rows.len(), |ui, range| {
-            for &i in &rows[range] {
-                let dir = &dirs[i];
-                ui.horizontal(|ui| {
-                    ui.add_space(dir.depth as f32 * 14.0);
-                    if ui.selectable_label(*pick == Some(i), base_name(&dir.path.to_string_lossy())).clicked() {
-                        *pick = Some(i);
-                        *error = None;
-                    }
-                });
-            }
-        });
+        draw_move_folders(ui, dirs, filter, pick, error, shown);
         let chosen = |ids: &[i64]| -> Vec<&Video> {
             let ids: HashSet<i64> = ids.iter().copied().collect();
             d.videos.iter().filter(|v| ids.contains(&v.id)).collect()
@@ -248,37 +359,12 @@ impl Manager {
                 close = true;
             }
             if ui.button(tr("Move here")).clicked() {
-                match pick.and_then(|i| dirs.get(i)) {
-                    None => *error = Some("Choose a folder"),
-                    Some(dir) if folders.iter().any(|f| dir.path.starts_with(f)) => {
-                        *error = Some("A folder can't move into itself");
+                match move_jobs(pick.and_then(|i| dirs.get(i)), &chosen(ids), folders) {
+                    Ok(jobs) => {
+                        self.start_moves(ctx, jobs, d.videos);
+                        close = true;
                     }
-                    Some(dir) => {
-                        // Drop subdirectories already inside another selected folder,
-                        // so moving both can't tear the tree apart.
-                        let top_folders: Vec<&PathBuf> = folders
-                            .iter()
-                            .filter(|f| !folders.iter().any(|other| other.as_path() != f.as_path() && f.starts_with(other)))
-                            .collect();
-                        let mut jobs: Vec<Task> = top_folders
-                            .iter()
-                            .filter(|f| f.parent() != Some(dir.path.as_path()))
-                            .map(|f| Task::Folder(FolderJob { from: (*f).clone(), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root }))
-                            .collect();
-                        jobs.extend(
-                            chosen(ids)
-                                .iter()
-                                .filter(|v| Path::new(&v.path).parent() != Some(dir.path.as_path()))
-                                .filter(|v| !top_folders.iter().any(|f| Path::new(&v.path).starts_with(f)))
-                                .map(|v| Task::File(Job { id: v.id, from: PathBuf::from(&v.path), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root })),
-                        );
-                        if jobs.is_empty() {
-                            *error = Some("The videos are already here");
-                        } else {
-                            self.start_moves(ctx, jobs, d.videos);
-                            close = true;
-                        }
-                    }
+                    Err(message) => *error = Some(message),
                 }
             }
         });
@@ -348,9 +434,8 @@ impl Manager {
             match rename_video(Path::new(&v.path), stem) {
                 Err(e) => *error = Some(e),
                 Ok(to) => {
-                    if !self.moves.unrecorded.is_empty() || !d.lib.record_move(*id, &to, v.folder_id, crate::library::MOVE_WAIT) {
-                        self.moves.unrecorded.push((*id, to.clone(), v.folder_id));
-                    }
+                    let moved = crate::library::MoveSource::from(v).moved(&to, v.folder_id);
+                    self.moves.queue(moved, ui.ctx());
                     self.changed = true;
                     close = true;
                 }
@@ -430,7 +515,7 @@ impl Manager {
     }
 
     pub(super) fn progress_dialog(&mut self, ui: &mut egui::Ui) {
-        if self.moves.mover.is_none() {
+        if !self.moves.active() {
             return;
         }
         let ctx = ui.ctx().clone();
@@ -447,10 +532,9 @@ impl Manager {
                 ui.colored_label(theme::text_2(), tr("Checking the copy"));
             }
             ui.add_space(6.0);
-            if ui.button(tr("Cancel")).clicked()
-                && let Some(mover) = &self.moves.mover {
-                    mover.cancel();
-                }
+            if ui.button(tr("Cancel")).clicked() {
+                self.moves.cancel();
+            }
         });
     }
 
@@ -479,5 +563,24 @@ impl Manager {
                 self.undo_last(ui.ctx(), d);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn move_picker_is_open_while_the_worker_loads_folders() {
+        let root = std::env::temp_dir().join(format!("tinyplayer-move-picker-{}", std::process::id()));
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        let picker = MovePicker::new(vec![1], vec![], vec![(3, root.clone())], &egui::Context::default());
+        let MoveTargets::Loading(search) = picker.targets else { panic!("picker did not start loading") };
+        let dirs = search.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(dirs.iter().map(|d| (d.root, d.path.as_path())).collect::<Vec<_>>(),
+            [(3, root.as_path()), (3, child.as_path())]);
     }
 }

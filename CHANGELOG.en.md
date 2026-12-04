@@ -4,6 +4,14 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.41
+
+- The playlist shows each item's duration and can sort by name, file size or duration in either direction. Playback continues while sizes and durations load
+- Right-click an item and choose Play next to queue it once. It plays at the end of the current item or when you skip forward, then the original queue continues
+- Fixed a library issue that could attach a move to the wrong video. Move records waiting at shutdown are recovered before the next scan
+- Library scans retry when the database is busy. You can keep using the interface while the move destination picker loads
+- Fixed playback shortcuts being blocked by a pending update or losing their modifiers when keys are released quickly
+
 ## 0.1.40
 
 - More behind-the-scenes cleanup of the library, Manage page, multi-view and settings code. Nothing you see changes

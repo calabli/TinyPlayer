@@ -1,6 +1,7 @@
 //! The playlist sidebar, its chapters and bookmarks tab, and the edge handle.
 
 use super::*;
+use super::playlist_metadata::{PlaylistMetadata, Sort, SortBy};
 
 /// The playlist sidebar's state.
 pub(super) struct Sidebar {
@@ -15,6 +16,8 @@ pub(super) struct Sidebar {
     /// Shows chapters and bookmarks instead of the playlist.
     pub(super) marks: bool,
     pub(super) scroll_to_current: bool,
+    pub(super) metadata: PlaylistMetadata,
+    popup: Option<egui::Id>,
 }
 
 impl Default for Sidebar {
@@ -27,6 +30,8 @@ impl Default for Sidebar {
             scroll: 0.0,
             marks: false,
             scroll_to_current: false,
+            metadata: PlaylistMetadata::default(),
+            popup: None,
         }
     }
 }
@@ -68,9 +73,47 @@ pub(super) enum SideAction {
     Move(usize, usize),
     ToggleShuffle,
     CycleLoop,
+    Sort(Sort),
+    QueueNext(usize),
 }
 
 impl App {
+    pub(super) fn frame_layout(&self, ui: &egui::Ui, full: Rect) -> FrameLayout {
+        let ctx = ui.ctx();
+        // The playlist sidebar floats over the video (the video never resizes);
+        // only the chrome (bars, OSD, prompts) moves aside to stay visible.
+        let frameless = self.window.frameless && !self.window.pip.on;
+        let (now, pointer) = ctx.input(|i| (i.time, i.pointer.hover_pos()));
+        let max_side_w = SIDEBAR_W.min(full.width() * 0.5);
+        let edge_handle = edge_handle_rect(full);
+        let beside_sidebar = pointer.is_some_and(|p| {
+            edge_handle.contains(p)
+                || (self.side.rect.is_positive()
+                    && (self.side.rect.contains(p)
+                        || edge_handle.translate(vec2(self.side.rect.left() - full.right(), 0.0)).contains(p)))
+        });
+        let side_left = self.side.reveal_until - now;
+        let popup_open = self.side.popup.is_some_and(|id| egui::Popup::is_id_open(ctx, id));
+        let show_side = self.side.open
+            && (!frameless || beside_sidebar || self.side.drag_from.is_some() || side_left > 0.0 || popup_open);
+        if frameless && show_side && side_left > 0.0 {
+            ctx.request_repaint_after_secs(side_left as f32);
+        }
+        let side_t = ctx.animate_bool_with_time(ui.scope_id().with("sidebar"), show_side, 0.18);
+        let side_w = (SIDEBAR_W * side_t).min(max_side_w).round();
+        let stage = Rect::from_min_max(full.min, pos2(full.right() - side_w, full.bottom()));
+        FrameLayout { full, stage, now, pointer, frameless, beside_sidebar, show_side, edge_handle, side_t }
+    }
+
+    pub(super) fn draw_frame_sidebar(&mut self, ui: &mut egui::Ui, lay: &FrameLayout) {
+        if lay.full.right() - lay.stage.right() > 0.5 {
+            let side = Rect::from_min_max(pos2(lay.stage.right(), lay.full.top()), lay.full.max);
+            self.draw_sidebar(ui, side, lay.side_t);
+        } else {
+            self.side.rect = Rect::NOTHING;
+        }
+    }
+
     pub(super) fn draw_sidebar(&mut self, ui: &mut egui::Ui, side: Rect, t: f32) {
         let ctx = ui.ctx().clone();
         let p = ui.painter_at(side);
@@ -79,7 +122,7 @@ impl App {
         p.line_segment([side.left_top(), side.left_bottom()], Stroke::new(0.5, Color32::from_white_alpha(38)));
         let a = t.clamp(0.0, 1.0);
         let left = side.left();
-        let right = left + SIDEBAR_W;
+        let right = side.right();
         let mut action: Option<SideAction> = None;
 
         let hy = side.top() + 26.0;
@@ -107,11 +150,14 @@ impl App {
             action = Some(SideAction::ToggleShuffle);
         }
 
+        if self.playlist.len() > 0 {
+            self.playlist_toolbar(ui, side, a, &mut action);
+        }
         self.playlist_rows(ui, side, a, &mut action);
         p.text(
             pos2(left + 16.0, side.bottom() - 17.0),
             Align2::LEFT_CENTER,
-            tr("Drag to reorder · L to hide"),
+            tr("Right-click to queue next · Drag to reorder"),
             FontId::proportional(10.0),
             TEXT_3.gamma_multiply(a),
         );
@@ -119,18 +165,62 @@ impl App {
         self.apply_side_action(&ctx, action);
     }
 
+    fn playlist_toolbar(&mut self, ui: &mut egui::Ui, side: Rect, alpha: f32, action: &mut Option<SideAction>) {
+        let painter = ui.painter_at(side);
+        let y = side.top() + 59.0;
+        let font = FontId::proportional(11.0);
+        painter.text(pos2(side.right() - 36.0, y), Align2::RIGHT_CENTER,
+            tr("Duration"), font.clone(), TEXT_3.gamma_multiply(alpha));
+        if self.playlist.len() < 2 {
+            return;
+        }
+        let label = if self.side.metadata.sorting() { tr("Cancel sorting") } else { tr("Sort playlist") };
+        let galley = painter.layout_no_wrap(label.to_owned(), font.clone(), TEXT_2);
+        let rect = Rect::from_min_size(pos2(side.left() + 12.0, y - 10.0), vec2(galley.size().x + 20.0, 20.0));
+        let resp = ui.interact(rect.intersect(side), ui.scope_id().with("pl_sort"), Sense::click());
+        if resp.hovered() {
+            painter.rect_filled(rect, 5.0, theme::accent_alpha(16));
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        painter.text(pos2(rect.left() + 6.0, y), Align2::LEFT_CENTER, label, font.clone(), TEXT_2.gamma_multiply(alpha));
+        if self.side.metadata.sorting() {
+            if resp.clicked() {
+                self.side.metadata.cancel_sort();
+            }
+            return;
+        }
+        if egui::Popup::menu(&resp).show(|ui| {
+            for (by, ascending, descending) in [
+                (SortBy::Name, tr("Name (A–Z)"), tr("Name (Z–A)")),
+                (SortBy::Size, tr("Size (smallest first)"), tr("Size (largest first)")),
+                (SortBy::Duration, tr("Duration (shortest first)"), tr("Duration (longest first)")),
+            ] {
+                for (text, descending) in [(ascending, false), (descending, true)] {
+                    if ui.button(text).clicked() {
+                        *action = Some(SideAction::Sort(Sort { by, descending }));
+                        ui.close();
+                    }
+                }
+            }
+        }).is_some() {
+            self.side.popup = Some(egui::Popup::default_response_id(&resp));
+        }
+    }
+
     /// The Playlist / Marks switch at the top.
     fn side_tabs(&mut self, ui: &mut egui::Ui, p: &egui::Painter, side: Rect, hy: f32, a: f32) {
         let ctx = ui.ctx().clone();
         let left = side.left();
         let n = self.playlist.len();
-        let seg = Rect::from_min_size(pos2(left + 12.0, hy - 13.0), vec2(188.0, 26.0));
+        let seg_w = (side.width() - 86.0).clamp(0.0, 188.0);
+        let seg = Rect::from_min_size(pos2(left + 12.0, hy - 13.0), vec2(seg_w, 26.0));
         p.rect_filled(seg, 9.0, Color32::from_black_alpha(78));
         p.rect_stroke(seg, 9.0, Stroke::new(0.5, Color32::from_white_alpha(24)), StrokeKind::Inside);
         let tabs = [(false, format!("{} · {n}", tr("Playlist"))), (true, format!("{} · {}", tr("Marks"), self.marks.len()))];
         for (idx, (marks, label)) in tabs.into_iter().enumerate() {
             let on = self.side.marks == marks;
-            let r = Rect::from_min_size(seg.min + vec2(2.0 + idx as f32 * 92.0, 2.0), vec2(92.0, 22.0));
+            let tab_w = ((seg_w - 4.0) / 2.0).max(0.0);
+            let r = Rect::from_min_size(seg.min + vec2(2.0 + idx as f32 * tab_w, 2.0), vec2(tab_w, 22.0));
             let resp = ui.interact(r, ui.scope_id().with(("side_tab", marks)), Sense::click());
             if on {
                 p.rect_filled(r, 7.0, Color32::from_white_alpha((52.0 * a) as u8));
@@ -150,9 +240,9 @@ impl App {
     fn playlist_rows(&mut self, ui: &mut egui::Ui, side: Rect, a: f32, action: &mut Option<SideAction>) {
         let ctx = ui.ctx().clone();
         let left = side.left();
-        let right = left + SIDEBAR_W;
+        let right = side.right();
         let n = self.playlist.len();
-        let list = Rect::from_min_max(pos2(left, side.top() + 48.0), pos2(right, side.bottom() - 34.0));
+        let list = Rect::from_min_max(pos2(left, side.top() + 74.0), pos2(right, side.bottom() - 34.0));
         let max_scroll = (n as f32 * ROW_H - list.height()).max(0.0);
         if self.side.scroll_to_current {
             if let Some(c) = self.playlist.current {
@@ -181,14 +271,15 @@ impl App {
 
         // Index column grows with the number of digits (e.g. 20001 items).
         let idx_w = (n.max(10).to_string().len() as f32 * 7.5 + 14.0).max(30.0);
-        for i in 0..n {
+        let start = (self.side.scroll / ROW_H).floor() as usize;
+        let end = (((self.side.scroll + list.height().max(0.0)) / ROW_H).ceil() as usize).min(n);
+        self.side.metadata.request_visible(&ctx, &self.playlist.items[start..end]);
+        for i in start..end {
             let y = list.top() + i as f32 * ROW_H - self.side.scroll;
-            if y + ROW_H < list.top() || y > list.bottom() {
-                continue;
-            }
-            let row = Rect::from_min_size(pos2(left, y), vec2(SIDEBAR_W, ROW_H));
-            let resp = ui.interact(row.intersect(list), ui.scope_id().with(("pl_row", i)), Sense::click_and_drag());
+            let row = Rect::from_min_size(pos2(left, y), vec2(side.width(), ROW_H));
+            let resp = ui.interact(row.intersect(list).intersect(side), ui.scope_id().with(("pl_row", i)), Sense::click_and_drag());
             let current = self.playlist.current == Some(i);
+            let queued = self.playlist.next_up() == Some(i);
             let being_dragged = self.side.drag_from == Some(i);
 
             if current {
@@ -199,17 +290,17 @@ impl App {
             }
             let fade = if being_dragged { 0.4 } else { a };
             let cy = row.center().y;
-            lp.text(
-                pos2(left + 16.0, cy),
-                Align2::LEFT_CENTER,
-                format!("{:02}", i + 1),
-                FontId::monospace(11.0),
-                (if current { ACCENT } else { TEXT_3 }).gamma_multiply(fade),
-            );
+            if queued {
+                icons::draw(&lp, Icon::Next, pos2(left + 23.0, cy), 12.0, ACCENT.gamma_multiply(fade));
+            } else {
+                lp.text(pos2(left + 16.0, cy), Align2::LEFT_CENTER, format!("{:02}", i + 1),
+                    FontId::monospace(11.0), (if current { ACCENT } else { TEXT_3 }).gamma_multiply(fade));
+            }
             let close_rect = Rect::from_center_size(pos2(right - 20.0, cy), vec2(24.0, 24.0));
             let row_hot = !dragging && (resp.hovered() || ui.rect_contains_pointer(close_rect));
-            let title_w = SIDEBAR_W - 16.0 - idx_w - if row_hot { 34.0 } else { 14.0 };
-            let title = elide(&lp, &self.playlist.items[i].title, FontId::proportional(12.0), title_w);
+            let title_w = (side.width() - 16.0 - idx_w - 100.0).max(0.0);
+            let item = &self.playlist.items[i];
+            let title = elide(&lp, &item.title, FontId::proportional(12.0), title_w);
             lp.text(
                 pos2(left + 16.0 + idx_w, cy),
                 Align2::LEFT_CENTER,
@@ -217,13 +308,26 @@ impl App {
                 FontId::proportional(12.0),
                 (if current { TEXT } else { TEXT_2 }).gamma_multiply(fade),
             );
+            let duration = self.side.metadata.duration(&item.path).map_or_else(|| "—".to_owned(), fmt_time);
+            lp.text(pos2(right - 36.0, cy), Align2::RIGHT_CENTER, duration,
+                FontId::monospace(11.0), TEXT_2.gamma_multiply(fade));
 
-            if row_hot {
-                let cresp = ui.interact(close_rect, ui.scope_id().with(("pl_rm", i)), Sense::click());
+            if row_hot && side.contains(close_rect.center()) {
+                let cresp = ui.interact(close_rect.intersect(list), ui.scope_id().with(("pl_rm", i)), Sense::click());
                 icons::draw(&lp, Icon::Close, close_rect.center(), 12.0, if cresp.hovered() { ACCENT } else { TEXT_3 });
                 if cresp.clicked() {
                     *action = Some(SideAction::Remove(i));
                 }
+            }
+
+            if !current && resp.context_menu(|ui| {
+                let label = if queued { tr("Cancel play next") } else { tr("Play next") };
+                if ui.button(label).clicked() {
+                    *action = Some(SideAction::QueueNext(i));
+                    ui.close();
+                }
+            }).is_some() {
+                self.side.popup = Some(egui::Popup::default_response_id(&resp));
             }
 
             if resp.drag_started() {
@@ -255,6 +359,12 @@ impl App {
     fn apply_side_action(&mut self, ctx: &egui::Context, action: Option<SideAction>) {
         match action {
             Some(SideAction::Play(i)) => self.play_index(i),
+            Some(SideAction::QueueNext(i)) => self.playlist.queue_next(i),
+            Some(SideAction::Sort(sort)) => {
+                if self.side.metadata.sort(ctx, &mut self.playlist, sort) {
+                    self.side.scroll_to_current = true;
+                }
+            }
             Some(SideAction::Move(from, to)) => self.playlist.move_item(from, to),
             Some(SideAction::Remove(i)) => {
                 if self.playlist.remove(i) {

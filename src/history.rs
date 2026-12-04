@@ -203,49 +203,8 @@ pub fn data_dir() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("TinyPlayer")
 }
 
-/// The settings as they're stored: a key and a text value each.
-fn settings_pairs(s: &Settings) -> Vec<(&'static str, String)> {
-    let b = |v: bool| if v { "1" } else { "0" }.to_string();
-    let mode = match s.resume_mode {
-        ResumeMode::Auto => "auto",
-        ResumeMode::Ask => "ask",
-        ResumeMode::Start => "start",
-    };
-    vec![
-        ("remember", b(s.remember)),
-        ("resume_mode", mode.to_string()),
-        ("min_duration", s.min_duration.to_string()),
-        ("clear_finished", b(s.clear_finished)),
-        ("clear_on_exit", b(s.clear_on_exit)),
-        ("fill_folder", b(s.fill_folder)),
-        ("loop_mode", s.loop_mode.as_str().to_string()),
-        ("shuffle", b(s.shuffle)),
-        ("hwdec", b(s.hwdec)),
-        ("aspect", s.aspect.clone()),
-        ("enhance", b(s.enhance)),
-        ("tone_mapping", s.tone_mapping.clone()),
-        ("interpolation", b(s.interpolation)),
-        ("sub_auto", b(s.sub_auto)),
-        ("sub_size", s.sub_size.to_string()),
-        ("sub_pos", s.sub_pos.to_string()),
-        ("sub_lang", s.sub_lang.clone()),
-        ("sub_font", s.sub_font.clone()),
-        ("sub_color", s.sub_color.clone()),
-        ("sub_outline", s.sub_outline.to_string()),
-        ("sub_shadow", b(s.sub_shadow)),
-        ("sub_ass_force", b(s.sub_ass_force)),
-        ("audio_norm", b(s.audio_norm)),
-        ("eq", audio_fx::encode_gains(&s.eq)),
-        ("theme", s.theme.clone()),
-        ("language", s.language.clone()),
-        ("auto_update", b(s.auto_update)),
-        ("auto_download", b(s.auto_download)),
-        ("frameless", b(s.frameless)),
-        ("device_volume", b(s.device_volume)),
-        ("multi_window", b(s.multi_window)),
-        ("remember_window", b(s.remember_window)),
-    ]
-}
+mod settings_codec;
+use settings_codec::{decode_settings, settings_pairs};
 
 impl Store {
     pub fn open_default() -> Result<Self, String> {
@@ -305,54 +264,12 @@ impl Store {
     // ---- Settings ----
 
     pub fn load_settings(&self) -> Settings {
-        let d = Settings::default();
         let map: HashMap<String, String> = self
             .db
             .prepare("SELECT k, v FROM settings")
             .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
             .unwrap_or_default();
-        let get = |k: &str| -> Option<String> { map.get(k).cloned() };
-        let flag = |k: &str, def: bool| map.get(k).map_or(def, |v| v == "1");
-        let settings = Settings {
-            remember: flag("remember", d.remember),
-            resume_mode: match get("resume_mode").as_deref() {
-                Some("ask") => ResumeMode::Ask,
-                Some("start") => ResumeMode::Start,
-                Some("auto") => ResumeMode::Auto,
-                _ => d.resume_mode,
-            },
-            min_duration: get("min_duration").and_then(|v| v.parse().ok()).unwrap_or(d.min_duration),
-            clear_finished: flag("clear_finished", d.clear_finished),
-            clear_on_exit: flag("clear_on_exit", d.clear_on_exit),
-            fill_folder: flag("fill_folder", d.fill_folder),
-            loop_mode: get("loop_mode").and_then(|v| LoopMode::parse(&v)).unwrap_or(d.loop_mode),
-            shuffle: flag("shuffle", d.shuffle),
-            hwdec: flag("hwdec", d.hwdec),
-            aspect: get("aspect").unwrap_or(d.aspect),
-            enhance: flag("enhance", d.enhance),
-            tone_mapping: get("tone_mapping").unwrap_or(d.tone_mapping),
-            interpolation: flag("interpolation", d.interpolation),
-            sub_auto: flag("sub_auto", d.sub_auto),
-            sub_size: get("sub_size").and_then(|v| v.parse().ok()).unwrap_or(d.sub_size),
-            sub_pos: get("sub_pos").and_then(|v| v.parse().ok()).unwrap_or(d.sub_pos),
-            sub_lang: get("sub_lang").unwrap_or(d.sub_lang),
-            sub_font: get("sub_font").unwrap_or(d.sub_font),
-            sub_color: get("sub_color").unwrap_or(d.sub_color),
-            sub_outline: get("sub_outline").and_then(|v| v.parse().ok()).unwrap_or(d.sub_outline),
-            sub_shadow: flag("sub_shadow", d.sub_shadow),
-            sub_ass_force: flag("sub_ass_force", d.sub_ass_force),
-            audio_norm: flag("audio_norm", d.audio_norm),
-            eq: get("eq").map_or(d.eq, |v| audio_fx::parse_gains(&v)),
-            audio_channel: d.audio_channel,
-            theme: get("theme").unwrap_or(d.theme),
-            language: get("language").unwrap_or(d.language),
-            auto_update: flag("auto_update", d.auto_update),
-            auto_download: flag("auto_download", d.auto_download),
-            frameless: flag("frameless", d.frameless),
-            device_volume: flag("device_volume", d.device_volume),
-            multi_window: flag("multi_window", d.multi_window),
-            remember_window: flag("remember_window", d.remember_window),
-        };
+        let settings = decode_settings(&map);
         *self.saved.borrow_mut() = settings_pairs(&settings).into_iter().collect();
         settings
     }

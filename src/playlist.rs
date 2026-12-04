@@ -65,6 +65,9 @@ impl Item {
 pub struct Playlist {
     pub items: Vec<Item>,
     pub current: Option<usize>,
+    next_up: Option<usize>,
+    /// Repeat-one returns to this entry after the inserted item finishes.
+    repeat_after_insert: Option<usize>,
     pub loop_mode: LoopMode,
     shuffle: bool,
     /// Play order when shuffling: a permutation of item indices.
@@ -148,6 +151,8 @@ impl Playlist {
         Self {
             items: Vec::new(),
             current: None,
+            next_up: None,
+            repeat_after_insert: None,
             loop_mode,
             shuffle,
             order: Vec::new(),
@@ -165,6 +170,21 @@ impl Playlist {
         self.shuffle
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn next_up(&self) -> Option<usize> {
+        self.next_up
+    }
+
+    /// A single priority slot. Selecting it again cancels the request.
+    pub fn queue_next(&mut self, i: usize) {
+        if i < self.items.len() && self.current != Some(i) {
+            self.next_up = (self.next_up != Some(i)).then_some(i);
+        }
+    }
+
     /// Replaces the queue with `paths` and returns the index to play first.
     ///
     /// Never blocks on a folder scan for a single file: the queue starts with
@@ -175,6 +195,8 @@ impl Playlist {
     pub fn set_files(&mut self, paths: &[String], fill_folder: bool) -> Option<usize> {
         self.generation += 1;
         self.pending_fill = None;
+        self.next_up = None;
+        self.repeat_after_insert = None;
         let mut items = Vec::new();
         for p in paths {
             let path = Path::new(p);
@@ -230,13 +252,20 @@ impl Playlist {
         self.items = siblings.into_iter().map(Item::new).collect();
         self.items[i] = Item::new(current_path);
         self.current = Some(i);
+        self.generation += 1;
         self.reshuffle();
         true
     }
 
     pub fn select(&mut self, i: usize) -> Option<usize> {
         if i < self.items.len() {
+            if self.current != Some(i) {
+                self.repeat_after_insert = None;
+            }
             self.current = Some(i);
+            if self.next_up == Some(i) {
+                self.next_up = None;
+            }
         }
         self.current
     }
@@ -245,8 +274,18 @@ impl Playlist {
     /// own (as opposed to the user pressing "next").
     pub fn next(&mut self, auto: bool) -> Option<usize> {
         let cur = self.current?;
+        if let Some(queued) = self.next_up.take() {
+            if auto && self.loop_mode == LoopMode::One {
+                self.repeat_after_insert = self.repeat_after_insert.or(Some(cur));
+            } else {
+                self.repeat_after_insert = None;
+            }
+            return Some(self.insert_next(cur, queued));
+        }
+        let repeat = self.repeat_after_insert.take();
         if auto && self.loop_mode == LoopMode::One {
-            return Some(cur);
+            self.current = Some(repeat.unwrap_or(cur));
+            return self.current;
         }
         let pos = self.order_pos(cur);
         let n = self.items.len();
@@ -276,6 +315,7 @@ impl Playlist {
             return None;
         };
         self.current = Some(self.order_at(prev_pos));
+        self.repeat_after_insert = None;
         self.current
     }
 
@@ -288,7 +328,9 @@ impl Playlist {
     /// Whether a manual [`Self::next`] would move.
     pub fn has_next(&self) -> bool {
         let Some(cur) = self.current else { return false };
-        self.order_pos(cur) + 1 < self.items.len() || (self.loop_mode != LoopMode::Off && self.items.len() > 1)
+        self.next_up.is_some()
+            || self.order_pos(cur) + 1 < self.items.len()
+            || (self.loop_mode != LoopMode::Off && self.items.len() > 1)
     }
 
     pub fn set_shuffle(&mut self, on: bool) {
@@ -303,6 +345,13 @@ impl Playlist {
         }
         self.generation += 1;
         self.items.remove(i);
+        let after_remove = |entry| match entry {
+            Some(next) if next == i => None,
+            Some(next) if next > i => Some(next - 1),
+            other => other,
+        };
+        self.next_up = after_remove(self.next_up);
+        self.repeat_after_insert = after_remove(self.repeat_after_insert);
         let removed_current = self.current == Some(i);
         self.current = match self.current {
             Some(c) if c == i => {
@@ -322,10 +371,15 @@ impl Playlist {
             return;
         }
         self.generation += 1;
+        self.relocate(from, to);
+        self.reshuffle();
+    }
+
+    fn relocate(&mut self, from: usize, to: usize) {
         let item = self.items.remove(from);
         self.items.insert(to, item);
-        if let Some(c) = self.current {
-            self.current = Some(if c == from {
+        let remap = |c| {
+            if c == from {
                 to
             } else if from < c && c <= to {
                 c - 1
@@ -333,9 +387,53 @@ impl Playlist {
                 c + 1
             } else {
                 c
-            });
+            }
+        };
+        self.current = self.current.map(remap);
+        self.next_up = self.next_up.map(remap);
+        self.repeat_after_insert = self.repeat_after_insert.map(remap);
+    }
+
+    /// Sort the displayed queue while retaining the current entry, queued
+    /// override and the existing randomized traversal by entry identity.
+    pub fn sort(&mut self, mut compare: impl FnMut(&Item, &Item) -> Ordering) {
+        if self.items.len() < 2 {
+            return;
         }
-        self.reshuffle();
+        self.generation += 1;
+        let mut items: Vec<_> = self.items.drain(..).enumerate().collect();
+        items.sort_by(|(_, a), (_, b)| compare(a, b));
+        let mut new_index = vec![0; items.len()];
+        self.items.extend(items.into_iter().enumerate().map(|(new, (old, item))| {
+            new_index[old] = new;
+            item
+        }));
+        self.current = self.current.map(|i| new_index[i]);
+        self.next_up = self.next_up.map(|i| new_index[i]);
+        self.repeat_after_insert = self.repeat_after_insert.map(|i| new_index[i]);
+        for i in &mut self.order {
+            *i = new_index[*i];
+        }
+    }
+
+    /// Promotes the override directly after the current entry so the
+    /// ordinary successor follows it once, without another replay later.
+    fn insert_next(&mut self, current: usize, queued: usize) -> usize {
+        let next = if self.shuffle {
+            let at = self.order_pos(queued);
+            self.order.remove(at);
+            let after = self.order_pos(current) + 1;
+            self.order.insert(after, queued);
+            queued
+        } else {
+            let to = if queued < current { current } else { current + 1 };
+            if queued != to {
+                self.relocate(queued, to);
+            }
+            to
+        };
+        self.current = Some(next);
+        next
     }
 
     // ---- Shuffle order ----
@@ -477,4 +575,60 @@ mod tests {
         assert!(p.remove(0)); // removed playing item → next one takes its place
         assert_eq!(p.items[p.current.unwrap()].title, "3.mp4");
     }
+
+    #[test]
+    fn priority_play_resumes_the_list_after_the_original_track() {
+        let mut p = list(5, LoopMode::Off);
+        p.current = Some(1);
+        p.queue_next(4);
+        assert_eq!(p.current, Some(1));
+        assert_eq!(p.next(true), Some(2));
+        assert_eq!(p.items[2].title, "4.mp4");
+        assert_eq!(p.next_up(), None);
+        assert_eq!(p.next(true), Some(3));
+        assert_eq!(p.items[3].title, "2.mp4");
+        assert_eq!(p.next(true), Some(4));
+        assert_eq!(p.next(true), None);
+    }
+
+    #[test]
+    fn a_priority_item_behind_the_current_row_plays_then_returns_to_repeat() {
+        let mut p = list(4, LoopMode::One);
+        p.current = Some(2);
+        p.queue_next(0);
+        assert_eq!(p.next(true), Some(2));
+        assert_eq!(p.items[2].title, "0.mp4");
+        assert_eq!(p.next(true), Some(1));
+        assert_eq!(p.items[1].title, "2.mp4");
+        assert_eq!(p.next(true), Some(1));
+    }
+
+    #[test]
+    fn queue_next_keeps_the_remaining_shuffle_order() {
+        let mut p = list(5, LoopMode::Off);
+        p.set_shuffle(true);
+        let original = p.order.clone();
+        p.queue_next(original[3]);
+        assert_eq!(p.next(false), Some(original[3]));
+        assert_eq!(p.next(true), Some(original[1]));
+        assert_eq!(p.next(true), Some(original[2]));
+        assert_eq!(p.next(true), Some(original[4]));
+        assert_eq!(p.next(true), None);
+    }
+
+    #[test]
+    fn sort_and_remove_preserve_the_current_and_priority_entries() {
+        let mut p = list(5, LoopMode::Off);
+        p.current = Some(1);
+        p.queue_next(4);
+        p.sort(|a, b| b.title.cmp(&a.title));
+        assert_eq!(p.current, Some(3));
+        assert_eq!(p.next_up(), Some(0));
+        p.move_item(0, 2);
+        assert_eq!(p.next_up(), Some(2));
+        assert!(!p.remove(2));
+        assert_eq!(p.next_up(), None);
+        assert_eq!(p.items[p.current.unwrap()].title, "1.mp4");
+    }
+
 }

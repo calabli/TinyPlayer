@@ -383,7 +383,7 @@ impl Manager {
                         ui.close();
                     }
                     if ui.button(tr("Move to…")).clicked() {
-                        self.open_move(vec![*id], Vec::new(), d);
+                        self.open_move(vec![*id], Vec::new(), d, ui.ctx());
                         ui.close();
                     }
                     if ui.button(tr("Move to Trash")).clicked() {
@@ -463,7 +463,7 @@ impl Manager {
         }
         if button(ui, p, &mut x, bar.center().y, "sel_move", tr("Move to…"), true) {
             let folders = self.selected_dirs.iter().cloned().collect();
-            self.open_move(ids, folders, d);
+            self.open_move(ids, folders, d, ui.ctx());
         }
     }
 

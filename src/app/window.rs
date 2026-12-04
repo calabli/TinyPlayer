@@ -12,6 +12,27 @@ pub(super) struct Pip {
     pub(super) resize: Option<float_window::Resize>,
 }
 
+/// State owned by the native window, independent of the loaded media.
+pub(super) struct NativeWindow {
+    pub(super) pip: Pip,
+    pub(super) place: Option<crate::WindowPlace>,
+    pub(super) frameless: bool,
+    pub(super) always_on_top: bool,
+    title: String,
+}
+
+impl Default for NativeWindow {
+    fn default() -> Self {
+        Self {
+            pip: Pip { on: false, restore: None, side: PIP_MAX_SIDE, resize: None },
+            place: None,
+            frameless: false,
+            always_on_top: false,
+            title: "TinyPlayer".into(),
+        }
+    }
+}
+
 /// Picture-in-picture window size: fits the video, longest side `side`.
 pub(super) fn pip_size(width: i64, height: i64, side: f32) -> egui::Vec2 {
     let aspect = if width > 0 && height > 0 { width as f32 / height as f32 } else { 16.0 / 9.0 };
@@ -38,9 +59,9 @@ impl App {
             !p.state.idle || (self.multi.on && self.multi.video_count(p) > 0)
         });
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let wanted = self.pip.on || (self.tracker.settings.frameless && playing && !fullscreen);
-        if wanted != self.frameless {
-            self.frameless = wanted;
+        let wanted = self.window.pip.on || (self.tracker.settings.frameless && playing && !fullscreen);
+        if wanted != self.window.frameless {
+            self.window.frameless = wanted;
             ctx.send_viewport_cmd(ViewportCommand::Decorations(!wanted));
         }
     }
@@ -52,15 +73,15 @@ impl App {
     }
 
     pub(super) fn apply_window_level(&self, ctx: &egui::Context) {
-        let on_top = self.always_on_top || self.pip.on;
+        let on_top = self.window.always_on_top || self.window.pip.on;
         let level = if on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
     }
 
     pub(super) fn toggle_on_top(&mut self, ctx: &egui::Context) {
-        self.always_on_top = !self.always_on_top;
+        self.window.always_on_top = !self.window.always_on_top;
         self.apply_window_level(ctx);
-        self.show_osd(ctx, if self.always_on_top { tr("Always on top: on") } else { tr("Always on top: off") });
+        self.show_osd(ctx, if self.window.always_on_top { tr("Always on top: on") } else { tr("Always on top: off") });
     }
 
     /// Shrinks the window to a borderless, always-on-top video in the corner
@@ -70,19 +91,19 @@ impl App {
             self.show_osd(ctx, tr("Exit full screen first"));
             return;
         }
-        self.pip.on = !self.pip.on;
-        self.pip.resize = None;
+        self.window.pip.on = !self.window.pip.on;
+        self.window.pip.resize = None;
         self.apply_window_level(ctx);
-        float_window::follow_spaces(self.pip.on);
-        if self.pip.on {
-            self.pip.restore = self.window_place;
+        float_window::follow_spaces(self.window.pip.on);
+        if self.window.pip.on {
+            self.window.pip.restore = self.window.place;
             self.side.open = false;
             self.side.rect = Rect::NOTHING;
             self.speed_menu = false;
             self.quick.close();
             let (w, h) = self.player.as_ref().map_or((0, 0), |p| (p.state.width, p.state.height));
             let monitor = ctx.input(|i| i.viewport().monitor_size);
-            let size = monitor.map_or(pip_size(w, h, self.pip.side), |m| pip_fit(pip_size(w, h, self.pip.side), m));
+            let size = monitor.map_or(pip_size(w, h, self.window.pip.side), |m| pip_fit(pip_size(w, h, self.window.pip.side), m));
             ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(PIP_MIN_SIZE.into()));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -92,8 +113,8 @@ impl App {
             }
         } else {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(NORMAL_MIN_SIZE.into()));
-            if let Some(p) = self.pip.restore.take() {
-                self.window_place = Some(p);
+            if let Some(p) = self.window.pip.restore.take() {
+                self.window.place = Some(p);
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(p.w, p.h)));
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(p.x, p.y)));
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(p.maximized));
@@ -114,13 +135,13 @@ impl App {
                 ctx.set_cursor_icon(grip.cursor());
             }
             if resp.drag_started() {
-                self.pip.resize = window.and_then(|w| float_window::Resize::begin(grip, w));
+                self.window.pip.resize = window.and_then(|w| float_window::Resize::begin(grip, w));
             }
         }
 
-        let Some(resize) = self.pip.resize else { return };
+        let Some(resize) = self.window.pip.resize else { return };
         if !ctx.input(|i| i.pointer.primary_down()) {
-            self.pip.resize = None;
+            self.window.pip.resize = None;
             return;
         }
         ctx.set_cursor_icon(resize.grip().cursor());
@@ -129,7 +150,7 @@ impl App {
         let target = resize.target(ctx.pixels_per_point(), aspect, PIP_MIN_SIZE.into(), screen);
         if let (Some(target), Some(window)) = (target, window)
             && target != window {
-                self.pip.side = target.width().max(target.height());
+                self.window.pip.side = target.width().max(target.height());
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(target.size()));
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target.min));
             }
@@ -164,11 +185,11 @@ impl App {
     pub(super) fn remember_window_place(&mut self, ctx: &egui::Context, was_pip: bool) {
         ctx.input(|i| {
             let vp = i.viewport();
-            if !self.pip.on && !was_pip && vp.fullscreen != Some(true) && vp.minimized != Some(true)
+            if !self.window.pip.on && !was_pip && vp.fullscreen != Some(true) && vp.minimized != Some(true)
                 && let (Some(outer), Some(inner)) = (vp.outer_rect, vp.inner_rect) {
                     let maximized = vp.maximized == Some(true);
-                    let prev = self.window_place;
-                    self.window_place = Some(if maximized {
+                    let prev = self.window.place;
+                    self.window.place = Some(if maximized {
                         // Keep the restored size from before maximizing.
                         crate::WindowPlace { maximized: true, ..prev.unwrap_or(crate::WindowPlace::from_rects(outer, inner, true)) }
                     } else {
@@ -188,9 +209,9 @@ impl App {
             self.shown_title = media;
         }
         let win_title = if self.shown_title.is_empty() || self.tracker.incognito { "TinyPlayer" } else { self.shown_title.as_str() };
-        if win_title != self.window_title {
-            self.window_title = win_title.to_string();
-            ctx.send_viewport_cmd(ViewportCommand::Title(self.window_title.clone()));
+        if win_title != self.window.title {
+            self.window.title = win_title.to_string();
+            ctx.send_viewport_cmd(ViewportCommand::Title(self.window.title.clone()));
         }
     }
 }

@@ -1,141 +1,170 @@
-//! Moving files in the background, undoing a move, and recording moves in the library.
+//! Coordinates disk moves, catalog writes, retries and undo.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use crate::library::{MOVE_WAIT, MoveRecord, MoveSource, display_path, move_journal};
 
 use super::*;
 
-/// Moves running in the background, and what undoing them needs.
 #[derive(Default)]
 pub(super) struct Moves {
-    pub(super) mover: Option<Mover>,
+    mover: Option<Mover>,
     pub(super) progress: Progress,
-    /// Each moved video's previous folder, for undo.
-    pub(super) origins: HashMap<i64, i64>,
-    /// Moves that undo the last batch.
-    pub(super) undo_tasks: Vec<Task>,
-    /// Moves done on disk whose library record waits for the database to be
-    /// free (a scan holding it): (video, new path, folder).
-    pub(super) unrecorded: Vec<(i64, PathBuf, i64)>,
-    pub(super) last_record_try: f64,
+    sources: HashMap<i64, MoveSource>,
+    undo_tasks: Vec<Task>,
+    pending: VecDeque<MoveRecord>,
+    last_record_try: Option<f64>,
 }
 
-impl Manager {
-    /// Records moves that found the database busy, trying about once a
-    /// second. Returns true if any went in.
-    pub(super) fn retry_records(&mut self, ctx: &egui::Context, lib: Option<&Library>) -> bool {
+impl Moves {
+    pub(super) fn active(&self) -> bool {
+        self.mover.is_some()
+    }
+
+    pub(super) fn cancel(&self) {
+        if let Some(mover) = &self.mover {
+            mover.cancel();
+        }
+    }
+
+    pub(super) fn queue(&mut self, record: MoveRecord, ctx: &egui::Context) {
+        self.pending.push_back(record);
+        ctx.request_repaint();
+    }
+
+    fn record_ready(&mut self, ctx: &egui::Context, lib: Option<&Library>) -> bool {
         let Some(lib) = lib else { return false };
-        if self.moves.unrecorded.is_empty() {
-            return false;
-        }
         let now = ctx.input(|i| i.time);
-        if now - self.moves.last_record_try < 1.0 {
-            ctx.request_repaint_after_secs(1.0);
+        if self.pending.is_empty() {
             return false;
         }
-        self.moves.last_record_try = now;
-        let before = self.moves.unrecorded.len();
-        // In order, stopping at the first one the database is still too busy
-        // for: one MOVE_WAIT per try, however many are queued.
-        let mut busy = false;
-        self.moves.unrecorded.retain(|(id, to, folder)| {
-            if busy || !lib.record_move(*id, to, *folder, crate::library::MOVE_WAIT) {
-                busy = true;
-                return true;
+        if let Some(last) = self.last_record_try
+            && now - last < 1.0 {
+                ctx.request_repaint_after_secs((1.0 - (now - last)) as f32);
+                return false;
             }
-            false
-        });
-        if !self.moves.unrecorded.is_empty() {
-            ctx.request_repaint_after_secs(1.0);
+        let deadline = Instant::now() + Duration::from_millis(8);
+        let before = self.pending.len();
+        while let Some(record) = self.pending.front()
+            && let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+            if !lib.record_move(record, wait) {
+                self.last_record_try = Some(now);
+                break;
+            }
+            self.pending.pop_front();
         }
-        self.moves.unrecorded.len() < before
+        if !self.pending.is_empty() {
+            if self.last_record_try == Some(now) {
+                ctx.request_repaint_after_secs(1.0);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        before != self.pending.len()
     }
 
-    /// On exit: records what's still waiting, waiting for the lock if needed.
-    pub fn flush_records(&mut self, lib: Option<&Library>) {
-        if let Some(lib) = lib {
-            self.moves.unrecorded.retain(|(id, to, folder)| !lib.record_move(*id, to, *folder, crate::library::BUSY_TIMEOUT));
+    fn completed_file(&mut self, job: Job, to: PathBuf, source_left: bool) {
+        if source_left {
+            self.progress.partial += 1;
+            return;
         }
+        if let Some(src) = self.sources.get(&job.id)
+            && src.path == display_path(&job.from) {
+                self.pending.push_back(src.moved(&to, job.folder_id));
+                if let Some(dir) = job.from.parent() {
+                    self.undo_tasks.push(Task::File(Job {
+                        id: job.id, from: to, to_dir: dir.to_path_buf(),
+                        to_name: job.from.file_name().map(Into::into), folder_id: src.folder_id,
+                    }));
+                }
+            }
+        self.progress.moved += 1;
     }
 
-    /// Applies finished work. Returns true if the library changed.
-    pub fn poll(&mut self, ctx: &egui::Context, lib: Option<&Library>, videos: &[Video]) -> bool {
-        let mut changed = self.retry_records(ctx, lib);
-        let Some(mover) = &self.moves.mover else { return changed };
-        let mut later: Vec<(i64, PathBuf, i64)> = Vec::new();
-        // Once the database turns out busy, the rest wait their turn without
-        // each holding up the window for another MOVE_WAIT.
-        let mut busy = !self.moves.unrecorded.is_empty();
-        let mut record = |id: i64, to: PathBuf, folder: i64| {
-            let Some(lib) = lib else { return };
-            if busy || !lib.record_move(id, &to, folder, crate::library::MOVE_WAIT) {
-                busy = true;
-                later.push((id, to, folder));
+    fn completed_folder(&mut self, job: FolderJob, to: PathBuf, source_left: bool) {
+        let mut origin = None;
+        for src in self.sources.values() {
+            if let Ok(rest) = Path::new(&src.path).strip_prefix(&job.from) {
+                let dest = to.join(rest);
+                if source_left && (Path::new(&src.path).symlink_metadata().is_ok() || !dest.is_file()) {
+                    continue;
+                }
+                origin.get_or_insert(src.folder_id);
+                self.pending.push_back(src.moved(&dest, job.folder_id));
             }
-        };
-        let mut finished = false;
+        }
+        if source_left {
+            self.progress.partial += 1;
+            return;
+        }
+        if let Some(dir) = job.from.parent() {
+            self.undo_tasks.push(Task::Folder(FolderJob {
+                from: to, to_dir: dir.to_path_buf(), to_name: job.from.file_name().map(Into::into),
+                folder_id: origin.unwrap_or(job.folder_id),
+            }));
+        }
+        self.progress.moved += 1;
+    }
+
+    fn drain(&mut self) -> (bool, bool) {
+        let mut changed = false;
+        let Some(mover) = self.mover.take() else { return (false, false) };
         loop {
             match mover.rx.try_recv() {
                 Ok(Msg::Started { name }) => {
-                    self.moves.progress.name = name;
-                    self.moves.progress.done = 0;
-                    self.moves.progress.total = 0;
-                    self.moves.progress.verifying = false;
+                    self.progress.name = name;
+                    self.progress.done = 0;
+                    self.progress.total = 0;
+                    self.progress.verifying = false;
                 }
-                Ok(Msg::Copied { done, total }) => (self.moves.progress.done, self.moves.progress.total) = (done, total),
-                Ok(Msg::Verifying) => self.moves.progress.verifying = true,
+                Ok(Msg::Copied { done, total }) => (self.progress.done, self.progress.total) = (done, total),
+                Ok(Msg::Verifying) => self.progress.verifying = true,
                 Ok(Msg::Moved { job, to, source_left }) => {
-                    if source_left {
-                        self.moves.progress.partial += 1;
-                    } else {
-                        record(job.id, to.clone(), job.folder_id);
-                        if let (Some(dir), Some(folder)) = (job.from.parent(), self.moves.origins.get(&job.id)) {
-                            self.moves.undo_tasks.push(Task::File(Job {
-                                id: job.id, from: to, to_dir: dir.to_path_buf(),
-                                to_name: job.from.file_name().map(Into::into), folder_id: *folder,
-                            }));
-                        }
-                        self.moves.progress.moved += 1;
-                    }
+                    self.completed_file(job, to, source_left);
                     changed = true;
                 }
                 Ok(Msg::FolderMoved { job, to, source_left }) => {
-                    let mut origin = job.folder_id;
-                    for v in videos {
-                        if let Ok(rest) = Path::new(&v.path).strip_prefix(&job.from) {
-                            let dest = to.join(rest);
-                            if source_left && (Path::new(&v.path).symlink_metadata().is_ok() || !dest.is_file()) {
-                                continue;
-                            }
-                            origin = v.folder_id;
-                            record(v.id, dest, job.folder_id);
-                        }
-                    }
-                    if source_left {
-                        self.moves.progress.partial += 1;
-                    } else {
-                        if let Some(dir) = job.from.parent() {
-                            self.moves.undo_tasks.push(Task::Folder(FolderJob {
-                                from: to, to_dir: dir.to_path_buf(),
-                                to_name: job.from.file_name().map(Into::into), folder_id: origin,
-                            }));
-                        }
-                        self.moves.progress.moved += 1;
-                    }
+                    self.completed_folder(job, to, source_left);
                     changed = true;
                 }
-                Ok(Msg::Failed) => self.moves.progress.failed += 1,
-                Ok(Msg::Finished) | Err(mpsc::TryRecvError::Disconnected) => {
-                    finished = true;
-                    break;
+                Ok(Msg::Failed) => self.progress.failed += 1,
+                Ok(Msg::Finished) | Err(mpsc::TryRecvError::Disconnected) => return (changed, true),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.mover = Some(mover);
+                    return (changed, false);
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        self.moves.unrecorded.append(&mut later);
+    }
+
+    fn finish(&mut self, lib: Option<&Library>, journal: &Path) {
+        if let Some(mover) = &mut self.mover {
+            mover.finish();
+        }
+        self.drain();
+        let deadline = Instant::now() + MOVE_WAIT;
+        while let (Some(lib), Some(record)) = (lib, self.pending.front()) {
+            if Instant::now() >= deadline || !lib.record_move(record, MOVE_WAIT) {
+                break;
+            }
+            self.pending.pop_front();
+        }
+        match move_journal::save(journal, &self.pending) {
+            Ok(()) => self.pending.clear(),
+            Err(err) => eprintln!("Couldn't save pending library moves: {err}"),
+        }
+    }
+}
+
+impl Manager {
+    /// Drains disk completions, then gives catalog writes one slice of the frame.
+    pub fn poll(&mut self, ctx: &egui::Context, lib: Option<&Library>) -> bool {
+        let (changed, finished) = self.moves.drain();
         if finished {
-            self.moves.mover = None;
             self.selected.clear();
             self.selected_dirs.clear();
-            let (moved, failed) = (self.moves.progress.moved, self.moves.progress.failed);
-            let partial = self.moves.progress.partial;
+            let Progress { moved, failed, partial, .. } = self.moves.progress;
             let text = if partial > 0 {
                 tf("Moved {}, {} failed, {} copied with originals left behind.", &[&moved, &failed, &partial])
             } else if failed > 0 {
@@ -147,15 +176,19 @@ impl Manager {
             };
             let undo = (!self.moves.undo_tasks.is_empty()).then_some(Undo::Moves);
             self.say(ctx, text, undo);
-            ctx.request_repaint();
-        } else {
+        } else if self.moves.active() {
             ctx.request_repaint_after_secs(0.1);
         }
-        changed
+        self.moves.record_ready(ctx, lib) || changed
     }
 
     pub(super) fn start_moves(&mut self, ctx: &egui::Context, jobs: Vec<Task>, videos: &[Video]) {
-        self.moves.origins = videos.iter().map(|v| (v.id, v.folder_id)).collect();
+        self.moves.sources = videos.iter().map(|v| (v.id, MoveSource::from(v))).collect();
+        for record in &self.moves.pending {
+            if let Some(source) = self.moves.sources.get_mut(&record.id) {
+                source.apply(record);
+            }
+        }
         self.moves.undo_tasks.clear();
         self.moves.progress = Progress { jobs: jobs.len(), ..Progress::default() };
         let wake = ctx.clone();
@@ -178,19 +211,69 @@ impl Manager {
         self.toast = None;
     }
 
-    pub(super) fn open_move(&mut self, ids: Vec<i64>, folders: Vec<PathBuf>, d: &Data) {
-        let mut dirs = Vec::new();
-        for folder in d.folders.iter().filter(|f| !self.disks.offline.contains(&f.id)) {
-            walk(folder.id, Path::new(&folder.path), 0, &mut dirs);
-        }
-        self.dialog = Some(Dialog::Move { ids, folders, dirs, filter: String::new(), pick: None, new_name: String::new(), error: None, shown: None, check: None });
+    pub(super) fn open_move(&mut self, ids: Vec<i64>, folders: Vec<PathBuf>, d: &Data, ctx: &egui::Context) {
+        let roots = d.folders.iter()
+            .filter(|f| !self.disks.offline.contains(&f.id))
+            .map(|f| (f.id, PathBuf::from(&f.path)))
+            .collect();
+        self.dialog = Some(Dialog::Move(Box::new(MovePicker::new(ids, folders, roots, ctx))));
     }
 
-    /// Stops any move and records the files that had already got there.
-    pub fn shut_down(&mut self, ctx: &egui::Context, lib: Option<&Library>, videos: &[Video]) {
-        if let Some(mover) = &mut self.moves.mover {
-            mover.finish();
+    pub fn shut_down(&mut self, lib: Option<&Library>) {
+        self.moves.finish(lib, &move_journal::path());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{Store, file_key};
+
+    #[test]
+    fn shutdown_journals_disk_completions_while_the_catalog_is_locked() {
+        let root = std::env::temp_dir().join(format!("tinyplayer-move-journal-{}", std::process::id()));
+        let source = root.join("source");
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let db = root.join("library.db");
+        let journal = root.join("moves.db");
+        let store = Store::open(&db).unwrap();
+        let lib = Library::open(&db).unwrap();
+        let src_root = lib.add_folder(source.to_str().unwrap()).unwrap();
+        let dest_root = lib.add_folder(dest.to_str().unwrap()).unwrap();
+        let folder = lib.folders().into_iter().find(|f| f.id == src_root).unwrap();
+        let from = Path::new(&folder.path).join("clip.mp4");
+        let to = dest.join("clip.mp4");
+        std::fs::write(&from, b"sample").unwrap();
+        lib.write_scan_batch(&folder, &[(from.clone(), 6, 1)]).unwrap();
+        let videos = lib.videos();
+        let old_key = file_key(from.to_str().unwrap()).unwrap();
+        store.save_position(&old_key, from.to_str().unwrap(), "clip", 31.0, 600.0);
+
+        let mut moves = Moves::default();
+        moves.sources.insert(videos[0].id, MoveSource::from(&videos[0]));
+        let (tx, rx) = mpsc::channel();
+        moves.mover = Some(Mover::start(vec![Task::File(Job {
+            id: videos[0].id, from, to_dir: dest, to_name: None, folder_id: dest_root,
+        })], move || {
+            let _ = tx.send(());
+        }));
+        while !to.exists() {
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
         }
-        self.poll(ctx, lib, videos);
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        moves.finish(Some(&lib), &journal);
+        assert!(moves.pending.is_empty());
+        assert!(store.position(&old_key).is_some());
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(move_journal::recover(&journal, &lib).unwrap());
+        assert!(store.position(&old_key).is_none());
+        let new_key = file_key(to.to_str().unwrap()).unwrap();
+        assert_eq!(store.position(&new_key).unwrap().position, 31.0);
+        assert_eq!(lib.videos()[0].path, display_path(&to));
+        assert!(move_journal::recover(&journal, &lib).unwrap());
     }
 }

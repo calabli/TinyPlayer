@@ -36,6 +36,7 @@ pub enum Msg {
     Scanning(usize),
     /// Thumbnail progress: (done, total).
     Probing(usize, usize),
+    Failed,
     Idle,
 }
 
@@ -73,27 +74,75 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
         let _ = out.send(m);
         ctx.request_repaint();
     };
-    let Ok(lib) = Library::open(&Library::db_path()) else { return };
+    let mut library = None;
 
-    while let Ok(cmd) = cmds.recv() {
+    'requests: while let Ok(cmd) = cmds.recv() {
         if matches!(cmd, Cmd::Quit) || quit.load(Ordering::Relaxed) {
             return;
         }
+        if library.is_none() {
+            match open_catalog(&quit) {
+                Ok(Some(lib)) => library = Some(lib),
+                Ok(None) => return,
+                Err(err) => {
+                    eprintln!("Couldn't open the library for scanning: {err}");
+                    send(Msg::Failed);
+                    continue;
+                }
+            }
+        }
+        let Some(lib) = &library else { return };
         let mut again = true;
         while again {
             again = false;
-            if walk_all(&lib, &send, &quit) {
-                return;
+            match recover_moves(lib, &quit).and_then(|()| walk_all(lib, &send, &quit)) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("Library scan failed: {err}");
+                    send(Msg::Changed);
+                    send(Msg::Failed);
+                    continue 'requests;
+                }
             }
             send(Msg::Changed);
             let pending = lib.pending_probe();
-            if !pending.is_empty() && probe_all(&lib, pending, &cmds, &send, &mut again, &quit) {
+            if !pending.is_empty() && probe_all(lib, pending, &cmds, &send, &mut again, &quit) {
                 return;
             }
             send(Msg::Changed);
         }
         send(Msg::Idle);
     }
+}
+
+fn database_busy(err: &rusqlite::Error) -> bool {
+    matches!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+}
+
+fn open_catalog(quit: &AtomicBool) -> rusqlite::Result<Option<Library>> {
+    while !quit.load(Ordering::Relaxed) {
+        match Library::open(&Library::db_path()) {
+            Ok(lib) => return Ok(Some(lib)),
+            Err(err) if database_busy(&err) => std::thread::sleep(Duration::from_millis(50)),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+fn recover_moves(lib: &Library, quit: &AtomicBool) -> rusqlite::Result<()> {
+    let path = library::move_journal::path();
+    while !quit.load(Ordering::Relaxed) {
+        match library::move_journal::recover(&path, lib) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(err) if database_busy(&err) => {}
+            Err(err) => return Err(err),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 /// Probes files on a few threads, each with its own mpv instance, which is
@@ -199,13 +248,13 @@ fn save_probes(lib: &Library, results: &mut Vec<(ProbeJob, Option<Info>)>) {
     lib.commit();
 }
 
-fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool) -> bool {
+fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool) -> rusqlite::Result<bool> {
     lib.remove_orphans();
     let mut count = 0;
     let mut last_report = Instant::now();
     for folder in lib.folders() {
         if quit.load(Ordering::Relaxed) {
-            return true;
+            return Ok(true);
         }
         let mut seen = HashSet::new();
         let mut found = Vec::new();
@@ -219,54 +268,55 @@ fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool) -> bool {
             found.push((path.to_path_buf(), meta.len(), mtime));
             count += 1;
             if found.len() >= WRITE_BATCH {
-                save_files(lib, &folder, &mut found, quit);
+                save_files(lib, &folder, &mut found, quit)?;
             }
             if last_report.elapsed() >= REPORT_EVERY {
                 send(Msg::Scanning(count));
                 last_report = Instant::now();
             }
-        });
+            Ok(())
+        })?;
         if quit.load(Ordering::Relaxed) {
-            return true;
+            return Ok(true);
         }
-        save_files(lib, &folder, &mut found, quit);
+        save_files(lib, &folder, &mut found, quit)?;
         lib.mark_missing(&folder, &seen);
     }
     lib.remove_orphans();
     send(Msg::Scanning(count));
-    false
+    Ok(false)
 }
 
-fn save_files(lib: &Library, folder: &Folder, found: &mut Vec<(PathBuf, u64, i64)>, quit: &AtomicBool) {
+fn save_files(lib: &Library, folder: &Folder, found: &mut Vec<(PathBuf, u64, i64)>, quit: &AtomicBool) -> rusqlite::Result<()> {
     if found.is_empty() {
-        return;
+        return Ok(());
     }
-    if quit.load(Ordering::Relaxed) || !lib.begin() {
-        found.clear();
-        return;
+    while !quit.load(Ordering::Relaxed) {
+        match lib.write_scan_batch(folder, found) {
+            Ok(()) => {
+                found.clear();
+                break;
+            }
+            Err(err) if database_busy(&err) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
     }
-    if !lib.folder_is_current(folder) {
-        lib.rollback();
-        found.clear();
-        return;
-    }
-    for (path, size, mtime) in found.drain(..) {
-        lib.upsert_file(folder.id, &path, size, mtime);
-    }
-    lib.commit();
+    Ok(())
 }
 
 const MAX_DEPTH: usize = 12;
 
-fn walk(dir: &Path, depth: usize, quit: &AtomicBool, f: &mut dyn FnMut(&Path, &std::fs::Metadata)) {
+fn walk(dir: &Path, depth: usize, quit: &AtomicBool, f: &mut dyn FnMut(&Path, &std::fs::Metadata) -> rusqlite::Result<()>) -> rusqlite::Result<()> {
     if depth > MAX_DEPTH || quit.load(Ordering::Relaxed) {
-        return;
+        return Ok(());
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
     for entry in rd.flatten() {
         crate::background::wait(quit);
         if quit.load(Ordering::Relaxed) {
-            return;
+            return Ok(());
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -276,9 +326,36 @@ fn walk(dir: &Path, depth: usize, quit: &AtomicBool, f: &mut dyn FnMut(&Path, &s
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            walk(&path, depth + 1, quit, f);
+            walk(&path, depth + 1, quit, f)?;
         } else if meta.is_file() && is_media(&path) {
-            f(&path, &meta);
+            f(&path, &meta)?;
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_database_retries_the_same_scan_batch() {
+        let dir = std::env::temp_dir().join(format!("tinyplayer-scan-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("library.db");
+        let lib = Library::open(&db).unwrap();
+        lib.add_folder(dir.to_str().unwrap()).unwrap();
+        let folder = lib.folders().remove(0);
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        let mut found = vec![(Path::new(&folder.path).join("clip.mp4"), 5, 1)];
+        save_files(&lib, &folder, &mut found, &AtomicBool::new(false)).unwrap();
+        release.join().unwrap();
+        assert!(found.is_empty());
+        assert_eq!(lib.videos()[0].title, "clip");
     }
 }

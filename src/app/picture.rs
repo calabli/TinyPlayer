@@ -149,9 +149,9 @@ impl App {
     /// picture is dragged around instead, and a panorama turned.
     pub(super) fn video_surface(&mut self, ui: &mut egui::Ui, s: &crate::player::State, full: Rect) -> egui::Response {
         let ctx = ui.ctx().clone();
-        let zoomed = self.view.zoomed() && !self.pip.on;
-        let panorama = self.vr.format.filter(|_| !self.pip.on);
-        let draggable = self.frameless || zoomed || panorama.is_some();
+        let zoomed = self.view.zoomed() && !self.window.pip.on;
+        let panorama = self.vr.format.filter(|_| !self.window.pip.on);
+        let draggable = self.window.frameless || zoomed || panorama.is_some();
         let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
         let surface = ui.interact(full, ui.scope_id().with("surface"), sense);
         if let Some(format) = panorama {
@@ -162,7 +162,7 @@ impl App {
             if surface.hovered() {
                 ctx.set_cursor_icon(if surface.dragged() { CursorIcon::Grabbing } else { CursorIcon::Grab });
             }
-        } else if self.frameless && !zoomed && surface.drag_started() {
+        } else if self.window.frameless && !zoomed && surface.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         } else if zoomed {
             if surface.dragged() {
