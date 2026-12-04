@@ -34,6 +34,12 @@ RELEASE_ASSET = re.compile(r"https://github\.com/([^/]+/[^/]+)/releases/download
 GITHUB_ARCHIVE = re.compile(r"https://github\.com/([^/]+/[^/]+)/archive/(?:refs/tags/)?(.+?)\.(?:tar\.gz|tgz)$")
 # Sources taken from git because GitHub's archive download failed.
 FROM_GIT = []
+# Other places with byte-identical copies, for upstream sites that go down
+# (freedesktop.org answered 503 for hours). Used only when a checksum is known.
+MIRRORS = {
+    "https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz":
+        "https://deb.debian.org/debian/pool/main/u/uchardet/uchardet_0.0.8.orig.tar.xz",
+}
 
 
 def download(url, path, tries=4):
@@ -63,18 +69,28 @@ def fetch(url, sha256, folder):
     try:
         download(url, path, tries=1 if archive else 4)
     except subprocess.CalledProcessError:
-        if not archive:
+        mirror = MIRRORS.get(url)
+        if mirror and sha256:
+            # The same file from a mirror; the checksum below still has to match.
+            print(f"download failed, trying mirror: {mirror}", flush=True)
+            download(mirror, path)
+        elif archive:
+            from_git(archive, url, path)
+            return
+        else:
             raise
-        # GitHub's archive downloads (codeload) answer 504 for minutes at a
-        # time; git serves the same tree. Its archive isn't byte for byte the
-        # one the formula's checksum is for, so that check is skipped.
-        repo, ref = archive.groups()
-        print(f"archive download failed, taking {ref} from git: {url}", flush=True)
-        archive_ref(f"https://github.com/{repo}.git", ref, path, f"{repo.split('/')[1]}-{ref}")
-        FROM_GIT.append(url)
-        return
     if sha256 and hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
         raise SystemExit(f"checksum mismatch: {url}")
+
+
+def from_git(archive, url, path):
+    # GitHub's archive downloads (codeload) answer 504 for minutes at a
+    # time; git serves the same tree. Its archive isn't byte for byte the
+    # one the formula's checksum is for, so that check is skipped.
+    repo, ref = archive.groups()
+    print(f"archive download failed, taking {ref} from git: {url}", flush=True)
+    archive_ref(f"https://github.com/{repo}.git", ref, path, f"{repo.split('/')[1]}-{ref}")
+    FROM_GIT.append(url)
 
 
 def archive_ref(url, ref, path, prefix):
