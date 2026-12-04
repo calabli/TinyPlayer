@@ -101,6 +101,10 @@ impl App {
             self.updates.dialog = false;
             return;
         };
+        let progress = match &dialog {
+            Dialog::Downloading { progress, .. } => Some(progress.fraction()),
+            _ => None,
+        };
         let (title, body, buttons): (String, String, Vec<(&str, UpdateAction)>) = match dialog {
             Dialog::Available { version, notes, can_update } => {
                 let title = tf("Version {} is available", &[&version]);
@@ -118,11 +122,14 @@ impl App {
                     (title, body, vec![(tr("OK"), UpdateAction::Later)])
                 }
             }
-            Dialog::Downloading { version, done, total } => {
-                let mb = |v: u64| v as f64 / 1_048_576.0;
-                let body = if total > 0 { format!("{:.1} / {:.1} MB", mb(done), mb(total)) } else { format!("{:.1} MB", mb(done)) };
-                (tf("Downloading {}", &[&version]), body, vec![(tr("Cancel"), UpdateAction::Cancel)])
+            Dialog::Downloading { version, progress } => {
+                (tf("Downloading {}", &[&version]), progress.description(), vec![(tr("Cancel"), UpdateAction::Cancel)])
             }
+            Dialog::Preparing { version } => (
+                tf("Preparing update {}", &[&version]),
+                tr("Verifying and preparing the downloaded update").to_owned(),
+                Vec::new(),
+            ),
             Dialog::Ready { version } => {
                 let buttons = vec![(tr("Restart now"), UpdateAction::Restart), (tr("Later"), UpdateAction::Close)];
                 (tf("Version {} is ready", &[&version]), tr("Restart to finish updating. If you choose later, it installs when you quit.").to_string(), buttons)
@@ -132,12 +139,6 @@ impl App {
                 (tr("Update failed").to_string(), tr(reason).to_string(), buttons)
             }
         };
-        let progress = match self.updates.checker.dialog() {
-            Some(Dialog::Downloading { done, total, .. }) if total > 0 => Some((done as f32 / total as f32).clamp(0.0, 1.0)),
-            Some(Dialog::Downloading { .. }) => Some(0.0),
-            _ => None,
-        };
-
         let p = ui.painter().clone();
         let w = 420.0_f32.min(full.width() - 32.0);
         let wrap = w - 48.0;

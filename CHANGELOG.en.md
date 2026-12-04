@@ -4,6 +4,11 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.46
+
+- Windows in-app updates now download through `reqwest` and use system proxy settings
+- Updates fetch the installer and checksums in parallel and try to resume interrupted downloads. The interface shows download speed and when the update is being verified and prepared
+
 ## 0.1.45
 
 - Temporary problems such as a full disk or a read-only library no longer lose the moves left unrecorded at the last exit. They're applied on a later scan, so the videos keep their tags and watch history

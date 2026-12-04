@@ -1,6 +1,6 @@
 [package]
 name = "tinyplayer"
-version = "0.1.45"
+version = "0.1.46"
 edition = "2024"
 description = "A fast, small, cross-platform video player built on libmpv"
 license = "GPL-3.0-or-later"
@@ -30,6 +30,11 @@ objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSA
 raw-window-handle = "0.6"
 # Reads the default audio output device; already in the tree through souvlaki.
 windows = { version = "0.62", features = ["Win32_Devices_FunctionDiscovery", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Registry", "Win32_UI_Shell_PropertiesSystem"] }
+
+# Match Observatory's updater transport on Windows while keeping the native eframe UI.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 [profile.release]
 opt-level = 3

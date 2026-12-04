@@ -113,6 +113,10 @@ jobs:
           tools\ffmpeg.exe -v error -f lavfi -i testsrc2=size=320x180:rate=24:duration=4 -pix_fmt yuv420p sample.mp4
           $env:TP_PROBE_FILE = "$PWD\sample.mp4"
           cargo test --locked probe -- --ignored
+      - name: Test updater download recovery
+        env:
+          NO_PROXY: "localhost,127.0.0.1"
+        run: cargo test --locked update::transfer::tests -- --ignored
       # scripts/ChineseSimplified.isl comes from this version; update them together.
       - name: Install Inno Setup
         run: choco install innosetup --version=6.7.1 --no-progress -y

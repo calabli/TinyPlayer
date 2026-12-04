@@ -467,6 +467,10 @@ Remind me later	稍后提醒
 This copy can't update itself. Please download the new package	这个安装方式不支持应用内更新，请下载新版安装包
 OK	知道了
 Downloading {}	正在下载 {}
+Retrying download…	正在重试下载…
+Preparing update…	正在准备更新…
+Preparing update {}	正在准备更新 {}
+Verifying and preparing the downloaded update	正在校验下载的文件并准备安装
 Cancel	取消
 Version {} is ready	新版本 {} 已准备好
 Restart now	立即重启

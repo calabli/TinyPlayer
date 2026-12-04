@@ -6,15 +6,19 @@
 //! process to exit and does the swap. On macOS it keeps the old app until the
 //! new one is fully copied, and puts it back if that fails.
 //!
-//! Uses the system's curl (part of macOS and Windows 10/11), which saves
-//! building a whole TLS stack into a small player for a few requests.
+//! Uses Observatory's reqwest transport on Windows and system curl on macOS.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
+#[cfg(not(windows))]
+use std::process::{Child, ExitStatus};
+use std::sync::Arc;
+#[cfg(not(windows))]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(windows))]
 use std::time::Duration;
 
 use eframe::egui;
@@ -22,14 +26,19 @@ use sha2::{Digest, Sha256};
 
 use crate::i18n::{tf, tr};
 
+mod transfer;
+#[cfg(windows)]
+mod windows_http;
+use transfer::Progress;
+
 /// Redirects to the newest release. Used instead of GitHub's API, which allows
 /// 60 requests an hour per IP address: on a shared network or VPN that can
 /// already be spent by others, and the check would keep failing.
 const RELEASES_URL: &str = "https://github.com/calabli/TinyPlayer/releases";
 const RAW_URL: &str = "https://raw.githubusercontent.com/calabli/TinyPlayer";
 pub const CHECK_EVERY_SECS: i64 = 24 * 60 * 60;
+#[cfg(not(windows))]
 const CHECK_TIMEOUT_SECS: &str = "15";
-const DOWNLOAD_TIMEOUT_SECS: &str = "3600";
 const SUMS_NAME: &str = "SHA256SUMS";
 /// Holds the commit a release was built from.
 const COMMIT_NAME: &str = "COMMIT";
@@ -65,11 +74,16 @@ fn parse_commit(text: &str) -> Option<&str> {
 
 /// Reads the version out of the redirect `releases/latest` answers with. A
 /// project with no releases yet redirects to the list instead, giving None.
+#[cfg(any(not(windows), test))]
 fn parse_latest(headers: &str) -> Option<String> {
     let location = headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("location").then(|| value.trim())
     })?;
+    parse_latest_location(location)
+}
+
+fn parse_latest_location(location: &str) -> Option<String> {
     let version = location.strip_prefix(RELEASES_URL)?.strip_prefix("/tag/v")?;
     let valid = version.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
     valid.then(|| version.to_string())
@@ -92,7 +106,7 @@ fn parse_sum(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|line| {
         let (hash, file) = line.split_once(char::is_whitespace)?;
         let file = file.trim().trim_start_matches('*');
-        (file == name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
+        (file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_ascii_lowercase())
     })
 }
 
@@ -120,6 +134,7 @@ fn background(mut cmd: Command) -> Command {
     cmd
 }
 
+#[cfg(not(windows))]
 fn curl(timeout: &str) -> Command {
     let mut cmd = Command::new("curl");
     cmd.args(["--silent", "--show-error", "--max-time", timeout])
@@ -128,14 +143,17 @@ fn curl(timeout: &str) -> Command {
 }
 
 /// Running curl processes, so none is left behind when the app quits.
+#[cfg(not(windows))]
 static RUNNING: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
+#[cfg(not(windows))]
 enum Run {
     Going,
-    Finished(bool),
+    Finished(ExitStatus),
     Stopped,
 }
 
+#[cfg(not(windows))]
 fn track(child: Child) -> u32 {
     let pid = child.id();
     if let Ok(mut running) = RUNNING.lock() {
@@ -147,6 +165,7 @@ fn track(child: Child) -> u32 {
 // A child is dropped only after `try_wait` has collected it, or has failed
 // (so there's nothing more to collect).
 #[allow(clippy::zombie_processes)]
+#[cfg(not(windows))]
 fn check(pid: u32) -> Run {
     let Ok(mut running) = RUNNING.lock() else { return Run::Stopped };
     let Some(at) = running.iter().position(|c| c.id() == pid) else { return Run::Stopped };
@@ -154,7 +173,7 @@ fn check(pid: u32) -> Run {
         Ok(None) => Run::Going,
         Ok(Some(status)) => {
             running.remove(at);
-            Run::Finished(status.success())
+            Run::Finished(status)
         }
         Err(_) => {
             running.remove(at);
@@ -163,6 +182,7 @@ fn check(pid: u32) -> Run {
     }
 }
 
+#[cfg(not(windows))]
 fn kill(pid: u32) {
     let Ok(mut running) = RUNNING.lock() else { return };
     if let Some(at) = running.iter().position(|c| c.id() == pid) {
@@ -174,6 +194,7 @@ fn kill(pid: u32) {
 
 /// Stops every download and check. The install script isn't one of these: it
 /// has to outlive the app to replace it.
+#[cfg(not(windows))]
 pub fn stop_all() {
     if let Ok(mut running) = RUNNING.lock() {
         for child in running.iter_mut() {
@@ -185,7 +206,16 @@ pub fn stop_all() {
 }
 
 /// Runs curl and returns what it printed, if it worked.
-fn capture(mut cmd: Command) -> Option<Vec<u8>> {
+#[cfg(not(windows))]
+fn capture(cmd: Command) -> Option<Vec<u8>> {
+    capture_until(cmd, || false)
+}
+
+#[cfg(not(windows))]
+fn capture_until(mut cmd: Command, cancelled: impl Fn() -> bool) -> Option<Vec<u8>> {
+    if cancelled() {
+        return None;
+    }
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
@@ -195,9 +225,13 @@ fn capture(mut cmd: Command) -> Option<Vec<u8>> {
     });
     let pid = track(child);
     let worked = loop {
+        if cancelled() {
+            kill(pid);
+            break false;
+        }
         match check(pid) {
             Run::Going => std::thread::sleep(Duration::from_millis(20)),
-            Run::Finished(worked) => break worked,
+            Run::Finished(status) => break status.success(),
             Run::Stopped => break false,
         }
     };
@@ -205,16 +239,40 @@ fn capture(mut cmd: Command) -> Option<Vec<u8>> {
     worked.then_some(bytes)
 }
 
+#[cfg(windows)]
+pub fn stop_all() {
+    windows_http::stop_all();
+}
+
 fn fetch_latest() -> Option<String> {
-    let mut cmd = curl(CHECK_TIMEOUT_SECS);
-    cmd.arg("--head").arg(format!("{RELEASES_URL}/latest"));
-    parse_latest(&String::from_utf8_lossy(&capture(cmd)?))
+    let url = format!("{RELEASES_URL}/latest");
+    #[cfg(windows)]
+    {
+        parse_latest_location(&windows_http::redirect(&url)?)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = curl(CHECK_TIMEOUT_SECS);
+        cmd.arg("--head").arg(url);
+        parse_latest(&String::from_utf8_lossy(&capture(cmd)?))
+    }
 }
 
 fn fetch_text(url: &str) -> Option<String> {
-    let mut cmd = curl(CHECK_TIMEOUT_SECS);
-    cmd.args(["--fail", "--location", url]);
-    Some(String::from_utf8_lossy(&capture(cmd)?).into_owned())
+    fetch_text_until(url, || false)
+}
+
+fn fetch_text_until(url: &str, cancelled: impl Fn() -> bool) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_http::text(url, cancelled)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = curl(CHECK_TIMEOUT_SECS);
+        cmd.args(["--fail", "--location", "--connect-timeout", "8", url]);
+        Some(String::from_utf8_lossy(&capture_until(cmd, cancelled)?).into_owned())
+    }
 }
 
 /// Only asks for the commit when it can make a difference.
@@ -224,20 +282,6 @@ fn outdated(latest: &str) -> bool {
         parse_commit(&text).map(str::to_string)
     });
     is_outdated(latest, CURRENT_VERSION, commit.as_deref(), CURRENT_COMMIT)
-}
-
-fn download_size(url: &str) -> u64 {
-    let mut cmd = curl(CHECK_TIMEOUT_SECS);
-    cmd.args(["--head", "--location", url]);
-    let Some(output) = capture(cmd) else { return 0 };
-    // Each redirect has its own headers; the last answer is the file.
-    String::from_utf8_lossy(&output)
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .filter_map(|(_, value)| value.trim().parse().ok())
-        .next_back()
-        .unwrap_or(0)
 }
 
 fn sha256_file(path: &Path) -> Option<String> {
@@ -279,7 +323,7 @@ pub fn can_update() -> bool {
 }
 
 fn updates_dir() -> PathBuf {
-    crate::history::data_dir().join("updates")
+    crate::history::data_dir().join(format!("updates{}", crate::single_instance::work_tag()))
 }
 
 /// A downloaded, checked update, waiting to be installed.
@@ -294,61 +338,91 @@ enum Msg {
     /// The latest version, and whether this build should update to it.
     Checked(Option<(String, bool)>),
     Notes(String),
-    Progress(u64, u64),
+    Progress(Progress),
+    Preparing,
     Prepared(Prepared),
     Failed(&'static str),
     Cancelled,
 }
 
-fn download(version: &str, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<Prepared, Option<&'static str>> {
-    const NETWORK: &str = "Download failed. Check your network";
+fn download(version: &str, tx: &Sender<Msg>, ctx: &egui::Context, cancel: &AtomicBool) -> Result<Prepared, Option<&'static str>> {
     let name = asset_name(version).ok_or(Some("No update package for this system"))?;
     let base = format!("{RELEASES_URL}/download/v{version}");
     let dir = updates_dir();
-    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|_| Some("Couldn't write the update files"))?;
-    let sums = fetch_text(&format!("{base}/{SUMS_NAME}")).ok_or(Some("Update checksum unavailable"))?;
-    let expected = parse_sum(&sums, &name).ok_or(Some("Update checksum unavailable"))?;
-
-    let url = format!("{base}/{name}");
-    let total = download_size(&url);
+    let partial = dir.join(format!("{name}.part"));
     let file = dir.join(&name);
-    let child = curl(DOWNLOAD_TIMEOUT_SECS)
-        .args(["--fail", "--location", "--output"])
-        .arg(&file)
-        .arg(&url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| Some(NETWORK))?;
-    let pid = track(child);
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            kill(pid);
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(None);
-        }
-        match check(pid) {
-            Run::Finished(true) => break,
-            Run::Finished(false) | Run::Stopped => return Err(Some(NETWORK)),
-            Run::Going => {}
-        }
-        let done = std::fs::metadata(&file).map_or(0, |m| m.len());
-        let _ = tx.send(Msg::Progress(done, total));
-        std::thread::sleep(Duration::from_millis(200));
+    download_verified(
+        &format!("{base}/{name}"), &format!("{base}/{SUMS_NAME}"), &name, &partial, cancel,
+        |p| {
+            let _ = tx.send(Msg::Progress(p));
+            ctx.request_repaint();
+        },
+        || {
+            let _ = tx.send(Msg::Preparing);
+            ctx.request_repaint();
+        },
+    )?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(None);
     }
-    if sha256_file(&file).as_deref() != Some(expected.as_str()) {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(Some("The download failed its check and was deleted"));
-    }
+    std::fs::rename(&partial, &file).map_err(|_| Some("Couldn't write the update files"))?;
     let path = stage(&file, &dir).ok_or(Some("Couldn't prepare the update"))?;
     Ok(Prepared { version: version.to_string(), path })
+}
+
+/// Starts the package immediately while the checksum is fetched. Nothing
+/// reaches the installer until both requests and SHA-256 verification succeed.
+fn download_verified(
+    url: &str, sums_url: &str, name: &str, partial: &Path, cancel: &AtomicBool,
+    progress: impl Fn(Progress), preparing: impl FnOnce(),
+) -> Result<(), Option<&'static str>> {
+    let rejected = AtomicBool::new(false);
+    let stop_checksum = AtomicBool::new(false);
+    let (download, expected) = std::thread::scope(|scope| {
+        let checksum = std::thread::Builder::new().name("update-checksum".into()).spawn_scoped(scope, || {
+            let expected = fetch_text_until(sums_url, || cancel.load(Ordering::Relaxed) || stop_checksum.load(Ordering::Relaxed))
+                .and_then(|text| parse_sum(&text, name));
+            if expected.is_none() && !stop_checksum.load(Ordering::Relaxed) {
+                rejected.store(true, Ordering::Relaxed);
+            }
+            expected
+        }).map_err(|_| Some("Update checksum unavailable"))?;
+        let download = transfer::get(url, partial, || cancel.load(Ordering::Relaxed) || rejected.load(Ordering::Relaxed), progress);
+        if download.is_err() {
+            stop_checksum.store(true, Ordering::Relaxed);
+        } else {
+            preparing();
+        }
+        Ok::<_, Option<&'static str>>((download, checksum.join().ok().flatten()))
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(None);
+    }
+    if rejected.load(Ordering::Relaxed) {
+        return Err(Some("Update checksum unavailable"));
+    }
+    match download {
+        Ok(()) => {}
+        Err(transfer::Error::Cancelled) => return Err(None),
+        Err(transfer::Error::Write) => return Err(Some("Couldn't write the update files")),
+        Err(transfer::Error::Network) => return Err(Some("Download failed. Check your network")),
+    }
+    let expected = expected.ok_or(Some("Update checksum unavailable"))?;
+    if sha256_file(partial).as_deref() != Some(expected.as_str()) {
+        let _ = std::fs::remove_file(partial);
+        return Err(Some("The download failed its check and was deleted"));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn stage(dmg: &Path, dir: &Path) -> Option<PathBuf> {
     let mount = dir.join("mount");
     let staged = dir.join("TinyPlayer.app");
+    if staged.exists() {
+        std::fs::remove_dir_all(&staged).ok()?;
+    }
     let status = Command::new("hdiutil")
         .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
         .arg(&mount)
@@ -432,7 +506,8 @@ enum Phase {
     UpToDate,
     CheckFailed,
     Available(String),
-    Downloading { version: String, done: u64, total: u64 },
+    Downloading { version: String, progress: Progress },
+    Preparing(String),
     Ready(String),
     Failed { version: String, reason: &'static str },
 }
@@ -440,7 +515,8 @@ enum Phase {
 /// What the update dialog shows.
 pub enum Dialog<'a> {
     Available { version: &'a str, notes: &'a str, can_update: bool },
-    Downloading { version: &'a str, done: u64, total: u64 },
+    Downloading { version: &'a str, progress: Progress },
+    Preparing { version: &'a str },
     Ready { version: &'a str },
     Failed { reason: &'static str },
 }
@@ -471,7 +547,7 @@ impl Updater {
     }
 
     pub fn check(&mut self, ctx: &egui::Context) {
-        if matches!(self.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Ready(_)) {
+        if matches!(self.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Preparing(_) | Phase::Ready(_)) {
             return;
         }
         self.phase = Phase::Checking;
@@ -510,13 +586,13 @@ impl Updater {
             Phase::Failed { version, .. } => version.clone(),
             _ => return,
         };
-        self.phase = Phase::Downloading { version: version.clone(), done: 0, total: 0 };
+        self.phase = Phase::Downloading { version: version.clone(), progress: Progress::default() };
         self.cancel = Arc::default();
         let (tx, ctx, cancel) = (self.tx.clone(), ctx.clone(), self.cancel.clone());
         std::thread::Builder::new()
             .name("update-download".into())
             .spawn(move || {
-                let msg = match download(&version, &tx, &cancel) {
+                let msg = match download(&version, &tx, &ctx, &cancel) {
                     Ok(prepared) => Msg::Prepared(prepared),
                     Err(Some(reason)) => Msg::Failed(reason),
                     Err(None) => Msg::Cancelled,
@@ -551,9 +627,15 @@ impl Updater {
                     result = Some(PollResult::CheckFinished(update.then_some(version)));
                 }
                 Msg::Notes(notes) => self.notes = notes,
-                Msg::Progress(done, total) => {
-                    if let Phase::Downloading { done: d, total: t, .. } = &mut self.phase {
-                        (*d, *t) = (done, total);
+                Msg::Progress(progress) => {
+                    if let Phase::Downloading { progress: current, .. } = &mut self.phase {
+                        *current = progress;
+                        ctx.request_repaint();
+                    }
+                }
+                Msg::Preparing => {
+                    if let Phase::Downloading { version, .. } = &self.phase {
+                        self.phase = Phase::Preparing(version.clone());
                         ctx.request_repaint();
                     }
                 }
@@ -564,7 +646,7 @@ impl Updater {
                 }
                 Msg::Failed(reason) => {
                     let version = match &self.phase {
-                        Phase::Downloading { version, .. } => version.clone(),
+                        Phase::Downloading { version, .. } | Phase::Preparing(version) => version.clone(),
                         _ => String::new(),
                     };
                     self.phase = Phase::Failed { version, reason };
@@ -579,7 +661,8 @@ impl Updater {
     pub fn dialog(&self) -> Option<Dialog<'_>> {
         Some(match &self.phase {
             Phase::Available(version) => Dialog::Available { version, notes: &self.notes, can_update: can_update() },
-            Phase::Downloading { version, done, total } => Dialog::Downloading { version, done: *done, total: *total },
+            Phase::Downloading { version, progress } => Dialog::Downloading { version, progress: *progress },
+            Phase::Preparing(version) => Dialog::Preparing { version },
             Phase::Ready(version) => Dialog::Ready { version },
             Phase::Failed { reason, .. } => Dialog::Failed { reason },
             _ => return None,
@@ -599,7 +682,11 @@ impl Updater {
             Phase::UpToDate => tr("You're up to date").to_string(),
             Phase::CheckFailed => tr("Couldn't check. Try again later").to_string(),
             Phase::Available(v) => tf("Version {} is available", &[v]),
-            Phase::Downloading { version, .. } => tf("Downloading {}", &[version]),
+            Phase::Downloading { version, progress } if progress.done == 0 && !progress.retrying => {
+                tf("Downloading {}", &[version])
+            }
+            Phase::Downloading { progress, .. } => progress.description(),
+            Phase::Preparing(_) => tr("Preparing update…").to_string(),
             Phase::Ready(v) => tf("Version {} is ready", &[v]),
             Phase::Failed { reason, .. } => tr(reason).to_string(),
         }
@@ -723,7 +810,7 @@ mod tests {
     fn a_failed_check_can_be_retried_and_a_download_ignores_checks() {
         let ctx = egui::Context::default();
         let mut u = Updater::new();
-        u.phase = Phase::Downloading { version: "1.0".into(), done: 0, total: 0 };
+        u.phase = Phase::Downloading { version: "1.0".into(), progress: Progress::default() };
         u.check(&ctx);
         assert!(matches!(u.phase, Phase::Downloading { .. }));
         u.phase = Phase::Failed { version: "1.0".into(), reason: "x" };
@@ -731,4 +818,24 @@ mod tests {
         u.dismiss();
         assert!(u.dialog().is_none());
     }
+
+    #[test]
+    #[ignore = "downloads a public release over the network"]
+    fn downloads_and_verifies_a_real_release() {
+        let Ok(version) = std::env::var("TP_UPDATE_TEST_RELEASE") else { return };
+        let name = asset_name(&version).expect("platform package");
+        let base = format!("{RELEASES_URL}/download/v{version}");
+        let dir = std::env::temp_dir().join(format!("tinyplayer-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("package.part");
+        let started = std::time::Instant::now();
+        download_verified(
+            &format!("{base}/{name}"), &format!("{base}/{SUMS_NAME}"), &name, &path, &AtomicBool::new(false),
+            |_| {}, || {},
+        ).unwrap();
+        eprintln!("{} bytes verified in {:.2}s", std::fs::metadata(path).unwrap().len(), started.elapsed().as_secs_f64());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }

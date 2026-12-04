@@ -12,7 +12,7 @@
 | 播放内核 | libmpv（运行时用 `libloading` 加载） | 不链接导入库；找不到 libmpv 时显示明确错误 |
 | 存储 | SQLite（`rusqlite`，bundled），WAL 模式 | 播放记录、媒体库、设置共用一个文件 |
 | 其他依赖 | `image`（jpeg 缩略图）、`memmap2`（字体）、`rfd`（文件对话框）、`sha2`（校验）、`souvlaki`（媒体键）、`trash`（废纸篓） | macOS 额外用 `objc2`，Windows 额外用 `windows`、`raw-window-handle` |
-| 网络 | 系统自带 `curl` | 只用于更新，不内置 TLS 栈 |
+| 网络 | macOS 用系统 `curl`，Windows 用 `reqwest` | 只用于更新。Windows 读取系统代理设置 |
 
 ## 2. 总体架构
 
@@ -210,7 +210,7 @@
 
 1. **检查**：请求 `releases/latest`，从重定向的 `Location` 读出版本号（不用 GitHub API，避开每小时 60 次的限额）。版本相同时比较 `COMMIT` 文件与编译时的 `GITHUB_SHA`；本地编译只比版本号。最多每天一次。
 2. **说明**：从对应语言的 `CHANGELOG*.md` 读取该版本的条目（最多 8 行），所以 CHANGELOG 每条都写给用户看。
-3. **下载**：`curl` 下载 `SHA256SUMS` 和安装包到 `data_dir/updates/`，SHA-256 不一致就删除。macOS 挂载 dmg、`ditto` 复制出 .app 并 `codesign --verify`。
+3. **下载**：校验清单与安装包并行获取，支持中断续传。安装包写到数据目录下的更新目录，SHA-256 不一致就删除。macOS 挂载 dmg、`ditto` 复制出 .app 并 `codesign --verify`。
 4. **安装**：写一个小脚本，等当前进程退出后替换。macOS 先把旧 .app 改名，复制失败就还原；Windows 静默运行安装程序。
 5. 便携版、从 dmg 直接运行、AppTranslocation、不可写的位置不支持自更新，只提示。
 
