@@ -238,10 +238,13 @@ impl Library {
         self.db.execute_batch("BEGIN IMMEDIATE").is_ok()
     }
 
-    pub fn commit(&self) {
+    /// Returns false if the commit failed and the writes were rolled back.
+    pub fn commit(&self) -> bool {
         if self.db.execute_batch("COMMIT").is_err() {
             self.rollback();
+            return false;
         }
+        true
     }
 
     pub fn rollback(&self) {
@@ -551,18 +554,32 @@ impl Library {
             .unwrap_or_default()
     }
 
-    pub fn set_probe_result(&self, job: &ProbeJob, info: Option<&crate::probe::Info>) {
+    /// Stores a probe if the row is still the file that was probed. Returns
+    /// thumbnail files nothing uses any more, to delete once this commits:
+    /// the one a changed file replaced, or the new one if the row moved on.
+    pub fn set_probe_result(&self, job: &ProbeJob, info: Option<&crate::probe::Info>) -> Vec<PathBuf> {
+        let mut unused = Vec::new();
         match info {
             Some(i) => {
                 let thumb = i.thumb.as_ref().map(|t| t.to_string_lossy().into_owned());
+                let old: Option<String> = self.db.query_row(
+                    "SELECT thumb FROM videos WHERE id = ?1 AND path = ?2 AND size = ?3 AND mtime = ?4 AND probed = 0 AND missing = 0",
+                    params![job.id, job.path, job.size, job.mtime],
+                    |r| r.get(0),
+                ).optional().ok().flatten().flatten();
                 // Still waiting for a thumbnail that timed out: probed again
                 // on the next scan, keeping what was read meanwhile.
                 let probed = if i.timed_out && thumb.is_none() { 0 } else { 1 };
-                let _ = self.db.execute(
+                let stored = self.db.execute(
                     "UPDATE videos SET duration = ?5, width = ?6, height = ?7, thumb = ?8, probed = ?9
                      WHERE id = ?1 AND path = ?2 AND size = ?3 AND mtime = ?4 AND probed = 0 AND missing = 0",
                     params![job.id, job.path, job.size, job.mtime, i.duration, i.width, i.height, thumb, probed],
-                );
+                ).is_ok_and(|n| n > 0);
+                let candidate = if stored { old.filter(|old| Some(old) != thumb.as_ref()) } else { thumb };
+                if let Some(path) = candidate
+                    && self.thumb_unused(&path) {
+                        unused.push(PathBuf::from(path));
+                    }
             }
             None => {
                 let _ = self.db.execute(
@@ -571,6 +588,13 @@ impl Library {
                 );
             }
         }
+        unused
+    }
+
+    /// No row shows this file, and it is one of ours.
+    fn thumb_unused(&self, path: &str) -> bool {
+        Path::new(path).parent() == Some(Self::thumbs_dir().as_path())
+            && self.db.query_row("SELECT 1 FROM videos WHERE thumb = ?1", [path], |_| Ok(())).optional().is_ok_and(|r| r.is_none())
     }
 
     pub fn remove_video(&self, id: i64) {
@@ -955,6 +979,29 @@ mod tests {
         assert_eq!(lib.folders().len(), 1);
         assert!(lib.clear());
         assert!(lib.folders().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaced_and_rejected_thumbnails_are_handed_back_for_deletion() {
+        let (lib, dir) = temp_lib("thumbs");
+        let media = dir.join("media");
+        let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+        let file = media.join("clip.mp4");
+        let thumb = |name: &str| crate::probe::Info { thumb: Some(Library::thumbs_dir().join(name)), ..Default::default() };
+        lib.upsert_file(folder, &file, 1, 1).unwrap();
+        let first = lib.pending_probe().remove(0);
+        assert!(lib.set_probe_result(&first, Some(&thumb("a.jpg"))).is_empty());
+
+        lib.upsert_file(folder, &file, 2, 2).unwrap();
+        let second = lib.pending_probe().remove(0);
+        assert_eq!(lib.set_probe_result(&second, Some(&thumb("b.jpg"))), [Library::thumbs_dir().join("a.jpg")]);
+        // A late result for the old revision: its new file is the unused one.
+        assert_eq!(lib.set_probe_result(&first, Some(&thumb("c.jpg"))), [Library::thumbs_dir().join("c.jpg")]);
+        // Only files in the thumbnail folder are ever offered.
+        let outside = crate::probe::Info { thumb: Some(dir.join("elsewhere.jpg")), ..Default::default() };
+        assert!(lib.set_probe_result(&first, Some(&outside)).is_empty());
+        assert_eq!(lib.videos()[0].thumb.as_deref(), Some(Library::thumbs_dir().join("b.jpg").to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

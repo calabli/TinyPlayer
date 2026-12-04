@@ -68,6 +68,7 @@
 | `app/lock.rs` | 打开文件/文件夹、进入媒体库、媒体库密码对话框 |
 | `app/update_dialog.rs` | 启动时的自动检查更新和更新对话框 |
 | `app/events.rs` | 播放器事件和后台消息：文件打开时的重置与续播、访达或后续启动交来的文件、睡眠定时 |
+| `app/playlist_metadata.rs` | 播放列表的时长和排序依据：在后台线程读取文件大小和时长，读取期间可以继续播放 |
 | `player.rs` | 播放状态和命令：mpv 选项、属性监听、设置应用（硬解、增强、插帧、音频滤镜、全景时的快速模式、翻转） |
 | `mpv.rs` | libmpv 的最小 FFI：运行时加载、命令/属性/事件、唤醒回调；OpenGL 渲染上下文 |
 | `video.rs` | 离屏 FBO 目标；VR 全景时多一遍着色器投影 |
@@ -76,6 +77,7 @@
 | `session.rs` | 当前文件的会话规则：何时保存进度、何时计一次播放、是否续播 |
 | `watch_time.rs` | 观看统计的计时：各播放器（主窗口和多屏画面）上报是否在播，有任何一个在播就计时，同时播放只算一份；跨整点、跨午夜的一段按小时拆开；每 30 秒写一批 |
 | `history.rs` | SQLite：播放记录、播放事件、书签、设置、设备音量；`data_dir()` |
+| `history/settings_codec.rs` | 设置与键值对之间的读写格式 |
 | `playlist.rs` | 播放队列：同目录扫描、自然排序、循环与随机 |
 | `marks.rs` | 章节与书签的跳转规则 |
 | `ab_loop.rs` | A-B 循环取点 |
@@ -86,7 +88,8 @@
 | `hover_thumbs.rs` | 进度条悬停预览：无窗口 mpv 取关键帧，只处理最新请求，LRU 缓存 |
 | `probe.rs` | 无窗口 mpv（`vo=image`）读取时长、分辨率并截缩略图 |
 | `scanner.rs` | 媒体库后台扫描与缩略图生成（最多 3 个探测进程） |
-| `library.rs` | 媒体库存储：文件夹、视频、标签、收藏夹、集合 |
+| `library.rs` | 媒体库存储：文件夹、视频、标签、收藏夹、集合；把完成的移动写入媒体库 |
+| `library/move_journal.rs` | 退出时来不及写入媒体库的移动记录：存进单独的 `pending-moves.db`，下次扫描前按顺序补写；文件损坏时挪开，不影响扫描 |
 | `library_ui.rs` | 媒体库首页：`LibraryView` 的字段、数据加载与缓存、整页布局；公共的 `elide` 文本截断、在访达/资源管理器中显示。各部分拆在 `library_ui/` 下 |
 | `library_ui/top_bar.rs` | 顶栏（搜索、模式切换、按钮）和扫描状态行 |
 | `library_ui/nav.rs` | 左侧导航：视图、收藏夹、标签、文件夹 |
@@ -171,6 +174,8 @@
 ## 7. 数据存储
 
 一个 SQLite 文件 `tinyplayer.db`，`history.rs` 和 `library.rs` 各开一个连接，均为 WAL 模式、`synchronous = NORMAL`、3 秒 busy timeout（多开窗口共享同一文件）。
+
+另有一个 `pending-moves.db`，只在退出时还有移动没能写进 `tinyplayer.db`（数据库正忙）时出现，下次扫描前补写（见 `library/move_journal.rs`）。缩略图在 `thumbs/` 下，文件名带视频文件的大小、修改时间和路径的哈希，文件改动后旧缩略图会在新的写入后删除。
 
 | 表 | 内容 |
 |---|---|

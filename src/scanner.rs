@@ -247,10 +247,16 @@ fn save_probes(lib: &Library, results: &mut Vec<(ProbeJob, Option<Info>)>) {
     if results.is_empty() || !lib.begin() {
         return;
     }
+    let mut unused = Vec::new();
     for (job, info) in results.drain(..) {
-        lib.set_probe_result(&job, info.as_ref());
+        unused.extend(lib.set_probe_result(&job, info.as_ref()));
     }
-    lib.commit();
+    // Rolled back, the rows still show the old files.
+    if lib.commit() {
+        for path in unused {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool) -> rusqlite::Result<bool> {
