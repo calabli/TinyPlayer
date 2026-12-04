@@ -97,9 +97,10 @@ pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     }
     let err = io::Error::last_os_error();
     // exFAT, FAT and some network shares don't offer the exclusive flag
-    // (ENOTSUP on macOS, EINVAL on Linux). Those get a check, then a plain
+    // (ENOTSUP on macOS, EINVAL on Linux), and old Linux kernels or seccomp
+    // sandboxes lack renameat2 (ENOSYS). Those get a check, then a plain
     // rename: a name taken in between is the only gap, as before 0.1.39.
-    if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+    if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)) {
         if to.symlink_metadata().is_ok() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }

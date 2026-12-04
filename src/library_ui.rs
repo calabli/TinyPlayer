@@ -225,11 +225,12 @@ impl LibraryView {
     /// Forgets every folder, video, tag, collection and set. Files stay.
     /// Returns false, with everything kept, if the database couldn't be cleared.
     pub fn clear(&mut self) -> bool {
-        self.manager.shut_down(self.lib.as_ref());
+        // Cleared first: a busy database must not cost a move in progress.
         if let Some(lib) = &self.lib
             && !lib.clear() {
                 return false;
             }
+        self.manager.shut_down(self.lib.as_ref());
         let _ = std::fs::remove_dir_all(Library::thumbs_dir());
         self.manager = Manager::new();
         self.mode = Mode::Grid;
