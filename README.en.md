@@ -1,6 +1,6 @@
 # TinyPlayer
 
-English | [简体中文](README.md)
+English | [简体中文](README.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Español](README.es.md) | [Deutsch](README.de.md) | [Français](README.fr.md)
 
 A local video player for Windows and macOS, built with Rust, egui (OpenGL) and libmpv. It aims to be fast, stable and light.
 

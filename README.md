@@ -1,6 +1,6 @@
 # TinyPlayer
 
-[English](README.en.md) | 简体中文
+[English](README.en.md) | 简体中文 | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Español](README.es.md) | [Deutsch](README.de.md) | [Français](README.fr.md)
 
 跨平台（Windows / macOS）本地视频播放器和个人媒体库。Rust + egui（OpenGL）+ libmpv，目标是快、稳、占用小。
 
