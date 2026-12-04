@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.42
+
+- Fixed moving or renaming videos on exFAT and FAT external drives on macOS
+- When a busy database keeps the library from being cleared, you're asked to try again. "Forgot password" removes the password only once the library is actually cleared, and thumbnails are kept
+- A damaged move record left from the last exit no longer stops library scans
+
 ## 0.1.41
 
 - The playlist shows each item's duration and can sort by name, file size or duration in either direction. Playback continues while sizes and durations load
