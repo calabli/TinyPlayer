@@ -86,7 +86,7 @@ impl App {
         let mut clicks = BarClicks::default();
         let line_y = bar.top() - 10.0;
         let cur = self.seek_preview.map_or(s.position, |f| f * s.duration);
-        self.draw_seek_bar(ui, &painter, chrome, line_y, cur, &s, alpha, &mut clicks);
+        self.draw_seek_bar(ui, &painter, chrome, line_y, cur, &s, alpha);
         let pill = self.draw_bar_left(ui, &painter, bar, cur, &s, alpha, &mut clicks);
         self.draw_transport(ui, &painter, bar, &s, alpha, &mut clicks);
         self.draw_bar_right(ui, &painter, bar, alpha, &mut clicks);
@@ -121,7 +121,7 @@ impl App {
     /// The full-width seek bar: buffered range, A-B loop, chapters, bookmarks,
     /// and the time and thumbnail where the pointer is.
     #[allow(clippy::too_many_arguments)]
-    fn draw_seek_bar(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, chrome: Rect, line_y: f32, cur: f64, s: &crate::player::State, alpha: f32, clicks: &mut BarClicks) {
+    fn draw_seek_bar(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, chrome: Rect, line_y: f32, cur: f64, s: &crate::player::State, alpha: f32) {
         let Some(player) = &self.player else { return };
         let ctx = ui.ctx().clone();
         let a = |c: Color32| c.gamma_multiply(alpha);
@@ -197,7 +197,6 @@ impl App {
             if tresp.drag_stopped() || tresp.clicked() {
                 self.seek_preview = None;
                 player.seek_to(f * s.duration, true);
-                clicks.osd = Some(format!("SEEK  {}", fmt_time(f * s.duration)));
             }
         }
     }
