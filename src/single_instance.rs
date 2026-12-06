@@ -127,35 +127,91 @@ pub fn open_new_window(files: &[String]) {
 pub fn serve(listener: TcpListener, tx: Sender<Vec<String>>, wake: impl Fn() + Send + 'static) {
     std::thread::Builder::new()
         .name("single-instance".into())
-        .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut s = stream;
-                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                // Read until the sender pauses (it doesn't close before our ack).
-                loop {
-                    match s.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            if buf.len() > 1 << 20 {
-                                break;
-                            }
-                            let _ = s.set_read_timeout(Some(Duration::from_millis(150)));
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf);
-                let Some(body) = text.strip_prefix(MAGIC) else { continue };
-                let files: Vec<String> = body.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
-                let _ = s.write_all(b"OK");
-                if tx.send(files).is_err() {
-                    return;
-                }
-                wake();
+        .spawn(move || accept(&listener, &tx, &wake))
+        .ok();
+}
+
+/// For a window that doesn't hold the port: takes it over once it's free, so
+/// launches still reach a running window after the first one has closed.
+/// Without this, nobody listens then, and with "several windows" off a
+/// double-clicked file would start a window of its own anyway.
+pub fn serve_when_free(tx: Sender<Vec<String>>, wake: impl Fn() + Send + 'static) {
+    take_over(addr(), TAKE_OVER_EVERY, tx, wake);
+}
+
+const TAKE_OVER_EVERY: Duration = Duration::from_secs(2);
+
+fn take_over(at: SocketAddrV4, every: Duration, tx: Sender<Vec<String>>, wake: impl Fn() + Send + 'static) {
+    std::thread::Builder::new()
+        .name("single-instance".into())
+        .spawn(move || loop {
+            if let Ok(listener) = TcpListener::bind(at) {
+                accept(&listener, &tx, &wake);
+                return;
             }
+            std::thread::sleep(every);
         })
         .ok();
+}
+
+/// Returns when the window's receiver is gone.
+fn accept(listener: &TcpListener, tx: &Sender<Vec<String>>, wake: &dyn Fn()) {
+    for stream in listener.incoming().flatten() {
+        let mut s = stream;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        // Read until the sender pauses (it doesn't close before our ack).
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > 1 << 20 {
+                        break;
+                    }
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(150)));
+                }
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let Some(body) = text.strip_prefix(MAGIC) else { continue };
+        let files: Vec<String> = body.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+        let _ = s.write_all(b"OK");
+        if tx.send(files).is_err() {
+            return;
+        }
+        wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_takes_the_port_over_once_the_first_one_lets_go() {
+        let first = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(at) = first.local_addr().unwrap() else { unreachable!() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        take_over(at, Duration::from_millis(20), tx, || {});
+        std::thread::sleep(Duration::from_millis(60));
+        // The first window closes; a later launch then reaches this one.
+        drop(first);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut s = loop {
+            if let Ok(s) = TcpStream::connect(at) {
+                break s;
+            }
+            assert!(std::time::Instant::now() < deadline, "nobody took the port over");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        s.write_all(format!("{MAGIC}/videos/a.mp4\n").as_bytes()).unwrap();
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut ack = [0u8; 2];
+        s.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"OK");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), ["/videos/a.mp4"]);
+    }
 }

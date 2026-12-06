@@ -182,13 +182,18 @@ impl App {
             Err(e) => (None, Some(e)),
         };
         crate::mac_open::set_wake(cc.egui_ctx.clone());
-        // Files handed over by later launches (single instance).
-        let instance_rx = listener.map(|l| {
+        // Files handed over by later launches (single instance). A window
+        // without the port takes it over when the one holding it closes.
+        let instance_rx = {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
-            crate::single_instance::serve(l, tx, move || ctx.request_repaint());
-            rx
-        });
+            let wake = move || ctx.request_repaint();
+            match listener {
+                Some(l) => crate::single_instance::serve(l, tx, wake),
+                None => crate::single_instance::serve_when_free(tx, wake),
+            }
+            Some(rx)
+        };
         let tracker = Tracker::new();
         let device_volumes = DeviceVolumes::new(tracker.store.as_ref().map(|s| s.device_volumes()).unwrap_or_default());
         let library_lock = tracker.store.as_ref().and_then(|s| s.get_value(library_lock::SETTING)).filter(|v| !v.is_empty());

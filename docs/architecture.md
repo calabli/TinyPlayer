@@ -122,7 +122,7 @@
 | `settings_panel.rs` | 设置窗口 |
 | `stats_page.rs` | 设置里的统计页：范围切换、自定义日历、柱状图按天 / 周 / 月合并、按小时或按天的格子；数据每 5 秒重读一次 |
 | `civil.rs` | 不带时区的日期运算（星期、月份、加减天数）。今天的本地日期由 SQLite 给出 |
-| `single_instance.rs` | 单实例与多开窗口 |
+| `single_instance.rs` | 单实例与多开窗口；第一个窗口关闭后，其他窗口每 2 秒尝试接管端口 |
 | `media_keys.rs` | 系统媒体控制（souvlaki） |
 | `keep_awake.rs` | 播放时阻止休眠（Windows `SetThreadExecutionState`，macOS IOPMAssertion） |
 | `mac_open.rs` | macOS 打开文件的 Apple Event；系统标题栏的深色外观与播放时的淡入淡出（淡出后隐藏按钮，避免误点） |
