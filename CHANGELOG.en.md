@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.47
+
+- The player's top bar has a Several windows switch next to Multi-view, so it no longer takes a trip to Settings
+
 ## 0.1.46
 
 - Windows in-app updates now download through `reqwest` and use system proxy settings
