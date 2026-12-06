@@ -60,4 +60,5 @@ persisted! {
     audio_norm: flag, eq: gains,
     theme: text, language: text, auto_update: flag, auto_download: flag,
     frameless: flag, device_volume: flag, multi_window: flag, remember_window: flag,
+    trash_days: number,
 }

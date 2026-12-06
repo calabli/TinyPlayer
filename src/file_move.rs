@@ -54,7 +54,7 @@ pub enum Msg {
 
 /// Try the requested filename, then numbered alternatives. The OS reserves
 /// each candidate atomically by refusing a rename over an existing entry.
-fn rename_into(from: &Path, dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+pub(crate) fn rename_into(from: &Path, dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
     let path = Path::new(name);
     let stem = path.file_stem().unwrap_or(name);
     for n in 1.. {

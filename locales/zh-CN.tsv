@@ -571,3 +571,37 @@ Duration (longest first)	时长降序
 Play next	下次播放
 Cancel play next	取消插播
 Right-click to queue next · Drag to reorder	右键插播 · 拖动排序
+Time left	剩余
+Just now	刚刚
+{} min ago	{} 分钟前
+{} h ago	{} 小时前
+Yesterday	昨天
+{} days ago	{} 天前
+Restored {}, {} couldn't be restored	已还原 {} 个，{} 个无法还原
+Restored {} to where they were	已将 {} 个还原到原位置
+Deleted {}, {} couldn't be deleted (is the disk connected?)	已删除 {} 个，{} 个无法删除（磁盘是否已连接？）
+Deleted {} for good	已彻底删除 {} 个
+The library couldn't be opened.	无法打开媒体库。
+Recycle bin	回收站
+Empty recycle bin	清空回收站
+Restore all	全部还原
+Date deleted	删除时间
+Search names or folders	搜索名称或文件夹
+Empty after	自动清空
+Never	从不
+Space comes back once a video is emptied	清空后才会释放磁盘空间
+The recycle bin is empty	回收站是空的
+Videos deleted in the player wait here first	在播放器里删除的视频会先放在这里
+Video · original folder	视频 · 原文件夹
+Deleted	删除于
+{} · folder is gone, restoring makes it again	{} · 文件夹已不存在，还原时会重新创建
+Delete permanently	彻底删除
+Restore	还原
+Deselect	取消选择
+Empty the recycle bin ({} videos)?	清空回收站（{} 个视频）？
+Delete {} videos for good?	彻底删除 {} 个视频？
+{} in all. The files are deleted from the disk, with their tags and favorites. This can't be undone.	共 {}。文件会从磁盘删除，标签和收藏也会一并删除，且无法撤销。
+Couldn't move it to the recycle bin: {}	无法移到回收站：{}
+Couldn't restore it: {}	无法还原：{}
+Moved to the recycle bin	已移到回收站
+Move to the recycle bin ({})	移到回收站（{}）

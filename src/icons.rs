@@ -24,6 +24,7 @@ pub enum Icon {
     Folder,
     PictureInPicture,
     Chart,
+    Trash,
 }
 
 /// Draws `icon` centered at `c`, fitting in a `s`×`s` box.
@@ -185,6 +186,21 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
             p.line_segment([pos2(r.left(), r.top()), pos2(r.left(), r.top() - h * 0.2)], stroke);
             p.line_segment([pos2(r.left(), r.top() - h * 0.2), pos2(r.left() + h * 0.6, r.top() - h * 0.2)], stroke);
             p.line_segment([pos2(r.left() + h * 0.6, r.top() - h * 0.2), pos2(r.left() + h * 0.8, r.top())], stroke);
+        }
+        Icon::Trash => {
+            // Lid with a handle, and a can that narrows to the bottom.
+            let top = c.y - h * 0.62;
+            p.line_segment([pos2(c.x - h * 0.85, top), pos2(c.x + h * 0.85, top)], stroke);
+            p.line_segment([pos2(c.x - h * 0.3, top), pos2(c.x - h * 0.3, top - h * 0.28)], stroke);
+            p.line_segment([pos2(c.x - h * 0.3, top - h * 0.28), pos2(c.x + h * 0.3, top - h * 0.28)], stroke);
+            p.line_segment([pos2(c.x + h * 0.3, top - h * 0.28), pos2(c.x + h * 0.3, top)], stroke);
+            let bottom = c.y + h * 0.9;
+            p.line_segment([pos2(c.x - h * 0.62, top), pos2(c.x - h * 0.48, bottom)], stroke);
+            p.line_segment([pos2(c.x - h * 0.48, bottom), pos2(c.x + h * 0.48, bottom)], stroke);
+            p.line_segment([pos2(c.x + h * 0.48, bottom), pos2(c.x + h * 0.62, top)], stroke);
+            for dx in [-0.2, 0.2] {
+                p.line_segment([pos2(c.x + h * dx, top + h * 0.35), pos2(c.x + h * dx, bottom - h * 0.3)], stroke);
+            }
         }
         Icon::Stop => {
             let r = eframe::egui::Rect::from_center_size(c, vec2(h * 1.1, h * 1.1));

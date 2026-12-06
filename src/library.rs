@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::history::now_secs;
 
 pub(crate) mod move_journal;
+pub(crate) mod trash;
 
 #[derive(Clone, Debug)]
 pub struct Folder {
@@ -216,6 +217,7 @@ impl Library {
                  path TEXT NOT NULL, started_at INTEGER NOT NULL, watched_secs REAL NOT NULL DEFAULT 0);",
         )?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(trash::SCHEMA)?;
         // Before 0.1.21 the first collection was stored under its Chinese
         // name; it's keyed by its English name now, and translated when shown.
         let _ = db.execute("UPDATE collections SET name = 'Favorites' WHERE name = ?1", ["\u{9ED8}\u{8BA4}\u{6536}\u{85CF}"]);
@@ -444,7 +446,7 @@ impl Library {
     pub fn folders(&self) -> Vec<Folder> {
         let Ok(mut stmt) = self.db.prepare(
             "SELECT f.id, f.path, (SELECT COUNT(*) FROM videos v WHERE v.folder_id = f.id AND v.missing = 0),
-                    (SELECT COUNT(*) FROM videos v WHERE v.folder_id = f.id AND v.missing != 0)
+                    (SELECT COUNT(*) FROM videos v WHERE v.folder_id = f.id AND v.missing = 1)
              FROM folders f ORDER BY f.path",
         ) else {
             return Vec::new();

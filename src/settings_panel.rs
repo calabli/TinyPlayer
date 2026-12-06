@@ -15,6 +15,7 @@ pub struct PanelState {
     confirm_stats_until: f64,
     page: Page,
     stats: crate::stats_page::StatsState,
+    bin: crate::recycle_page::BinState,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -26,6 +27,7 @@ enum Page {
     Subtitles,
     Interface,
     Library,
+    RecycleBin,
     History,
     Stats,
     Shortcuts,
@@ -42,6 +44,8 @@ pub struct Actions {
     pub forget_device: Option<String>,
     pub toggle_lock: bool,
     pub clear_library: bool,
+    /// Videos came back from or left the recycle bin.
+    pub library_changed: bool,
 }
 
 const W: f32 = 660.0;
@@ -62,6 +66,7 @@ pub fn show(
     update_status: &str,
     devices: &[DeviceRow],
     locked: bool,
+    library: Option<&crate::library::Library>,
 ) -> Actions {
     let mut out = Actions::default();
     let p = ui.painter().clone();
@@ -97,6 +102,12 @@ pub fn show(
         crate::stats_page::show(ui, &p, panel, nav.right(), &mut st.stats, store, now);
         return out;
     }
+    if st.page == Page::RecycleBin {
+        let bin = crate::recycle_page::show(ui, &p, panel, nav.right(), &mut st.bin, library, settings, now);
+        out.settings_changed |= bin.settings_changed;
+        out.library_changed |= bin.library_changed;
+        return out;
+    }
     if st.page == Page::Audio {
         audio_page(ui, &p, panel, nav.right(), settings, devices, &mut out);
         return out;
@@ -105,7 +116,7 @@ pub fn show(
     let body = Rect::from_min_max(pos2(nav.right(), panel.top() + 44.0), pos2(panel.right(), panel.bottom() - 8.0));
     let content_h = match st.page {
         Page::Playback => ROW_H * 3.0 + 16.0,
-        Page::Audio | Page::Stats => 0.0,
+        Page::Audio | Page::Stats | Page::RecycleBin => 0.0,
         Page::Video | Page::Library => ROW_H * 2.0 + 16.0,
         Page::Subtitles => ROW_H * 4.0 + 16.0,
         Page::Interface => ROW_H * 7.0 + 16.0,
@@ -146,7 +157,7 @@ pub fn show(
                     Page::Library => library_page(ui, &mut rows, locked, &mut out),
                     Page::Shortcuts => shortcuts_page(&rows),
                     Page::History => history_page(ui, &mut rows, st, settings, incognito, stats, now, &mut out),
-                    Page::Audio | Page::Stats => {}
+                    Page::Audio | Page::Stats | Page::RecycleBin => {}
                 }
             });
     });
@@ -182,6 +193,7 @@ let pages = [
     (Page::Subtitles, tr("Subtitles"), Color32::from_rgb(0xFF, 0x9F, 0x0A), Icon::List),
     (Page::Interface, tr("Interface"), Color32::from_rgb(0x64, 0xD2, 0xFF), Icon::Settings),
     (Page::Library, tr("Library"), Color32::from_rgb(0xBF, 0x5A, 0xF2), Icon::Folder),
+    (Page::RecycleBin, tr("Recycle bin"), Color32::from_rgb(0x8E, 0x8E, 0x93), Icon::Trash),
     (Page::History, tr("History"), Color32::from_rgb(0x30, 0xD1, 0x58), Icon::Repeat),
     (Page::Stats, tr("Statistics"), Color32::from_rgb(0xFF, 0x64, 0x82), Icon::Chart),
     (Page::Shortcuts, tr("Shortcuts"), Color32::from_rgb(0x8E, 0x8E, 0x93), Icon::StarFilled),

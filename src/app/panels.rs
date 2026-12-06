@@ -94,7 +94,11 @@ impl App {
             &update_status,
             &devices,
             self.lock.password.is_some(),
+            self.library.lib(),
         );
+        if act.library_changed {
+            self.library.mark_dirty();
+        }
         self.set_incognito(incognito);
         if act.toggle_lock {
             self.lock.dialog = Some(if self.lock.password.is_some() {

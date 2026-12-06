@@ -46,6 +46,7 @@ mod chrome;
 mod sidebar;
 mod playlist_metadata;
 mod multi;
+mod recycle;
 mod panels;
 mod events;
 use lock::*;
@@ -135,6 +136,9 @@ pub struct App {
     scanner: Scanner,
     /// Whether the playing file is favorited; None if it isn't in the library.
     current_fav: Option<bool>,
+    /// Size of the playing file, for the top bar; None for a stream.
+    current_size: Option<u64>,
+    bin: recycle::Bin,
     /// Results of background folder scans: (playlist generation, playing file name, files).
     fill_tx: std::sync::mpsc::Sender<(u64, String, Vec<String>)>,
     fill_rx: std::sync::mpsc::Receiver<(u64, String, Vec<String>)>,
@@ -204,6 +208,7 @@ impl App {
         // A further window would delete an update the first one has downloaded.
         if !crate::single_instance::is_extra() {
             update::clean_up();
+            crate::library::trash::purge_expired_in_background(tracker.settings.trash_days);
         }
         let (fill_tx, fill_rx) = std::sync::mpsc::channel();
         // Pick up new/changed files in watched folders on every start. Nothing
@@ -246,6 +251,8 @@ impl App {
             library: LibraryView::new(),
             scanner,
             current_fav: None,
+            current_size: None,
+            bin: recycle::Bin::default(),
             fill_tx,
             fill_rx,
             quick: QuickPanel::default(),
@@ -633,6 +640,7 @@ impl eframe::App for App {
             painter.text(full.center(), Align2::CENTER_CENTER, tr("Drop to play"), FontId::proportional(16.0), TEXT);
         }
 
+        self.draw_bin_undo(&ctx, full);
         self.draw_overlays(ui, full);
     }
 
@@ -640,6 +648,7 @@ impl eframe::App for App {
     /// and play counts stay accurate during background playback.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.library.poll_background(ctx);
+        self.poll_bin(ctx);
         if self.side.metadata.poll(ctx, &mut self.playlist) {
             self.side.scroll_to_current = true;
         }

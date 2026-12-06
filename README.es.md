@@ -14,7 +14,7 @@ Por ahora la interfaz solo está en chino simplificado e inglés.
 - **Ventana**: pantalla completa, reproducción sin bordes, imagen en imagen, siempre encima, recuerda la disposición de la ventana, varias ventanas
 - **Multivista**: hasta 4 vídeos a la vez en una ventana, con una disposición que se divide libremente; se pueden enlazar o escuchar solo el seleccionado
 - **Panorama VR**: vídeos de 180° / 360° en una pantalla normal
-- **Biblioteca**: escaneo de carpetas y miniaturas, etiquetas, favoritos, colecciones, más reproducidos, búsqueda, cambio de nombre, mover entre discos, detección de posibles duplicados, contraseña de la biblioteca
+- **Biblioteca**: escaneo de carpetas y miniaturas, etiquetas, favoritos, colecciones, más reproducidos, búsqueda, cambio de nombre, mover entre discos, detección de posibles duplicados, contraseña de la biblioteca, papelera de reciclaje (borrar se puede deshacer; restaurar o vaciar con un clic)
 - **Estadísticas de visualización**: cuánto ves cada día y a qué horas sueles ver; solo se guarda la duración y la hora, nunca qué viste
 - **Otros**: instancia única, asociación de archivos (instalador de Windows), teclas multimedia del sistema, evita la suspensión durante la reproducción, actualizaciones dentro de la app, modo privado, tema oscuro/claro
 

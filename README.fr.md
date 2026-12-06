@@ -14,7 +14,7 @@ Pour l’instant, l’interface n’existe qu’en chinois simplifié et en angl
 - **Fenêtre** : plein écran, lecture sans bordure, image dans l’image, toujours au premier plan, disposition de la fenêtre mémorisée, plusieurs fenêtres
 - **Multivue** : jusqu’à 4 vidéos à la fois dans une fenêtre, avec une disposition librement découpable ; lecture synchronisée ou son de la seule vidéo sélectionnée
 - **Panorama VR** : regarder des vidéos à 180° / 360° sur un écran ordinaire
-- **Médiathèque** : analyse des dossiers et miniatures, étiquettes, favoris, collections, les plus lues, recherche, renommage, déplacement entre disques, détection des doublons possibles, mot de passe de la médiathèque
+- **Médiathèque** : analyse des dossiers et miniatures, étiquettes, favoris, collections, les plus lues, recherche, renommage, déplacement entre disques, détection des doublons possibles, mot de passe de la médiathèque, corbeille (suppression annulable, restauration ou vidage en un clic)
 - **Statistiques de visionnage** : combien de temps vous regardez chaque jour et à quelles heures ; seuls la durée et l’heure sont enregistrées, jamais ce que vous avez regardé
 - **Divers** : instance unique, associations de fichiers (installateur Windows), touches multimédias du système, empêche la mise en veille pendant la lecture, mises à jour intégrées, mode privé, thème sombre/clair
 

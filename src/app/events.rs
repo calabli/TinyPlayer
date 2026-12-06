@@ -10,6 +10,9 @@ impl App {
         let Some(player) = &mut self.player else { return };
         self.resume_prompt = None;
         self.current_fav = self.library.is_favorite_path(&player.state.path);
+        self.current_size = crate::library_ui::is_local_file(&player.state.path)
+            .then(|| std::fs::metadata(&player.state.path).ok().map(|m| m.len()))
+            .flatten();
         self.ab = AbLoop::default();
         player.set_ab_loop(self.ab);
         self.view = View::default();

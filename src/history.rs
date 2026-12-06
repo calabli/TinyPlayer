@@ -99,6 +99,9 @@ pub struct Settings {
     pub multi_window: bool,
     /// Reopen the window where and as large as it was when TinyPlayer closed.
     pub remember_window: bool,
+    // Library
+    /// Days a deleted video stays in the recycle bin; 0 keeps it until emptied.
+    pub trash_days: u32,
 }
 
 impl Default for Settings {
@@ -137,6 +140,7 @@ impl Default for Settings {
             device_volume: true,
             multi_window: false,
             remember_window: true,
+            trash_days: 30,
         }
     }
 }
@@ -603,6 +607,7 @@ mod tests {
             device_volume: false,
             multi_window: true,
             remember_window: false,
+            trash_days: 7,
         };
         s.save_settings(&custom, BUSY_TIMEOUT);
         assert_eq!(s.load_settings(), custom);

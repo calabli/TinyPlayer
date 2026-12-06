@@ -68,6 +68,7 @@
 | `app/lock.rs` | 打开文件/文件夹、进入媒体库、媒体库密码对话框 |
 | `app/update_dialog.rs` | 启动时的自动检查更新和更新对话框 |
 | `app/events.rs` | 播放器事件和后台消息：文件打开时的重置与续播、访达或后续启动交来的文件、睡眠定时 |
+| `app/recycle.rs` | 把正在播放的视频移到回收站：先播下一个，再在后台线程移动（Windows 上等播放器放开文件，最多重试 3 秒），以及 5 秒的「撤销」提示 |
 | `app/playlist_metadata.rs` | 播放列表的时长和排序依据：在后台线程读取文件大小和时长，读取期间可以继续播放 |
 | `player.rs` | 播放状态和命令：mpv 选项、属性监听、设置应用（硬解、增强、插帧、音频滤镜、全景时的快速模式、翻转） |
 | `mpv.rs` | libmpv 的最小 FFI：运行时加载、命令/属性/事件、唤醒回调；OpenGL 渲染上下文 |
@@ -89,6 +90,7 @@
 | `probe.rs` | 无窗口 mpv（`vo=image`）读取时长、分辨率并截缩略图 |
 | `scanner.rs` | 媒体库后台扫描与缩略图生成（最多 3 个探测进程） |
 | `library.rs` | 媒体库存储：文件夹、视频、标签、收藏夹、集合；把完成的移动写入媒体库 |
+| `library/trash.rs` | 回收站：同盘改名移入回收站文件夹、`trash` 表、还原（原文件夹不在时重建，重名加编号）、彻底删除（连同标签、收藏、缩略图）、启动后后台清掉过期的 |
 | `library/move_journal.rs` | 退出时来不及写入媒体库的移动记录：存进单独的 `pending-moves.db`，下次扫描前按顺序补写；文件损坏时挪开，不影响扫描 |
 | `library_ui.rs` | 媒体库首页：`LibraryView` 的字段、数据加载与缓存、整页布局；公共的 `elide` 文本截断、在访达/资源管理器中显示。各部分拆在 `library_ui/` 下 |
 | `library_ui/top_bar.rs` | 顶栏（搜索、模式切换、按钮）和扫描状态行 |
@@ -120,6 +122,7 @@
 | `float_window.rs` | 无边框/画中画窗口的拖动缩放、最小化、跟随桌面空间（macOS 用原生 API） |
 | `quick_panel.rs` | 播放时的快捷设置面板 |
 | `settings_panel.rs` | 设置窗口 |
+| `recycle_page.rs` | 设置里的回收站页：搜索、排序、单选 / Shift 连选 / Ctrl⌘ 多选、批量还原和彻底删除、确认对话框、自动清空天数；每 3 秒重读一次 |
 | `stats_page.rs` | 设置里的统计页：范围切换、自定义日历、柱状图按天 / 周 / 月合并、按小时或按天的格子；数据每 5 秒重读一次 |
 | `civil.rs` | 不带时区的日期运算（星期、月份、加减天数）。今天的本地日期由 SQLite 给出 |
 | `single_instance.rs` | 单实例与多开窗口；第一个窗口关闭后，其他窗口每 2 秒尝试接管端口 |
@@ -190,6 +193,7 @@
 | `collections`、`collection_items` | 收藏夹 |
 | `folder_sets`、`folder_set_items` | 管理页的文件夹集合 |
 | `dup_ignored` | 标记为“不是重复”的组 |
+| `trash` | 回收站里的视频：原路径、回收站里的路径、大小、时长、缩略图、删除时间。视频行保留（`missing = 2`、`path` 改成回收站里的路径），还原后进度、标签、收藏不变 |
 
 设置的读写：`Settings` 结构体与键值对互转（`settings_pairs` / `load_settings`）。保存时只写改动过的键，多开窗口不会互相覆盖未修改的项。新增设置需要同时改：结构体字段、`Default`、`settings_pairs`、`load_settings`，以及往返测试。
 

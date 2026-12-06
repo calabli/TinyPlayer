@@ -18,6 +18,21 @@ pub(super) fn folder_button(ui: &mut egui::Ui, stage: Rect, left: f32, alpha: f3
     resp.on_hover_text(tf("Show in folder ({}E)", &[&theme::CMD])).clicked()
 }
 
+/// Moves the playing file into the recycle bin (local files only).
+pub(super) fn bin_button(ui: &mut egui::Ui, stage: Rect, left: f32, alpha: f32) -> bool {
+    let r = Rect::from_center_size(pos2(left + 16.0, stage.top() + TOP_BAR_Y), vec2(26.0, 26.0));
+    let resp = ui.interact(r, ui.scope_id().with("player_bin"), Sense::click());
+    let red = Color32::from_rgb(0xFF, 0x45, 0x3A);
+    if resp.hovered() {
+        ui.painter().circle_filled(r.center(), 13.0, red.gamma_multiply(0.16 * alpha));
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let c = if resp.hovered() { red } else { TEXT_2 };
+    icons::draw(ui.painter(), Icon::Trash, r.center(), 13.0, c.gamma_multiply(alpha));
+    let key = if cfg!(target_os = "macos") { "⌘⌫" } else { "Delete" };
+    resp.on_hover_text(tf("Move to the recycle bin ({})", &[&key])).clicked()
+}
+
 /// Star right after the title (only for files in the library).
 pub(super) fn fav_button(ui: &mut egui::Ui, stage: Rect, title_right: f32, fav: bool, alpha: f32) -> bool {
     let r = Rect::from_center_size(pos2(title_right + 16.0, stage.top() + TOP_BAR_Y), vec2(26.0, 26.0));
@@ -72,6 +87,7 @@ pub(super) fn draw_top_bar(
     right_gap: f32,
     buttons: usize,
     show_title: bool,
+    size: Option<u64>,
 ) -> f32 {
     let a = |c: Color32| c.gamma_multiply(alpha);
     let band = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 64.0));
@@ -79,6 +95,9 @@ pub(super) fn draw_top_bar(
     let y = full.top() + TOP_BAR_Y;
 
     let mut tags: Vec<(String, bool)> = Vec::new();
+    if let Some(bytes) = size {
+        tags.push((super::recycle::size_text(bytes), false));
+    }
     if private {
         tags.push(("PRIVATE".into(), false));
     }
@@ -383,9 +402,9 @@ impl App {
         }
         let right_gap = stage.right() - sw_left + 18.0;
         let local = crate::library_ui::is_local_file(&s.path);
-        let buttons = usize::from(self.current_fav.is_some()) + usize::from(local);
+        let buttons = usize::from(self.current_fav.is_some()) + 2 * usize::from(local);
         let show_title = frameless || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let title_right = draw_top_bar(painter, stage, s, plays, private, alpha, right_gap, buttons, show_title);
+        let title_right = draw_top_bar(painter, stage, s, plays, private, alpha, right_gap, buttons, show_title, self.current_size);
         let mut button_x = title_right;
         if let Some(fav) = self.current_fav {
             if fav_button(ui, stage, button_x, fav, alpha) {
@@ -397,6 +416,10 @@ impl App {
         if local && folder_button(ui, stage, button_x, alpha) {
             let ctx = ui.ctx().clone();
             self.show_osd(&ctx, crate::library_ui::reveal_playing(&s.path));
+        }
+        if local && bin_button(ui, stage, button_x + TITLE_BUTTON_W, alpha) {
+            let ctx = ui.ctx().clone();
+            self.bin_playing(&ctx);
         }
         if back_button(ui, stage, alpha) {
             // Stopping returns to the library; progress is saved on EndFile.

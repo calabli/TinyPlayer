@@ -364,6 +364,20 @@ impl Playlist {
         removed_current
     }
 
+    /// Puts `item` back at index `i` (or at the end), such as a video taken
+    /// back from the recycle bin. Returns where it went.
+    pub fn insert(&mut self, i: usize, item: Item) -> usize {
+        let i = i.min(self.items.len());
+        self.generation += 1;
+        self.items.insert(i, item);
+        let shift = |entry: Option<usize>| entry.map(|e| if e >= i { e + 1 } else { e });
+        self.next_up = shift(self.next_up);
+        self.repeat_after_insert = shift(self.repeat_after_insert);
+        self.current = shift(self.current);
+        self.reshuffle();
+        i
+    }
+
     /// Moves item `from` so it ends up at index `to`.
     pub fn move_item(&mut self, from: usize, to: usize) {
         let n = self.items.len();
@@ -487,6 +501,18 @@ impl Playlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inserted_item_keeps_the_current_one_in_place() {
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&["a".into(), "b".into(), "c".into()], false);
+        p.select(2);
+        assert_eq!(p.insert(1, Item::new("x")), 1);
+        let names: Vec<&str> = p.items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(names, ["a", "x", "b", "c"]);
+        assert_eq!(p.current, Some(3));
+        assert_eq!(p.insert(99, Item::new("y")), 4);
+    }
 
     fn list(n: usize, mode: LoopMode) -> Playlist {
         let mut p = Playlist::new(mode, false);

@@ -155,6 +155,9 @@ impl App {
             Key::O if cmd => self.open_dialog(),
             Key::D if cmd && !s.idle => self.toggle_favorite(ctx),
             Key::E if cmd && !s.idle => self.show_osd(ctx, crate::library_ui::reveal_playing(&s.path)),
+            // Into the recycle bin; ⌘⌫ as in Finder.
+            Key::Delete if !cmd && !s.idle => self.bin_playing(ctx),
+            Key::Backspace if cmd && !s.idle => self.bin_playing(ctx),
             Key::Home if !s.idle => {
                 player.seek_to(0.0, true);
                 self.resume_prompt = None;

@@ -55,6 +55,7 @@ libmpv is large, so it isn't committed to git.
 | Enter / Esc | When the resume prompt shows: resume / dismiss |
 | Ctrl/⌘ + , | Settings |
 | Ctrl/⌘ + D | Add the current video to favorites, or remove it |
+| Delete (⌘ + Backspace on macOS) | Move the playing video to the recycle bin and play the next one |
 | Ctrl/⌘ + K | Search the library |
 | L | Show / hide the playlist |
 | , / . | Previous / next frame (pauses) |
@@ -196,6 +197,7 @@ When nothing is playing, the library's home page shows. After "+ Add folder", th
 - "‹ Library" at the player's top-left goes back to the home page
 - **Favorites**: hover a card and click the star at its top-right to choose which collections it goes in (several are fine, and a new one can be made right there); "+" next to COLLECTIONS on the left makes one, and right-click deletes one. During playback, the star next to the title or Ctrl/⌘+D adds or removes the video quickly (in the first collection). Only videos in the library can be favorites
 - **Most played**: ranked by play count, with the top three highlighted; any view can also sort by play count
+- **Recycle bin**: while playing, the top bar shows the file's size, and the trash button beside it (or Delete / ⌘ + Backspace) moves the video to TinyPlayer's own recycle bin and plays the next one; "Undo" at the bottom brings it back within 5 seconds. The file is only renamed into a bin folder on the same disk (`recycle-bin/` in the data folder when it shares that disk, otherwise `.TinyPlayer-Trash/` at the disk's root), so nothing is copied, and its progress, tags and favorites stay. Settings → Recycle bin lists everything deleted, with search and sorting by date deleted, size or name; restore or delete for good one video or a selection, or restore or empty everything at once. A missing original folder is made again on restore, and a name clash gets a number. Deleting for good asks first and also removes tags and favorites. "Empty after" is 7 days, 30 days (the default) or never; expired videos are deleted in the background after a start
 - **Folders view**: switch "Library / Folders" in the top bar, with a breadcrumb and ↑ to go up. Subfolders show as cards with four covers (videos, total length, how many are finished); "Play all", or right-clicking a folder card, plays all its videos in natural order
 
 Search uses `LIKE` rather than FTS5: SQLite's full-text tokenizer doesn't split Chinese, so a two-character word wouldn't match inside a longer title. Filtering a few thousand rows in memory takes under 1 ms.

@@ -14,7 +14,7 @@ Die Oberfläche gibt es derzeit nur auf vereinfachtem Chinesisch und Englisch.
 - **Fenster**: Vollbild, randlose Wiedergabe, Bild-in-Bild, immer im Vordergrund, merkt sich die Fensteranordnung, mehrere Fenster
 - **Mehrfachansicht**: bis zu 4 Videos gleichzeitig in einem Fenster, frei aufteilbar; gekoppelt oder nur mit dem Ton des ausgewählten Videos
 - **VR-Panorama**: 180°- / 360°-Videos auf einem normalen Bildschirm ansehen
-- **Mediathek**: Ordner-Scan und Vorschaubilder, Tags, Favoriten, Sammlungen, meistgespielt, Suche, Umbenennen, Verschieben zwischen Laufwerken, Suche nach möglichen Duplikaten, Passwort für die Mediathek
+- **Mediathek**: Ordner-Scan und Vorschaubilder, Tags, Favoriten, Sammlungen, meistgespielt, Suche, Umbenennen, Verschieben zwischen Laufwerken, Suche nach möglichen Duplikaten, Passwort für die Mediathek, Papierkorb (Löschen rückgängig machbar, Wiederherstellen oder Leeren mit einem Klick)
 - **Statistik**: wie lange du täglich schaust und zu welcher Tageszeit; gespeichert werden nur Dauer und Uhrzeit, nie was du gesehen hast
 - **Sonstiges**: nur eine Instanz, Dateizuordnungen (Windows-Installer), Medientasten des Systems, kein Ruhezustand während der Wiedergabe, Updates in der App, privater Modus, dunkles/helles Design
 

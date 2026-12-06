@@ -242,6 +242,11 @@ impl LibraryView {
         true
     }
 
+    /// The catalog, if it opened.
+    pub fn lib(&self) -> Option<&Library> {
+        self.lib.as_ref()
+    }
+
     pub fn shut_down(&mut self) {
         self.manager.shut_down(self.lib.as_ref());
     }
