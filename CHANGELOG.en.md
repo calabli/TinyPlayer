@@ -4,6 +4,11 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.48
+
+- Switching Several windows takes effect in every open window at once, without a restart
+- After the first window closes, another open window takes over receiving files. With Several windows off, a double-clicked video plays in an open window instead of starting a new one
+
 ## 0.1.47
 
 - The player's top bar has a Several windows switch next to Multi-view, so it no longer takes a trip to Settings
