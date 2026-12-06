@@ -51,7 +51,7 @@ impl App {
         let playing = self.player.as_ref().is_some_and(|p| !p.state.idle);
         let opened = crate::mac_open::take();
         if !opened.is_empty() {
-            if self.tracker.settings.multi_window && playing {
+            if self.reload_multi_window() && playing {
                 // macOS hands a file to the running app instead of starting
                 // another. A window that's playing keeps its video; one with
                 // nothing open takes the file.
@@ -104,5 +104,17 @@ impl App {
                 self.on_eof();
             }
         }
+    }
+}
+
+impl App {
+    /// "Several windows" as last saved by any window. Each window keeps its
+    /// own copy of the settings, so one switched elsewhere must be read back
+    /// before it decides where a file opens.
+    pub(super) fn reload_multi_window(&mut self) -> bool {
+        if let Some(v) = self.tracker.store.as_ref().and_then(|s| s.get_value("multi_window")) {
+            self.tracker.settings.multi_window = v == "1";
+        }
+        self.tracker.settings.multi_window
     }
 }

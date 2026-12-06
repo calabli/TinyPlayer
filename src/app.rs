@@ -116,6 +116,8 @@ pub struct App {
     /// (text, shown at, lifetime in seconds)
     osd: Option<(String, f64, f64)>,
     seek_preview: Option<f64>,
+    /// Had focus last frame; gaining it rereads settings other windows share.
+    focused: bool,
     shown_title: String,
     window: NativeWindow,
     settings_overlay: SettingsOverlay,
@@ -223,6 +225,7 @@ impl App {
             last_activity: 0.0,
             osd: None,
             seek_preview: None,
+            focused: false,
             shown_title: String::new(),
             window: NativeWindow::default(),
             settings_overlay: SettingsOverlay::default(),
@@ -651,6 +654,11 @@ impl eframe::App for App {
                 _ => {}
             }
         }
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused {
+            self.reload_multi_window();
+        }
+        self.focused = focused;
         self.take_incoming(ctx);
         if self.library.take_rescan() {
             self.scanner.scan();

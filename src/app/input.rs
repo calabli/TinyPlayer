@@ -98,7 +98,7 @@ impl App {
 
     fn handle_global_key(&mut self, ctx: &egui::Context, key: Key, modifiers: egui::Modifiers) -> bool {
         if key == Key::N && modifiers.command {
-            if self.tracker.settings.multi_window {
+            if self.reload_multi_window() {
                 crate::single_instance::open_new_window(&[]);
             } else {
                 self.show_osd(ctx, tr("Several windows are off. Turn them on at the top of the player or in Settings → Interface"));
