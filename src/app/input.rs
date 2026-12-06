@@ -101,7 +101,7 @@ impl App {
             if self.tracker.settings.multi_window {
                 crate::single_instance::open_new_window(&[]);
             } else {
-                self.show_osd(ctx, tr("Several windows are off. Turn them on in Settings → Interface"));
+                self.show_osd(ctx, tr("Several windows are off. Turn them on at the top of the player or in Settings → Interface"));
             }
             return true;
         }

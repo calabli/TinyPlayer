@@ -41,7 +41,9 @@ Several windows	多开窗口
 Opening a video starts another window, each playing on its own (Ctrl/⌘+N for an empty one)	打开视频时另开一个窗口，各自独立播放（Ctrl/⌘+N 新开空窗口）
 Remember window layout	记住窗口布局
 Reopens the window at its last size and place. Off: a small window in the middle	下次打开时恢复上次的窗口大小和位置；关闭后每次都在屏幕中间以小窗口打开
-Several windows are off. Turn them on in Settings → Interface	多开窗口未开启，请在 设置 → 界面 中打开
+Several windows are off. Turn them on at the top of the player or in Settings → Interface	多开窗口未开启，可在播放页顶部或 设置 → 界面 中打开
+Several windows off: videos open in this window	多开窗口已关闭：视频会在当前窗口打开
+Several windows on: opening a video starts another window (Ctrl/⌘+N for an empty one)	多开窗口已开启：打开视频会新开一个窗口（Ctrl/⌘+N 开空窗口）
 New window	新窗口
 Timer	定时
 Sleep timer	睡眠定时

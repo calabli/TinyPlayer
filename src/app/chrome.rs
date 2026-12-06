@@ -369,6 +369,18 @@ impl App {
             self.multi.enable();
             self.show_osd(&ctx, tr("Multi-view on: click an empty slot to add a video"));
         }
+        // The same setting as in Settings → Interface, kept at hand.
+        let several = self.tracker.settings.multi_window;
+        let (sw_left, flip) = multiview::switch(ui, pos2(sw_left - 16.0, sw_right.y), "multi_window_toggle", several, tr("Several windows"), alpha, TEXT);
+        if flip {
+            self.tracker.settings.multi_window = !several;
+            self.tracker.save_settings();
+            self.show_osd(&ctx, if several {
+                tr("Several windows off: videos open in this window")
+            } else {
+                tr("Several windows on: opening a video starts another window (Ctrl/⌘+N for an empty one)")
+            });
+        }
         let right_gap = stage.right() - sw_left + 18.0;
         let local = crate::library_ui::is_local_file(&s.path);
         let buttons = usize::from(self.current_fav.is_some()) + usize::from(local);
