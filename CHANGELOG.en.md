@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.49
+
+- The player's top bar shows the video's file size
+- A new delete button on the top bar (or Delete, ⌘ + Backspace on macOS) moves the playing video to the recycle bin and plays the next one; it can be undone for 5 seconds. The file stays on the same disk, with its progress, tags and favorites
+- A new Recycle bin page in Settings: search, sort, restore or delete for good one video or a selection, restore or empty everything at once, and empty automatically after 7 days, 30 days or never
+
 ## 0.1.48
 
 - Switching Several windows takes effect in every open window at once, without a restart
