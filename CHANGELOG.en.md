@@ -4,7 +4,7 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
-## 0.1.49
+## 0.1.50
 
 - The player's top bar shows the video's file size
 - A new delete button on the top bar (or Delete, ⌘ + Backspace on macOS) moves the playing video to the recycle bin and plays the next one; it can be undone for 5 seconds. The file stays on the same disk, with its progress, tags and favorites
