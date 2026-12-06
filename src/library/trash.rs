@@ -333,7 +333,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tp-bin-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("media")).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap();
+        // Without Windows' `\\?\` prefix, like the paths the library stores.
+        let dir = PathBuf::from(display_path(&std::fs::canonicalize(&dir).unwrap()));
         (Library::open(&dir.join("t.db")).unwrap(), dir)
     }
 
