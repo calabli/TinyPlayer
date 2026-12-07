@@ -199,8 +199,10 @@ impl Library {
     }
 
     /// Deletes these videos for good, with their library rows. Returns how
-    /// many couldn't be deleted, such as on a disk that's unplugged.
-    pub fn purge_from_bin(&self, ids: &[i64]) -> usize {
+    /// many were deleted and how many couldn't be, such as on a disk that's
+    /// unplugged. Ones no longer in the bin count as neither.
+    pub fn purge_from_bin(&self, ids: &[i64]) -> (usize, usize) {
+        let mut deleted = 0;
         let mut failed = 0;
         for &id in ids {
             let Some((entry, video_id)) = self.bin_entry(id) else { continue };
@@ -215,11 +217,12 @@ impl Library {
                     continue;
                 }
             }
+            deleted += 1;
             if let Err(err) = self.forget_purged(id, video_id, entry.thumb.as_deref()) {
                 eprintln!("Couldn't forget a deleted video: {err}");
             }
         }
-        failed
+        (deleted, failed)
     }
 
     fn forget_purged(&self, id: i64, video_id: Option<i64>, thumb: Option<&str>) -> rusqlite::Result<()> {
@@ -249,7 +252,7 @@ impl Library {
         let ids: Vec<i64> = self.db.prepare("SELECT id FROM trash WHERE deleted_at < ?1")
             .and_then(|mut q| q.query_map([cutoff], |r| r.get(0))?.collect())
             .unwrap_or_default();
-        self.purge_from_bin(&ids)
+        self.purge_from_bin(&ids).0
     }
 }
 
@@ -355,6 +358,9 @@ mod tests {
         assert!(lib.videos().is_empty(), "a video in the bin is hidden");
         assert_eq!(lib.bin_entries(), std::slice::from_ref(&entry));
         assert_eq!(entry.original, display_path(&file));
+        // A scan of a folder that holds the bin leaves it there.
+        assert!(!lib.upsert_file(folder, Path::new(&entry.stored), 5, 1).unwrap());
+        assert!(lib.videos().is_empty(), "a scan doesn't bring it back");
 
         assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
         assert_eq!(std::fs::read(&file).unwrap(), b"video");
@@ -406,7 +412,8 @@ mod tests {
         let video = lib.videos()[0].id;
         lib.add_tag(video, "gone");
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
-        assert_eq!(lib.purge_from_bin(&[entry.id]), 0);
+        assert_eq!(lib.purge_from_bin(&[entry.id]), (1, 0));
+        assert_eq!(lib.purge_from_bin(&[entry.id]), (0, 0), "already gone");
         assert!(!Path::new(&entry.stored).exists());
         assert_eq!(lib.bin_count(), 0);
         let rows: i64 = lib.db.query_row("SELECT COUNT(*) FROM videos", [], |r| r.get(0)).unwrap();

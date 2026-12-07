@@ -466,6 +466,11 @@ impl Library {
     /// file is new or changed (and so needs probing).
     fn upsert_file(&self, folder_id: i64, path: &Path, size: u64, mtime: i64) -> rusqlite::Result<bool> {
         let p = display_path(path);
+        // A file waiting in the recycle bin, in a watched folder that holds
+        // the bin (such as the user folder): it isn't back until restored.
+        if self.db.query_row("SELECT 1 FROM trash WHERE stored = ?1", [&p], |_| Ok(())).optional()?.is_some() {
+            return Ok(false);
+        }
         // Reads the disk, so only for files that need it.
         let key = || crate::history::file_key(&p).unwrap_or_else(|| format!("{p}|{size}"));
         let existing: Option<(i64, i64, i64, i64, i64)> = self

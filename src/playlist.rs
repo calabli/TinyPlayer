@@ -364,6 +364,22 @@ impl Playlist {
         removed_current
     }
 
+    /// Takes the playing item out and moves on as Next would: a queued item
+    /// first, then shuffle order, wrapping with list loop. Returns where the
+    /// item that plays now is, or None when nothing is left to play.
+    pub fn remove_current(&mut self) -> Option<usize> {
+        let cur = self.current?;
+        // Playing a queued item from before the current one moves the current one up.
+        let moved_up = !self.shuffle && self.next_up.is_some_and(|q| q < cur);
+        let next = self.next(false);
+        let old = if moved_up { cur - 1 } else { cur };
+        self.remove(old);
+        match next {
+            Some(n) if n != old => self.current,
+            _ => None,
+        }
+    }
+
     /// Puts `item` back at index `i` (or at the end), such as a video taken
     /// back from the recycle bin. Returns where it went.
     pub fn insert(&mut self, i: usize, item: Item) -> usize {
@@ -501,6 +517,39 @@ impl Playlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_the_current_item_moves_on_like_next() {
+        let names = |p: &Playlist| p.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+        // Plain order: the one after it.
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&["a".into(), "b".into(), "c".into()], false);
+        p.select(1);
+        assert_eq!(p.remove_current(), Some(1));
+        assert_eq!(p.items[1].path, "c");
+        // The last one: nothing, or the first with list loop.
+        assert_eq!(p.remove_current(), None);
+        let mut p = Playlist::new(LoopMode::All, false);
+        p.set_files(&["a".into(), "b".into(), "c".into()], false);
+        p.select(2);
+        assert_eq!(p.remove_current(), Some(0));
+        assert_eq!(names(&p), ["a", "b"]);
+        // A queued item comes first, also one from before the current one.
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&["a".into(), "b".into(), "c".into(), "d".into()], false);
+        p.select(2);
+        p.next_up = Some(0);
+        let i = p.remove_current().unwrap();
+        assert_eq!(p.items[i].path, "a");
+        assert_eq!(names(&p).len(), 3);
+        assert!(!names(&p).contains(&"c".to_string()));
+        // Only one item, even looping: nothing left.
+        let mut p = Playlist::new(LoopMode::All, false);
+        p.set_files(&["a".into()], false);
+        p.select(0);
+        assert_eq!(p.remove_current(), None);
+        assert!(p.items.is_empty());
+    }
 
     #[test]
     fn an_inserted_item_keeps_the_current_one_in_place() {

@@ -62,11 +62,18 @@ pub struct BinActions {
     pub settings_changed: bool,
 }
 
-fn size_text(bytes: i64) -> String {
+/// A file size as shown on the player's top bar and in the recycle bin.
+pub fn size_text(bytes: i64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     let b = bytes.max(0) as f64;
-    if b >= GB { format!("{:.2} GB", b / GB) } else { format!("{:.0} MB", (b / MB).max(1.0)) }
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else {
+        format!("{:.0} KB", (b / 1024.0).max(1.0))
+    }
 }
 
 fn ago_text(secs: i64) -> String {
@@ -93,6 +100,12 @@ fn decode_thumb(path: &str) -> Option<egui::ColorImage> {
 }
 
 impl BinState {
+    /// Closes the confirm dialog, if one is open. For Esc, which would
+    /// otherwise close the whole settings window under it.
+    pub fn cancel_dialog(&mut self) -> bool {
+        self.confirm.take().is_some()
+    }
+
     fn reload(&mut self, lib: &Library, now: f64) {
         self.entries = lib.bin_entries();
         let ids: HashSet<i64> = self.entries.iter().map(|e| e.id).collect();
@@ -142,10 +155,9 @@ impl BinState {
     }
 
     fn purge(&mut self, lib: &Library, ids: &[i64], now: f64, out: &mut BinActions) {
-        let failed = lib.purge_from_bin(ids);
+        let (done, failed) = lib.purge_from_bin(ids);
         out.library_changed = true;
         self.reload(lib, now);
-        let done = ids.len().saturating_sub(failed);
         let text = if failed > 0 {
             tf("Deleted {}, {} couldn't be deleted (is the disk connected?)", &[&done, &failed])
         } else {
@@ -582,9 +594,6 @@ fn confirm_dialog(ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, title: &str
     }
     if button(ui, p, &mut x, y, "bin_confirm_no", tr("Cancel"), Style::Plain, true) {
         return Some(false);
-    }
-    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        return Some(true);
     }
     None
 }

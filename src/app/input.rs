@@ -110,7 +110,7 @@ impl App {
             return true;
         }
         if self.settings_overlay.open {
-            if key == Key::Escape {
+            if key == Key::Escape && !self.settings_overlay.panel.cancel_dialog() {
                 self.settings_overlay.open = false;
             }
             return true;

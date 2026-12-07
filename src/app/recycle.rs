@@ -17,8 +17,10 @@ const MOVE_TRIES: u32 = 30;
 struct Done {
     result: Result<Entry, String>,
     path: String,
-    /// Where it was in the playlist.
+    /// Where it was in the playlist, and the playlist's generation once
+    /// it was taken out: a failed move puts it back only into that list.
     index: Option<usize>,
+    generation: u64,
 }
 
 pub(super) struct Bin {
@@ -35,20 +37,6 @@ impl Default for Bin {
     }
 }
 
-/// Size of a file on disk, as shown on the player's top bar.
-pub(super) fn size_text(bytes: u64) -> String {
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.0} MB", b / MB)
-    } else {
-        format!("{:.0} KB", (b / 1024.0).max(1.0))
-    }
-}
-
 impl App {
     /// Moves on to the next video, then moves this one into the recycle bin
     /// on a thread of its own: the player has to let go of the file first.
@@ -60,10 +48,8 @@ impl App {
         }
         let duration = player.state.duration;
         let index = self.playlist.current;
-        let next = match index {
-            Some(i) if self.playlist.remove(i) && i < self.playlist.len() => Some(i),
-            _ => None,
-        };
+        let next = if index.is_some() { self.playlist.remove_current() } else { None };
+        let generation = self.playlist.generation();
         match next {
             Some(i) => self.play_index(i),
             None => {
@@ -78,7 +64,7 @@ impl App {
         let db = Library::db_path();
         let spawned = std::thread::Builder::new().name("move-to-bin".into()).spawn(move || {
             let result = move_with_retries(&db, &path, duration);
-            let _ = tx.send(Done { result, path, index });
+            let _ = tx.send(Done { result, path, index, generation });
             wake.request_repaint();
         });
         if let Err(err) = spawned {
@@ -97,7 +83,8 @@ impl App {
                 }
                 Err(err) => {
                     // It's still there: back into the list, not playing.
-                    if let Some(i) = done.index {
+                    if let Some(i) = done.index
+                        && self.playlist.generation() == done.generation {
                         self.playlist.insert(i, playlist::Item::new(done.path));
                     }
                     self.show_osd(ctx, tf("Couldn't move it to the recycle bin: {}", &[&err]));
@@ -107,9 +94,16 @@ impl App {
     }
 
     fn undo_bin(&mut self, ctx: &egui::Context) {
-        let Some((entry, index, _)) = self.bin.undo.take() else { return };
         let Some(lib) = self.library.lib() else { return };
-        match lib.restore_from_bin(entry.id) {
+        let Some((entry, index, _)) = self.bin.undo.take() else { return };
+        let restored = match lib.restore_from_bin(entry.id) {
+            // Restored from the Recycle bin page meanwhile: just play it.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && Path::new(&entry.original).is_file() => {
+                Ok(std::path::PathBuf::from(&entry.original))
+            }
+            other => other,
+        };
+        match restored {
             Ok(path) => {
                 self.library.mark_dirty();
                 let path = path.to_string_lossy().into_owned();
@@ -135,7 +129,7 @@ impl App {
         let alpha = ((UNDO_SECS - age) / 0.25).min(1.0) as f32;
         let a = |c: Color32| c.gamma_multiply(alpha);
         let text = tr("Moved to the recycle bin");
-        let detail = format!("{} · {}", entry.name(), size_text(entry.size.max(0) as u64));
+        let detail = format!("{} · {}", entry.name(), crate::recycle_page::size_text(entry.size));
         let undo_label = tr("Undo");
         let font = FontId::proportional(13.0);
         let small = FontId::proportional(11.5);

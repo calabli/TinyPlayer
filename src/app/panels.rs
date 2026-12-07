@@ -6,7 +6,7 @@ use super::*;
 pub(super) struct SettingsOverlay {
     pub(super) open: bool,
     pub(super) stats: Option<(i64, i64)>,
-    panel: PanelState,
+    pub(super) panel: PanelState,
 }
 
 impl App {

@@ -96,7 +96,7 @@ pub(super) fn draw_top_bar(
 
     let mut tags: Vec<(String, bool)> = Vec::new();
     if let Some(bytes) = size {
-        tags.push((super::recycle::size_text(bytes), false));
+        tags.push((crate::recycle_page::size_text(bytes as i64), false));
     }
     if private {
         tags.push(("PRIVATE".into(), false));

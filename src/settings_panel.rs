@@ -18,6 +18,13 @@ pub struct PanelState {
     bin: crate::recycle_page::BinState,
 }
 
+impl PanelState {
+    /// Closes a dialog open on the current page; false when there's none.
+    pub fn cancel_dialog(&mut self) -> bool {
+        self.page == Page::RecycleBin && self.bin.cancel_dialog()
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Page {
     #[default]
