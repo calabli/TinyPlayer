@@ -4,6 +4,14 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.51
+
+- After deleting the playing video, what plays next matches Next: a video queued with Play next first, shuffle order when shuffling, and back to the first one when list loop deletes the last
+- A library folder that contains the recycle bin no longer brings deleted videos back when it's scanned
+- Esc closes the delete-for-good dialog on its own, and Enter no longer confirms it
+- Undo after restoring a video from the Recycle bin page plays it instead of showing an error
+- File sizes in the recycle bin match the player's top bar
+
 ## 0.1.50
 
 - The player's top bar shows the video's file size
