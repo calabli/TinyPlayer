@@ -47,8 +47,10 @@ impl App {
             return;
         }
         let duration = player.state.duration;
-        let index = self.playlist.current;
-        let next = if index.is_some() { self.playlist.remove_current() } else { None };
+        let (index, next) = match self.playlist.remove_current() {
+            Some((removed, next)) => (Some(removed), next),
+            None => (None, None),
+        };
         let generation = self.playlist.generation();
         match next {
             Some(i) => self.play_index(i),
@@ -97,8 +99,10 @@ impl App {
         let Some(lib) = self.library.lib() else { return };
         let Some((entry, index, _)) = self.bin.undo.take() else { return };
         let restored = match lib.restore_from_bin(entry.id) {
-            // Restored from the Recycle bin page meanwhile: just play it.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && Path::new(&entry.original).is_file() => {
+            // Restored from the Recycle bin page meanwhile: just play it, if
+            // what's there now is that file and not another of the same name.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                && std::fs::metadata(&entry.original).is_ok_and(|m| m.is_file() && m.len() as i64 == entry.size) => {
                 Ok(std::path::PathBuf::from(&entry.original))
             }
             other => other,

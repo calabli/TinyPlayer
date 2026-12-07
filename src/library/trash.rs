@@ -293,6 +293,8 @@ fn disk_bin(file: &Path, data: Option<&Path>) -> Option<PathBuf> {
     let dev = std::fs::metadata(file).ok()?.dev();
     if let Some(data) = data
         && std::fs::metadata(data).is_ok_and(|m| m.dev() == dev) {
+            // Resolved, so the path matches what a scan of a folder holding it sees.
+            let data = std::fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
             return Some(data.join(BIN_IN_DATA));
         }
     // The disk's mount point: the highest folder still on it.

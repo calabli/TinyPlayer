@@ -365,19 +365,28 @@ impl Playlist {
     }
 
     /// Takes the playing item out and moves on as Next would: a queued item
-    /// first, then shuffle order, wrapping with list loop. Returns where the
-    /// item that plays now is, or None when nothing is left to play.
-    pub fn remove_current(&mut self) -> Option<usize> {
+    /// first, then shuffle order, wrapping with list loop. Returns the index
+    /// the item had when it was taken out, and where the item that plays now
+    /// is, or None when nothing is left to play.
+    pub fn remove_current(&mut self) -> Option<(usize, Option<usize>)> {
         let cur = self.current?;
         // Playing a queued item from before the current one moves the current one up.
         let moved_up = !self.shuffle && self.next_up.is_some_and(|q| q < cur);
-        let next = self.next(false);
+        let mut next = self.next(false);
         let old = if moved_up { cur - 1 } else { cur };
+        // Wrapping around in shuffle deals a new order, which can start with
+        // the very item being taken out: the one after it plays instead.
+        if next == Some(old) && self.shuffle && self.items.len() > 1 {
+            let pos = (self.order_pos(old) + 1) % self.items.len();
+            next = Some(self.order_at(pos));
+            self.current = next;
+        }
         self.remove(old);
-        match next {
+        let playing = match next {
             Some(n) if n != old => self.current,
             _ => None,
-        }
+        };
+        Some((old, playing))
     }
 
     /// Puts `item` back at index `i` (or at the end), such as a video taken
@@ -525,30 +534,48 @@ mod tests {
         let mut p = Playlist::new(LoopMode::Off, false);
         p.set_files(&["a".into(), "b".into(), "c".into()], false);
         p.select(1);
-        assert_eq!(p.remove_current(), Some(1));
+        assert_eq!(p.remove_current(), Some((1, Some(1))));
         assert_eq!(p.items[1].path, "c");
         // The last one: nothing, or the first with list loop.
-        assert_eq!(p.remove_current(), None);
+        assert_eq!(p.remove_current(), Some((1, None)));
         let mut p = Playlist::new(LoopMode::All, false);
         p.set_files(&["a".into(), "b".into(), "c".into()], false);
         p.select(2);
-        assert_eq!(p.remove_current(), Some(0));
+        assert_eq!(p.remove_current(), Some((2, Some(0))));
         assert_eq!(names(&p), ["a", "b"]);
         // A queued item comes first, also one from before the current one.
         let mut p = Playlist::new(LoopMode::Off, false);
         p.set_files(&["a".into(), "b".into(), "c".into(), "d".into()], false);
         p.select(2);
         p.next_up = Some(0);
-        let i = p.remove_current().unwrap();
-        assert_eq!(p.items[i].path, "a");
+        let (old, i) = p.remove_current().unwrap();
+        assert_eq!(old, 1, "c moved up when a was played");
+        assert_eq!(p.items[i.unwrap()].path, "a");
         assert_eq!(names(&p).len(), 3);
         assert!(!names(&p).contains(&"c".to_string()));
         // Only one item, even looping: nothing left.
         let mut p = Playlist::new(LoopMode::All, false);
         p.set_files(&["a".into()], false);
         p.select(0);
-        assert_eq!(p.remove_current(), None);
+        assert_eq!(p.remove_current(), Some((0, None)));
         assert!(p.items.is_empty());
+        // Shuffle with list loop, from the last in the order: something else
+        // always plays, whatever the new order deals first.
+        for seed in 1..200u64 {
+            let mut p = Playlist::new(LoopMode::All, true);
+            p.rng = seed;
+            p.set_files(&["a".into(), "b".into(), "c".into(), "d".into(), "e".into()], false);
+            p.select(0);
+            let last = *p.order.last().unwrap();
+            p.select(last);
+            p.order.retain(|&i| i != last);
+            p.order.push(last);
+            let deleted = p.items[last].path.clone();
+            let (_, next) = p.remove_current().unwrap();
+            let next = next.unwrap_or_else(|| panic!("seed {seed}: nothing plays"));
+            assert_ne!(p.items[next].path, deleted);
+            assert_eq!(p.items.len(), 4);
+        }
     }
 
     #[test]
