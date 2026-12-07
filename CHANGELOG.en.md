@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.52
+
+- With shuffle and list loop both on, deleting the last video in the shuffle order keeps playing the others instead of sometimes stopping
+- Undo plays only the video that was deleted, never another file that took its name
+- When moving to the recycle bin fails, the video goes back to its place in the playlist
+
 ## 0.1.51
 
 - After deleting the playing video, what plays next matches Next: a video queued with Play next first, shuffle order when shuffling, and back to the first one when list loop deletes the last
