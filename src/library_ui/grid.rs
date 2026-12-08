@@ -205,7 +205,9 @@ impl LibraryView {
                                 let tex = self.use_thumb(id);
                                 let Some(v) = self.video(id) else { continue };
                                 let rank = ranked.then_some(i + 1);
-                                if let Some(ev) = draw_card(ui, &p, card, thumb, v, tex, rank, self.hide_history) {
+                                // In the favorites, a video favorited from the player starts where it was.
+                                let mark = matches!(self.view, View::Favorites(_)).then_some(v.favorite_at).flatten();
+                                if let Some(ev) = draw_card(ui, &p, card, thumb, v, tex, rank, mark, self.hide_history) {
                                     events.push(ev);
                                 }
                             }
@@ -238,6 +240,7 @@ impl LibraryView {
         for ev in events {
             match ev {
                 CardEvent::Play(path) => action = Action::Play(path),
+                CardEvent::PlayAt(path, at) => action = Action::PlayAt(path, at),
                 CardEvent::OpenFolder(loc) => {
                     self.folder_loc = Some(loc);
                 }

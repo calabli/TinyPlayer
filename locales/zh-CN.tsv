@@ -86,6 +86,8 @@ Add to library	添加到媒体库
 Next frame	下一帧
 Previous frame	上一帧
 ★ Added to favorites	★ 已收藏
+★ Added to favorites at {}	★ 已收藏 · 记下 {}
+From the favorited moment {} · Home to restart	从收藏时的 {} 开始 · Home 从头
 Removed from favorites	已取消收藏
 Only library videos can be favorited	只有媒体库里的视频可以收藏
 Load subtitle file	加载字幕文件

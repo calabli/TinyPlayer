@@ -60,6 +60,9 @@ pub struct Video {
     pub collections: Vec<i64>,
     pub size: i64,
     pub mtime: i64,
+    /// Where it was playing when favorited from the player; playing it from
+    /// the favorites starts there.
+    pub favorite_at: Option<f64>,
 }
 
 impl Video {
@@ -199,7 +202,8 @@ const VIDEOS_SQL: &str = "SELECT v.id, v.path, v.title, v.folder_id, v.duration,
                     (SELECT GROUP_CONCAT(t.name, char(31)) FROM video_tags vt JOIN tags t ON t.id = vt.tag_id
                       WHERE vt.video_id = v.id),
                     (SELECT GROUP_CONCAT(ci.collection_id) FROM collection_items ci WHERE ci.video_id = v.id),
-                    v.size, v.mtime, v.key
+                    v.size, v.mtime, v.key,
+                    (SELECT MAX(ci.position) FROM collection_items ci WHERE ci.video_id = v.id)
              FROM videos v LEFT JOIN history h ON h.key = v.key
              WHERE v.missing = 0 AND v.folder_id IN (SELECT id FROM folders)";
 
@@ -218,6 +222,9 @@ impl Library {
         )?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(trash::SCHEMA)?;
+        // Added in 0.1.54: the moment a video was favorited at. Fails, and is
+        // ignored, once the column exists.
+        let _ = db.execute("ALTER TABLE collection_items ADD COLUMN position REAL", []);
         // Before 0.1.21 the first collection was stored under its Chinese
         // name; it's keyed by its English name now, and translated when shown.
         let _ = db.execute("UPDATE collections SET name = 'Favorites' WHERE name = ?1", ["\u{9ED8}\u{8BA4}\u{6536}\u{85CF}"]);
@@ -641,6 +648,7 @@ impl Library {
                 size: r.get(14)?,
                 mtime: r.get(15)?,
                 key: r.get(16)?,
+                favorite_at: r.get(17)?,
             })
         })
         .map(|it| it.flatten().collect())
@@ -717,14 +725,17 @@ impl Library {
     }
 
     /// Quick favorite (player star / Ctrl+D): adds to the first collection,
-    /// or removes from every collection if already favorited.
-    /// Returns the new state.
-    pub fn toggle_favorite(&self, video_id: i64) -> bool {
+    /// noting the moment `at` it was playing at, or removes from every
+    /// collection if already favorited. Returns the new state.
+    pub fn toggle_favorite(&self, video_id: i64, at: Option<f64>) -> bool {
         if self.is_favorite(video_id) {
             let _ = self.db.execute("DELETE FROM collection_items WHERE video_id = ?1", [video_id]);
             false
         } else if let Some(first) = self.collections().first() {
-            self.set_in_collection(first.id, video_id, true);
+            let _ = self.db.execute(
+                "INSERT OR IGNORE INTO collection_items (collection_id, video_id, added_at, position) VALUES (?1, ?2, ?3, ?4)",
+                params![first.id, video_id, now_secs(), at],
+            );
             true
         } else {
             false
@@ -1047,13 +1058,22 @@ mod tests {
         // Collections: a default one exists, quick-favorite toggles it.
         let cols = lib.collections();
         assert_eq!(cols[0].name, "Favorites");
-        assert!(lib.toggle_favorite(v.id));
+        assert!(lib.toggle_favorite(v.id, None));
         assert_eq!(lib.videos()[0].collections, [cols[0].id]);
         let watch = lib.create_collection("Watch later").unwrap();
         lib.set_in_collection(watch, v.id, true);
         assert_eq!(lib.collections().iter().map(|c| c.count).collect::<Vec<_>>(), [1, 1]);
-        assert!(!lib.toggle_favorite(v.id), "toggling again removes from all");
+        assert!(!lib.toggle_favorite(v.id, None), "toggling again removes from all");
         assert!(lib.videos()[0].collections.is_empty());
+        // Favorited from the player: the moment is kept, and goes with the favorite.
+        assert!(lib.toggle_favorite(v.id, Some(754.5)));
+        assert_eq!(lib.videos()[0].favorite_at, Some(754.5));
+        lib.set_in_collection(watch, v.id, true);
+        assert_eq!(lib.videos()[0].favorite_at, Some(754.5), "another collection keeps it");
+        assert!(!lib.toggle_favorite(v.id, None));
+        assert!(lib.toggle_favorite(v.id, None));
+        assert_eq!(lib.videos()[0].favorite_at, None, "favorited again without a moment");
+        assert!(!lib.toggle_favorite(v.id, None));
         assert_eq!(lib.video_id_for_path(&canon.to_string_lossy()), Some(v.id));
 
         lib.mark_missing(&lib.folders()[0], &Default::default());
@@ -1075,7 +1095,7 @@ mod tests {
         let old = child.canonicalize().unwrap().join("old.mp4");
         lib.upsert_file(child_id, &old, 1, 1).unwrap();
         let old_id = lib.videos()[0].id;
-        assert!(lib.toggle_favorite(old_id));
+        assert!(lib.toggle_favorite(old_id, None));
 
         lib.remove_folder(child_id).unwrap();
         assert_eq!(lib.videos()[0].folder_id, parent_id);
@@ -1133,7 +1153,7 @@ mod tests {
         let key = crate::history::file_key(unrelated.to_str().unwrap()).unwrap();
         store.save_position(&key, unrelated.to_str().unwrap(), "unrelated", 30.0, 600.0);
         assert_eq!(lib.videos()[0].id, move_record.id);
-        assert!(lib.toggle_favorite(move_record.id));
+        assert!(lib.toggle_favorite(move_record.id, None));
 
         assert!(lib.record_move(&move_record, MOVE_WAIT));
         assert_eq!(lib.videos()[0].path, display_path(&unrelated));
@@ -1141,4 +1161,25 @@ mod tests {
         assert_eq!(store.position(&key).unwrap().position, 30.0);
     }
 
+
+    #[test]
+    fn a_library_from_before_favorite_moments_gains_the_column() {
+        let dir = std::env::temp_dir().join(format!("tp-fav-moment-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("CREATE TABLE collection_items (collection_id INTEGER NOT NULL, video_id INTEGER NOT NULL,
+            added_at INTEGER NOT NULL, PRIMARY KEY (collection_id, video_id));
+            INSERT INTO collection_items VALUES (1, 7, 0);").unwrap();
+        drop(old);
+        let lib = Library::open(&path).unwrap();
+        assert!(lib.toggle_favorite(8, Some(30.0)) || lib.collections().is_empty());
+        let moments: Vec<Option<f64>> = lib.db.prepare("SELECT position FROM collection_items ORDER BY video_id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(moments, [None, Some(30.0)]);
+        // Opening again doesn't fail on the column that's there now.
+        drop(lib);
+        assert!(Library::open(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

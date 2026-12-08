@@ -4,6 +4,8 @@ use super::*;
 
 pub(super) enum CardEvent {
     Play(String),
+    /// Play from the moment it was favorited at.
+    PlayAt(String, f64),
     OpenFolder(FolderLoc),
     PlayFolder(FolderLoc),
     CheckFolder(FolderLoc),
@@ -24,6 +26,7 @@ pub(super) fn draw_card(
     v: &Video,
     tex: Option<egui::TextureId>,
     rank: Option<usize>,
+    mark: Option<f64>,
     hide_history: bool,
 ) -> Option<CardEvent> {
     let mut ev = None;
@@ -51,6 +54,13 @@ pub(super) fn draw_card(
     let progress = v.progress().filter(|_| !hide_history);
     let finished = progress.is_some_and(|x| x >= FINISHED);
     draw_thumb_badges(p, thumb, v, rank, progress, finished);
+    if let Some(at) = mark {
+        // Bottom-left: the moment it starts from.
+        let g = p.layout_no_wrap(format!("★ {}", fmt_time(at)), FontId::monospace(10.0), TEXT);
+        let r = Rect::from_min_size(pos2(thumb.left() + 8.0, thumb.bottom() - g.size().y - 14.0), g.size() + vec2(8.0, 4.0));
+        p.rect_filled(r, 3.0, theme::scrim(200));
+        p.galley(r.min + vec2(4.0, 2.0), g, Color32::from_rgb(0xFF, 0xD6, 0x0A));
+    }
 
     // Top-right: favorite star (always shown once favorited).
     let fav = !v.collections.is_empty();
@@ -83,10 +93,14 @@ pub(super) fn draw_card(
         ev = Some(e);
     }
 
+    let play = || match mark {
+        Some(at) => CardEvent::PlayAt(v.path.clone(), at),
+        None => CardEvent::Play(v.path.clone()),
+    };
     if resp.clicked() && ev.is_none() {
-        ev = Some(CardEvent::Play(v.path.clone()));
+        ev = Some(play());
     }
-    card_menu(&resp, v, card, thumb, cy, &mut ev);
+    card_menu(&resp, v, card, thumb, cy, &mut ev, play);
     ev
 }
 
@@ -148,11 +162,11 @@ fn card_tags(ui: &mut egui::Ui, p: &egui::Painter, card: Rect, cy: f32, v: &Vide
 }
 
 /// The right-click menu on a card.
-fn card_menu(resp: &egui::Response, v: &Video, card: Rect, thumb: Rect, cy: f32, ev: &mut Option<CardEvent>) {
+fn card_menu(resp: &egui::Response, v: &Video, card: Rect, thumb: Rect, cy: f32, ev: &mut Option<CardEvent>, play: impl Fn() -> CardEvent) {
     let fav = !v.collections.is_empty();
     resp.context_menu(|ui| {
         if ui.button(tr("Play")).clicked() {
-            *ev = Some(CardEvent::Play(v.path.clone()));
+            *ev = Some(play());
             ui.close();
         }
         if ui.button(if fav { tr("Manage collections…") } else { tr("Add to collection…") }).clicked() {

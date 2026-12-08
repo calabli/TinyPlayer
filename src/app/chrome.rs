@@ -349,6 +349,10 @@ impl App {
             self.library.lockable = self.lock.password.is_some();
             match self.library.show(ui, stage) {
                 LibAction::Play(path) => self.pending_open.push(path),
+                LibAction::PlayAt(path, at) => {
+                    self.start_at = Some((path.clone(), at));
+                    self.pending_open.push(path);
+                }
                 LibAction::PlayAll(paths) => self.play_all(&paths),
                 LibAction::AddFolder => self.add_folder_dialog(),
                 LibAction::OpenFile => self.open_dialog(),

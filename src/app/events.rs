@@ -31,10 +31,15 @@ impl App {
         self.marks = Marks { key, chapters: player.chapters(), bookmarks };
         let resume = self.tracker.file_loaded(&player.state);
         let taken = self.take_over.take().filter(|(path, _, _)| *path == player.state.path);
+        let start_at = self.start_at.take().filter(|(path, _)| *path == player.state.path);
         if let Some((_, pos, paused)) = taken {
             // Taken over from a multi-view slot: it just carries on.
             player.seek_to(pos, true);
             player.mpv.set_flag("pause", paused);
+        } else if let Some((_, at)) = start_at {
+            player.seek_to(at, true);
+            let msg = tf("From the favorited moment {} · Home to restart", &[&fmt_time(at)]);
+            self.osd = Some((msg, now, 3.5));
         } else {
             match resume {
                 Resume::Resumed(pos) => {

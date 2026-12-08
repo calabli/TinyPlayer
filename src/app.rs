@@ -173,6 +173,9 @@ pub struct App {
     /// A video the main player takes over from a multi-view slot: it carries
     /// on from this position (and pause state) once loaded.
     take_over: Option<(String, f64, bool)>,
+    /// A favorite opened from the favorites: it starts at the moment it was
+    /// favorited at, whatever the resume setting.
+    start_at: Option<(String, f64)>,
 }
 
 impl App {
@@ -294,6 +297,7 @@ impl App {
             multi: MultiView::default(),
             multi_drop: Vec::new(),
             take_over: None,
+            start_at: None,
         }
     }
 
@@ -493,11 +497,18 @@ impl App {
 
     /// Ctrl+D / the player's star: favorite the current file.
     fn toggle_favorite(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.player.as_ref().map(|p| p.state.path.clone()) else { return };
-        match self.library.toggle_favorite_path(&path) {
+        let Some((path, pos)) = self.player.as_ref().map(|p| (p.state.path.clone(), p.state.position)) else { return };
+        // The moment it's at, unless that's the very start.
+        let at = (pos.is_finite() && pos >= 1.0).then_some(pos);
+        match self.library.toggle_favorite_path(&path, at) {
             Some(on) => {
                 self.current_fav = Some(on);
-                self.show_osd(ctx, if on { tr("★ Added to favorites") } else { tr("Removed from favorites") });
+                let msg = match (on, at) {
+                    (true, Some(at)) => tf("★ Added to favorites at {}", &[&fmt_time(at)]),
+                    (true, None) => tr("★ Added to favorites").to_owned(),
+                    (false, _) => tr("Removed from favorites").to_owned(),
+                };
+                self.show_osd(ctx, msg);
             }
             None => self.show_osd(ctx, tr("Only library videos can be favorited")),
         }

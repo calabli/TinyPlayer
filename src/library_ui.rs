@@ -76,6 +76,8 @@ enum Sort {
 pub enum Action {
     None,
     Play(String),
+    /// Play from this moment: a favorite noted where it was favorited.
+    PlayAt(String, f64),
     /// Queue these files in order and start with the first.
     PlayAll(Vec<String>),
     AddFolder,
@@ -278,12 +280,12 @@ impl LibraryView {
         Some(lib.is_favorite(id))
     }
 
-    /// Quick favorite for the player. Returns the new state, or None if the
-    /// file isn't in the library.
-    pub fn toggle_favorite_path(&mut self, path: &str) -> Option<bool> {
+    /// Quick favorite for the player, noting the moment `at`. Returns the
+    /// new state, or None if the file isn't in the library.
+    pub fn toggle_favorite_path(&mut self, path: &str, at: Option<f64>) -> Option<bool> {
         let lib = self.lib.as_ref()?;
         let id = lib.video_id_for_path(path)?;
-        let on = lib.toggle_favorite(id);
+        let on = lib.toggle_favorite(id, at);
         self.dirty = true;
         Some(on)
     }
