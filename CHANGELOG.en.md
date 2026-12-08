@@ -4,6 +4,11 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.53
+
+- Hovering a row in the playlist shows a card with the full file name, its folder, the file size and the duration
+- After "Restart now" for an update, the new version goes on with the video that was playing, from where it was (this takes effect from the next update on, as the old version starts it)
+
 ## 0.1.52
 
 - With shuffle and list loop both on, deleting the last video in the shuffle order keeps playing the others instead of sometimes stopping
