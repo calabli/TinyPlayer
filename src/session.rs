@@ -16,6 +16,11 @@ const MIN_RESUME_POS: f64 = 5.0;
 const SAVE_EVERY_SECS: f64 = 10.0;
 /// Gaps longer than this between ticks (sleep, hung frame) aren't watch time.
 const MAX_TICK: f64 = 1.0;
+/// The file playing when TinyPlayer restarted to update, with when.
+const REOPEN_KEY: &str = "reopen_after_update";
+/// An update restart takes seconds; a value older than this is from a
+/// relaunch that never happened, and isn't reopened on a later start.
+const REOPEN_WITHIN_SECS: i64 = 600;
 
 /// What the UI should do right after a file loads.
 pub enum Resume {
@@ -55,13 +60,15 @@ pub struct Tracker {
     /// Settings the database was too busy to take, and when that was tried.
     unsaved_since: Option<Instant>,
     watch: Watcher,
+    /// Reopened after an update restart: resumes without asking.
+    resume_once: Option<String>,
 }
 
 impl Tracker {
     pub fn new() -> Self {
         let store = Store::open_default().ok();
         let settings = store.as_ref().map(|s| s.load_settings()).unwrap_or_default();
-        let tracker = Self { store, settings, incognito: false, current: None, last_tick: None, unsaved_since: None, watch: Watcher::default() };
+        let tracker = Self { store, settings, incognito: false, current: None, last_tick: None, unsaved_since: None, watch: Watcher::default(), resume_once: None };
         // If the app crashed last time, "clear on exit" never ran — do it now.
         // Not from a further window: that would wipe what the first one is using.
         if tracker.settings.clear_on_exit
@@ -76,7 +83,7 @@ impl Tracker {
     /// the main one, but without the startup clean-up `new` does (that must
     /// run once per launch, not every time a pane opens).
     pub fn for_pane(settings: Settings, incognito: bool) -> Self {
-        Self { store: Store::open_default().ok(), settings, incognito, current: None, last_tick: None, unsaved_since: None, watch: Watcher::default() }
+        Self { store: Store::open_default().ok(), settings, incognito, current: None, last_tick: None, unsaved_since: None, watch: Watcher::default(), resume_once: None }
     }
 
     fn writes_enabled(&self) -> bool {
@@ -120,9 +127,39 @@ impl Tracker {
         self.unsaved_since = (!s.save_settings(&self.settings, wait)).then(Instant::now);
     }
 
+    /// Before restarting into an update: the file to reopen on the next
+    /// start. Not in private mode, which writes nothing.
+    pub fn reopen_after_update(&self, path: &str) {
+        if let (Some(s), false) = (&self.store, self.incognito) {
+            s.set_value(REOPEN_KEY, &format!("{}\t{path}", history::now_secs()));
+        }
+    }
+
+    /// On start: the file an update restart left to reopen, if that was
+    /// just now. When it loads it picks up where it was, without asking.
+    pub fn take_reopen(&mut self) -> Option<String> {
+        let s = self.store.as_ref()?;
+        let value = s.get_value(REOPEN_KEY).filter(|v| !v.is_empty())?;
+        s.set_value(REOPEN_KEY, "");
+        let (at, path) = value.split_once('\t')?;
+        let age = at.parse::<i64>().ok().map(|at| history::now_secs() - at)?;
+        if !(0..REOPEN_WITHIN_SECS).contains(&age) || path.is_empty() {
+            return None;
+        }
+        self.resume_once = Some(path.to_owned());
+        Some(path.to_owned())
+    }
+
+    /// This start opens something else: what [`Self::take_reopen`] found
+    /// goes by the usual resume setting.
+    pub fn forget_reopen(&mut self) {
+        self.resume_once = None;
+    }
+
     /// Call when mpv reports a newly loaded file. Returns the resume action;
     /// the caller performs the seek for [`Resume::Resumed`].
     pub fn file_loaded(&mut self, state: &State) -> Resume {
+        let reopened = self.resume_once.take().is_some_and(|p| p == state.path);
         self.finish();
         let key = history::file_key(&state.path);
         let plays = match (&self.store, &key) {
@@ -156,6 +193,8 @@ impl Tracker {
         }
         match self.settings.resume_mode {
             ResumeMode::Auto => Resume::Resumed(position),
+            // Reopened after an update restart: carry on without asking.
+            ResumeMode::Ask if reopened => Resume::Resumed(position),
             ResumeMode::Ask => Resume::Ask(position),
             ResumeMode::Start => Resume::None,
         }
@@ -277,6 +316,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_file_playing_at_an_update_restart_reopens_where_it_was() {
+        let dir = std::env::temp_dir().join(format!("tinyplayer-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("video.mp4");
+        std::fs::write(&file, b"sample").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let key = history::file_key(&path).unwrap();
+        let mut tracker = Tracker {
+            store: Some(Store::open(std::path::Path::new(":memory:")).unwrap()),
+            // Even when it would otherwise ask first.
+            settings: Settings { remember: true, resume_mode: ResumeMode::Ask, ..Settings::default() },
+            incognito: false,
+            current: None,
+            last_tick: None,
+            unsaved_since: None,
+            watch: Watcher::default(),
+            resume_once: None,
+        };
+        tracker.store.as_ref().unwrap().save_position(&key, &path, "video", 90.0, 600.0);
+        tracker.reopen_after_update(&path);
+
+        assert_eq!(tracker.take_reopen().as_deref(), Some(path.as_str()));
+        assert_eq!(tracker.take_reopen(), None, "only once");
+        let state = State { path: path.clone(), duration: 600.0, ..Default::default() };
+        assert!(matches!(tracker.file_loaded(&state), Resume::Resumed(p) if p == 90.0));
+        // Opening it again later asks, as usual.
+        assert!(matches!(tracker.file_loaded(&state), Resume::Ask(_)));
+
+        // "Start from the beginning" still wins.
+        tracker.settings.resume_mode = ResumeMode::Start;
+        tracker.reopen_after_update(&path);
+        assert!(tracker.take_reopen().is_some());
+        assert!(matches!(tracker.file_loaded(&state), Resume::None));
+        tracker.settings.resume_mode = ResumeMode::Ask;
+
+        // A start that opens another file takes the value, but doesn't use it.
+        tracker.reopen_after_update(&path);
+        assert!(tracker.take_reopen().is_some());
+        tracker.forget_reopen();
+        assert!(matches!(tracker.file_loaded(&state), Resume::Ask(_)));
+        assert_eq!(tracker.take_reopen(), None);
+
+        // A value left by a relaunch that never happened is too old.
+        let s = tracker.store.as_ref().unwrap();
+        s.set_value(REOPEN_KEY, &format!("{}\t{path}", history::now_secs() - REOPEN_WITHIN_SECS - 1));
+        assert_eq!(tracker.take_reopen(), None);
+        // Private mode leaves nothing behind.
+        tracker.incognito = true;
+        tracker.reopen_after_update(&path);
+        assert_eq!(tracker.take_reopen(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn leaving_private_mode_does_not_save_private_progress() {
         let dir = std::env::temp_dir().join(format!("tinyplayer-private-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -292,6 +385,7 @@ mod tests {
             last_tick: None,
             unsaved_since: None,
             watch: Watcher::default(),
+            resume_once: None,
         };
         tracker.set_incognito(true);
         let state = State { path, position: 90.0, duration: 600.0, ..Default::default() };

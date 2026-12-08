@@ -88,6 +88,10 @@ impl App {
     pub(super) fn restart_to_update(&mut self, ctx: &egui::Context) {
         let Some(prepared) = self.updates.checker.take_prepared() else { return };
         if update::install(&prepared, true) {
+            // The new version opens it again and goes on from here.
+            if let Some(p) = self.player.as_ref().filter(|p| !p.state.idle && !self.multi.on) {
+                self.tracker.reopen_after_update(&p.state.path);
+            }
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {
             self.show_osd(ctx, tr("Couldn't install the update"));
