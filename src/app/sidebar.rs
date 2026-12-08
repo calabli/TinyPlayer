@@ -330,6 +330,17 @@ impl App {
                 self.side.popup = Some(egui::Popup::default_response_id(&resp));
             }
 
+            let popup_open = self.side.popup.is_some_and(|id| egui::Popup::is_id_open(&ctx, id));
+            let resp = if dragging || popup_open || !resp.hovered() {
+                resp
+            } else {
+                let item = &self.playlist.items[i];
+                let size = self.side.metadata.size(&item.path);
+                let duration = self.side.metadata.duration(&item.path);
+                let (title, path) = (item.title.clone(), item.path.clone());
+                resp.on_hover_ui(|ui| row_details(ui, &title, &path, size, duration))
+            };
+
             if resp.drag_started() {
                 self.side.drag_from = Some(i);
             } else if resp.clicked() && action.is_none() {
@@ -493,5 +504,32 @@ impl App {
             self.side.reveal_until = ctx.input(|i| i.time) + HIDE_AFTER;
         }
         self.side.marks = marks;
+    }
+}
+
+/// The hover card of a playlist row: the whole name, where it is, and its
+/// size and length, as the row itself only has room for part of the name.
+fn row_details(ui: &mut egui::Ui, title: &str, path: &str, size: Option<u64>, duration: Option<f64>) {
+    ui.set_max_width(360.0);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let wrapped = |ui: &mut egui::Ui, text: egui::RichText| {
+        ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap));
+    };
+    wrapped(ui, egui::RichText::new(title).size(12.5).color(TEXT));
+    let place = if path.contains("://") {
+        Some(path.to_owned())
+    } else {
+        std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).filter(|d| !d.is_empty())
+    };
+    if let Some(place) = place {
+        wrapped(ui, egui::RichText::new(place).size(11.0).color(TEXT_3));
+    }
+    let facts = [
+        size.map(|b| crate::recycle_page::size_text(b as i64)),
+        duration.map(fmt_time),
+    ];
+    let facts = facts.into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+    if !facts.is_empty() {
+        ui.label(egui::RichText::new(facts).size(11.0).color(TEXT_2).monospace());
     }
 }

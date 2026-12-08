@@ -47,6 +47,9 @@ impl Drop for Scan {
 pub(super) struct PlaylistMetadata {
     durations: HashMap<String, Option<f64>>,
     sizes: HashMap<String, Option<u64>>,
+    /// Sizes read for the hover card. Kept apart from `sizes`, so sorting by
+    /// size still reads every file afresh.
+    hover_sizes: HashMap<String, Option<u64>>,
     scan: Option<Scan>,
 }
 
@@ -63,6 +66,19 @@ impl PlaylistMetadata {
 
     pub(super) fn duration(&self, path: &str) -> Option<f64> {
         self.durations.get(path).copied().flatten()
+    }
+
+    /// The file's size for the hover card, read once and kept; None for
+    /// streams and missing files. A size a sort has read is used as is.
+    pub(super) fn size(&mut self, path: &str) -> Option<u64> {
+        if let Some(size) = self.sizes.get(path).or_else(|| self.hover_sizes.get(path)) {
+            return *size;
+        }
+        let size = (!path.contains("://"))
+            .then(|| std::fs::metadata(Path::new(path)).ok().filter(|m| m.is_file()).map(|m| m.len()))
+            .flatten();
+        self.hover_sizes.insert(path.to_owned(), size);
+        size
     }
 
     pub(super) fn sorting(&self) -> bool {
@@ -207,6 +223,7 @@ mod tests {
         let metadata = PlaylistMetadata {
             durations: HashMap::from([(paths[0].clone(), Some(30.0)), (paths[2].clone(), Some(60.0))]),
             sizes: HashMap::from([(paths[0].clone(), Some(500)), (paths[2].clone(), Some(100))]),
+            hover_sizes: HashMap::new(),
             scan: None,
         };
         metadata.apply_sort(&mut playlist, Sort { by: SortBy::Duration, descending: true });
@@ -219,5 +236,25 @@ mod tests {
         assert_eq!(playlist.items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
             ["long.mp4", "short.mp4", "unknown.mp4"]);
         assert_eq!(playlist.current, Some(1));
+    }
+
+    #[test]
+    fn size_is_read_once_and_is_none_for_streams_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!("tp-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.mp4");
+        std::fs::write(&file, [0u8; 1234]).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let mut metadata = PlaylistMetadata::default();
+        assert_eq!(metadata.size(&path), Some(1234));
+        // Kept: a later change on disk doesn't show until the list is reset.
+        std::fs::write(&file, [0u8; 10]).unwrap();
+        assert_eq!(metadata.size(&path), Some(1234));
+        assert_eq!(metadata.size(&dir.join("missing.mp4").to_string_lossy()), None);
+        assert_eq!(metadata.size(&dir.to_string_lossy()), None);
+        assert_eq!(metadata.size("https://example.com/a.mp4"), None);
+        // Hovering doesn't spare a size sort from reading the file.
+        assert!(metadata.sizes.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
