@@ -4,6 +4,13 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.54
+
+- Favoriting with the star or Ctrl/⌘+D while playing notes the moment it was at. In the favorites, the card shows that moment, and playing it starts there
+- With several windows open, "Restart now" for an update also goes on with the video that was playing
+- With "clear on exit" on, an update restart no longer leaves the playing file's path behind
+- The playlist hover card reads the file size without holding up the window, and shows a file's new size when it grows
+
 ## 0.1.53
 
 - Hovering a row in the playlist shows a card with the full file name, its folder, the file size and the duration
