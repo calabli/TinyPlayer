@@ -1,11 +1,11 @@
 //! Reads playlist sort keys and visible durations off the UI thread.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -43,13 +43,45 @@ impl Drop for Scan {
     }
 }
 
+/// A hover card's size older than this is read again, so a file that is still
+/// being copied or was replaced shows its size now.
+const HOVER_SIZE_FRESH: Duration = Duration::from_secs(5);
+
+/// Reads file sizes for the hover card on a thread of its own: a stat on a
+/// sleeping or vanished network share can block for seconds.
+struct SizeReader {
+    ask: Sender<String>,
+    answers: Receiver<(String, Option<u64>)>,
+}
+
+impl SizeReader {
+    fn spawn(ctx: &egui::Context) -> Option<Self> {
+        let (ask, questions) = mpsc::channel::<String>();
+        let (tell, answers) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::Builder::new().name("playlist-size".into()).spawn(move || {
+            for path in questions {
+                let size = std::fs::metadata(Path::new(&path)).ok().filter(|m| m.is_file()).map(|m| m.len());
+                if tell.send((path, size)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        }).ok()?;
+        Some(Self { ask, answers })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PlaylistMetadata {
     durations: HashMap<String, Option<f64>>,
     sizes: HashMap<String, Option<u64>>,
-    /// Sizes read for the hover card. Kept apart from `sizes`, so sorting by
-    /// size still reads every file afresh.
-    hover_sizes: HashMap<String, Option<u64>>,
+    /// Sizes read for the hover card, and when. Kept apart from `sizes`, so
+    /// sorting by size still reads every file afresh.
+    hover_sizes: HashMap<String, (Option<u64>, Instant)>,
+    /// Paths handed to the reader and not answered yet.
+    hover_asked: HashSet<String>,
+    reader: Option<SizeReader>,
     scan: Option<Scan>,
 }
 
@@ -68,17 +100,33 @@ impl PlaylistMetadata {
         self.durations.get(path).copied().flatten()
     }
 
-    /// The file's size for the hover card, read once and kept; None for
-    /// streams and missing files. A size a sort has read is used as is.
-    pub(super) fn size(&mut self, path: &str) -> Option<u64> {
-        if let Some(size) = self.sizes.get(path).or_else(|| self.hover_sizes.get(path)) {
-            return *size;
+    /// The file's size for the hover card, as last read; None for streams,
+    /// missing files and sizes not read yet. Reads it in the background when
+    /// unknown or a few seconds old, and repaints when it's in.
+    pub(super) fn size(&mut self, ctx: &egui::Context, path: &str) -> Option<u64> {
+        if path.contains("://") {
+            return None;
         }
-        let size = (!path.contains("://"))
-            .then(|| std::fs::metadata(Path::new(path)).ok().filter(|m| m.is_file()).map(|m| m.len()))
-            .flatten();
-        self.hover_sizes.insert(path.to_owned(), size);
-        size
+        let known = self.hover_sizes.get(path).copied();
+        let fresh = known.is_some_and(|(_, at)| at.elapsed() < HOVER_SIZE_FRESH);
+        if !fresh && !self.hover_asked.contains(path) {
+            if self.reader.is_none() {
+                self.reader = SizeReader::spawn(ctx);
+            }
+            if self.reader.as_ref().is_some_and(|r| r.ask.send(path.to_owned()).is_ok()) {
+                self.hover_asked.insert(path.to_owned());
+            }
+        }
+        known.and_then(|(size, _)| size)
+    }
+
+    /// Takes in the sizes the reader has answered.
+    fn take_sizes(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        while let Ok((path, size)) = reader.answers.try_recv() {
+            self.hover_asked.remove(&path);
+            self.hover_sizes.insert(path, (size, Instant::now()));
+        }
     }
 
     pub(super) fn sorting(&self) -> bool {
@@ -120,6 +168,7 @@ impl PlaylistMetadata {
 
     /// Returns true when a background sort has been applied.
     pub(super) fn poll(&mut self, ctx: &egui::Context, playlist: &mut Playlist) -> bool {
+        self.take_sizes();
         let Some(scan) = &self.scan else { return false };
         if scan.sort.is_some_and(|(_, generation)| generation != playlist.generation()) {
             self.scan = None;
@@ -223,8 +272,7 @@ mod tests {
         let metadata = PlaylistMetadata {
             durations: HashMap::from([(paths[0].clone(), Some(30.0)), (paths[2].clone(), Some(60.0))]),
             sizes: HashMap::from([(paths[0].clone(), Some(500)), (paths[2].clone(), Some(100))]),
-            hover_sizes: HashMap::new(),
-            scan: None,
+            ..PlaylistMetadata::default()
         };
         metadata.apply_sort(&mut playlist, Sort { by: SortBy::Duration, descending: true });
         assert_eq!(playlist.items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
@@ -239,20 +287,45 @@ mod tests {
     }
 
     #[test]
-    fn size_is_read_once_and_is_none_for_streams_and_missing_files() {
+    fn hover_sizes_are_read_in_the_background_and_refreshed() {
         let dir = std::env::temp_dir().join(format!("tp-size-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.mp4");
         std::fs::write(&file, [0u8; 1234]).unwrap();
         let path = file.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
         let mut metadata = PlaylistMetadata::default();
-        assert_eq!(metadata.size(&path), Some(1234));
-        // Kept: a later change on disk doesn't show until the list is reset.
+        // Asks until the reader answers; returns what the card then shows.
+        let settle = |m: &mut PlaylistMetadata, p: &str| {
+            for _ in 0..200 {
+                m.take_sizes();
+                if !m.hover_asked.contains(p) {
+                    return m.size(&ctx, p);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("no answer for {p}");
+        };
+
+        assert_eq!(metadata.size(&ctx, &path), None, "not read yet");
+        assert_eq!(settle(&mut metadata, &path), Some(1234));
+        // Fresh: kept, not asked again.
         std::fs::write(&file, [0u8; 10]).unwrap();
-        assert_eq!(metadata.size(&path), Some(1234));
-        assert_eq!(metadata.size(&dir.join("missing.mp4").to_string_lossy()), None);
-        assert_eq!(metadata.size(&dir.to_string_lossy()), None);
-        assert_eq!(metadata.size("https://example.com/a.mp4"), None);
+        assert_eq!(metadata.size(&ctx, &path), Some(1234));
+        assert!(metadata.hover_asked.is_empty());
+        // A few seconds old: read again, showing the old size meanwhile.
+        metadata.hover_sizes.get_mut(&path).unwrap().1 = Instant::now() - HOVER_SIZE_FRESH;
+        assert_eq!(metadata.size(&ctx, &path), Some(1234));
+        assert_eq!(settle(&mut metadata, &path), Some(10));
+
+        let missing = dir.join("missing.mp4").to_string_lossy().into_owned();
+        metadata.size(&ctx, &missing);
+        assert_eq!(settle(&mut metadata, &missing), None);
+        let folder = dir.to_string_lossy().into_owned();
+        metadata.size(&ctx, &folder);
+        assert_eq!(settle(&mut metadata, &folder), None);
+        assert_eq!(metadata.size(&ctx, "https://example.com/a.mp4"), None);
+        assert!(!metadata.hover_asked.contains("https://example.com/a.mp4"));
         // Hovering doesn't spare a size sort from reading the file.
         assert!(metadata.sizes.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();

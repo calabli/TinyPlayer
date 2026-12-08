@@ -335,7 +335,7 @@ impl App {
                 resp
             } else {
                 let item = &self.playlist.items[i];
-                let size = self.side.metadata.size(&item.path);
+                let size = self.side.metadata.size(&ctx, &item.path);
                 let duration = self.side.metadata.duration(&item.path);
                 let (title, path) = (item.title.clone(), item.path.clone());
                 resp.on_hover_ui(|ui| row_details(ui, &title, &path, size, duration))

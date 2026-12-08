@@ -21,6 +21,19 @@ const REOPEN_KEY: &str = "reopen_after_update";
 /// An update restart takes seconds; a value older than this is from a
 /// relaunch that never happened, and isn't reopened on a later start.
 const REOPEN_WITHIN_SECS: i64 = 600;
+/// How long after start a reopened file still resumes without asking: if it
+/// can't load by then (a drive not mounted yet), a later open asks as usual.
+const RESUME_ONCE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// On start: the file an update restart left to reopen, if that was just
+/// now. Taken on every start, so it can't turn up on a later one.
+pub fn take_reopen(store: &Store) -> Option<String> {
+    let value = store.get_value(REOPEN_KEY).filter(|v| !v.is_empty())?;
+    store.set_value(REOPEN_KEY, "");
+    let (at, path) = value.split_once('\t')?;
+    let age = at.parse::<i64>().ok().map(|at| history::now_secs() - at)?;
+    ((0..REOPEN_WITHIN_SECS).contains(&age) && !path.is_empty()).then(|| path.to_owned())
+}
 
 /// What the UI should do right after a file loads.
 pub enum Resume {
@@ -60,8 +73,9 @@ pub struct Tracker {
     /// Settings the database was too busy to take, and when that was tried.
     unsaved_since: Option<Instant>,
     watch: Watcher,
-    /// Reopened after an update restart: resumes without asking.
-    resume_once: Option<String>,
+    /// Reopened after an update restart, and since when: resumes without
+    /// asking if it loads soon.
+    resume_once: Option<(String, Instant)>,
 }
 
 impl Tracker {
@@ -128,38 +142,25 @@ impl Tracker {
     }
 
     /// Before restarting into an update: the file to reopen on the next
-    /// start. Not in private mode, which writes nothing.
+    /// start. Not in private mode, which writes nothing, nor with "clear on
+    /// exit", which leaves no trace of what was watched.
     pub fn reopen_after_update(&self, path: &str) {
-        if let (Some(s), false) = (&self.store, self.incognito) {
+        if let (Some(s), false) = (&self.store, self.incognito || self.settings.clear_on_exit) {
             s.set_value(REOPEN_KEY, &format!("{}\t{path}", history::now_secs()));
         }
     }
 
-    /// On start: the file an update restart left to reopen, if that was
-    /// just now. When it loads it picks up where it was, without asking.
-    pub fn take_reopen(&mut self) -> Option<String> {
-        let s = self.store.as_ref()?;
-        let value = s.get_value(REOPEN_KEY).filter(|v| !v.is_empty())?;
-        s.set_value(REOPEN_KEY, "");
-        let (at, path) = value.split_once('\t')?;
-        let age = at.parse::<i64>().ok().map(|at| history::now_secs() - at)?;
-        if !(0..REOPEN_WITHIN_SECS).contains(&age) || path.is_empty() {
-            return None;
-        }
-        self.resume_once = Some(path.to_owned());
-        Some(path.to_owned())
-    }
-
-    /// This start opens something else: what [`Self::take_reopen`] found
-    /// goes by the usual resume setting.
-    pub fn forget_reopen(&mut self) {
-        self.resume_once = None;
+    /// This start reopens `path` after an update restart: when it loads, it
+    /// picks up where it was without asking.
+    pub fn resume_without_asking(&mut self, path: String) {
+        self.resume_once = Some((path, Instant::now()));
     }
 
     /// Call when mpv reports a newly loaded file. Returns the resume action;
     /// the caller performs the seek for [`Resume::Resumed`].
     pub fn file_loaded(&mut self, state: &State) -> Resume {
-        let reopened = self.resume_once.take().is_some_and(|p| p == state.path);
+        let reopened = self.resume_once.take()
+            .is_some_and(|(p, at)| p == state.path && at.elapsed() < RESUME_ONCE_FOR);
         self.finish();
         let key = history::file_key(&state.path);
         let plays = match (&self.store, &key) {
@@ -335,37 +336,43 @@ mod tests {
             resume_once: None,
         };
         tracker.store.as_ref().unwrap().save_position(&key, &path, "video", 90.0, 600.0);
+        let reopen = |t: &Tracker| take_reopen(t.store.as_ref().unwrap());
         tracker.reopen_after_update(&path);
 
-        assert_eq!(tracker.take_reopen().as_deref(), Some(path.as_str()));
-        assert_eq!(tracker.take_reopen(), None, "only once");
+        assert_eq!(reopen(&tracker).as_deref(), Some(path.as_str()));
+        assert_eq!(reopen(&tracker), None, "only once");
+        tracker.resume_without_asking(path.clone());
         let state = State { path: path.clone(), duration: 600.0, ..Default::default() };
         assert!(matches!(tracker.file_loaded(&state), Resume::Resumed(p) if p == 90.0));
         // Opening it again later asks, as usual.
         assert!(matches!(tracker.file_loaded(&state), Resume::Ask(_)));
 
-        // "Start from the beginning" still wins.
+        // "Restart" (from the beginning) still wins.
         tracker.settings.resume_mode = ResumeMode::Start;
-        tracker.reopen_after_update(&path);
-        assert!(tracker.take_reopen().is_some());
+        tracker.resume_without_asking(path.clone());
         assert!(matches!(tracker.file_loaded(&state), Resume::None));
         tracker.settings.resume_mode = ResumeMode::Ask;
 
-        // A start that opens another file takes the value, but doesn't use it.
-        tracker.reopen_after_update(&path);
-        assert!(tracker.take_reopen().is_some());
-        tracker.forget_reopen();
+        // Another file loading first uses up the flag.
+        tracker.resume_without_asking("elsewhere.mp4".into());
         assert!(matches!(tracker.file_loaded(&state), Resume::Ask(_)));
-        assert_eq!(tracker.take_reopen(), None);
+        // A reopen that couldn't load in time (a drive not mounted yet)
+        // doesn't skip the question when the file is opened much later.
+        tracker.resume_once = Some((path.clone(), Instant::now() - RESUME_ONCE_FOR - std::time::Duration::from_secs(1)));
+        assert!(matches!(tracker.file_loaded(&state), Resume::Ask(_)));
 
         // A value left by a relaunch that never happened is too old.
         let s = tracker.store.as_ref().unwrap();
         s.set_value(REOPEN_KEY, &format!("{}\t{path}", history::now_secs() - REOPEN_WITHIN_SECS - 1));
-        assert_eq!(tracker.take_reopen(), None);
-        // Private mode leaves nothing behind.
+        assert_eq!(reopen(&tracker), None);
+        // Private mode and "clear on exit" leave nothing behind.
         tracker.incognito = true;
         tracker.reopen_after_update(&path);
-        assert_eq!(tracker.take_reopen(), None);
+        assert_eq!(reopen(&tracker), None);
+        tracker.incognito = false;
+        tracker.settings.clear_on_exit = true;
+        tracker.reopen_after_update(&path);
+        assert_eq!(reopen(&tracker), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

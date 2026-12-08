@@ -176,7 +176,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<String>, listener: Option<std::net::TcpListener>) -> Self {
+    /// `reopened` is the file an update restart left to reopen, already in
+    /// `files`: it resumes without asking.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        files: Vec<String>,
+        reopened: Option<String>,
+        listener: Option<std::net::TcpListener>,
+    ) -> Self {
         let (player, error) = match Player::new() {
             Ok(p) => {
                 let ctx = cc.egui_ctx.clone();
@@ -199,11 +206,9 @@ impl App {
             Some(rx)
         };
         let mut tracker = Tracker::new();
-        // Restarted to update: back to what was playing, unless this start
-        // was to open something else. Taken either way, so it can't turn up
-        // on a later start.
-        let reopen = if crate::single_instance::is_extra() { None } else { tracker.take_reopen() };
-        let files = if files.is_empty() { reopen.into_iter().collect() } else { tracker.forget_reopen(); files };
+        if let Some(path) = reopened {
+            tracker.resume_without_asking(path);
+        }
         let device_volumes = DeviceVolumes::new(tracker.store.as_ref().map(|s| s.device_volumes()).unwrap_or_default());
         let library_lock = tracker.store.as_ref().and_then(|s| s.get_value(library_lock::SETTING)).filter(|v| !v.is_empty());
         crate::i18n::set_language(&tracker.settings.language);

@@ -85,6 +85,15 @@ fn main() -> eframe::Result {
     mac_open::install();
 
     let store = history::Store::open_default().ok();
+    // Restarted to update: back to what was playing, unless this start opens
+    // something else. Taken on every start, extra and forwarding ones too,
+    // so it can't turn up later; a forwarding start hands it to the window
+    // that's running.
+    let reopen = store.as_ref().and_then(session::take_reopen);
+    let (files, reopened) = match reopen {
+        Some(path) if files.is_empty() => (vec![path.clone()], Some(path)),
+        _ => (files, None),
+    };
     let several = store.as_ref().and_then(|s| s.get_value("multi_window")).is_some_and(|v| v == "1");
 
     // Already running? Hand the files to that window and exit, unless
@@ -140,6 +149,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "TinyPlayer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, files, listener)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, files, reopened, listener)))),
     )
 }
