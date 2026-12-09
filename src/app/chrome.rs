@@ -350,7 +350,7 @@ impl App {
             match self.library.show(ui, stage) {
                 LibAction::Play(path) => self.pending_open.push(path),
                 LibAction::PlayAt(path, at) => {
-                    self.start_at = Some((path.clone(), at));
+                    self.next_start = Some((path.clone(), StartFrom::Favorite(at)));
                     self.pending_open.push(path);
                 }
                 LibAction::PlayAll(paths) => self.play_all(&paths),
@@ -406,11 +406,11 @@ impl App {
         }
         let right_gap = stage.right() - sw_left + 18.0;
         let local = crate::library_ui::is_local_file(&s.path);
-        let buttons = usize::from(self.current_fav.is_some()) + 2 * usize::from(local);
+        let buttons = usize::from(self.now.fav.is_some()) + 2 * usize::from(local);
         let show_title = frameless || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let title_right = draw_top_bar(painter, stage, s, plays, private, alpha, right_gap, buttons, show_title, self.current_size);
+        let title_right = draw_top_bar(painter, stage, s, plays, private, alpha, right_gap, buttons, show_title, self.now.size);
         let mut button_x = title_right;
-        if let Some(fav) = self.current_fav {
+        if let Some(fav) = self.now.fav {
             if fav_button(ui, stage, button_x, fav, alpha) {
                 let ctx = ui.ctx().clone();
                 self.toggle_favorite(&ctx);
@@ -440,7 +440,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let FrameLayout { full, stage, now, pointer, frameless, beside_sidebar, show_side, edge_handle, .. } = *lay;
         let mut window_controls_alpha = 0.0;
-        let resume_hover = self.resume_prompt.is_some_and(|(_, at)| now - at <= RESUME_PROMPT_SECS);
+        let resume_hover = self.now.resume_prompt.is_some_and(|(_, at)| now - at <= RESUME_PROMPT_SECS);
         let (at_top, at_bottom) = playback_edges(stage, pointer, frameless && resume_hover);
         let bottom_engaged = self.seek_preview.is_some()
             || self.speed_menu

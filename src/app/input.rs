@@ -125,18 +125,18 @@ impl App {
     }
 
     fn handle_resume_key(&mut self, ctx: &egui::Context, key: Key) -> bool {
-        let Some((pos, _)) = self.resume_prompt else { return false };
+        let Some((pos, _)) = self.now.resume_prompt else { return false };
         match key {
             Key::Enter => {
                 if let Some(player) = &self.player {
                     player.seek_to(pos, true);
                 }
-                self.resume_prompt = None;
+                self.now.resume_prompt = None;
                 self.show_osd(ctx, format!("RESUME  {}", fmt_time(pos)));
                 true
             }
             Key::Escape => {
-                self.resume_prompt = None;
+                self.now.resume_prompt = None;
                 true
             }
             _ => false,
@@ -160,7 +160,7 @@ impl App {
             Key::Backspace if cmd && !s.idle => self.bin_playing(ctx),
             Key::Home if !s.idle => {
                 player.seek_to(0.0, true);
-                self.resume_prompt = None;
+                self.now.resume_prompt = None;
                 self.show_osd(ctx, "SEEK  00:00");
             }
             Key::Space | Key::K if !cmd && !s.idle => {

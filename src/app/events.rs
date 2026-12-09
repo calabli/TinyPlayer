@@ -8,48 +8,50 @@ impl App {
     /// where it was left (or carry on from a multi-view slot).
     pub(super) fn on_file_loaded(&mut self, now: f64) {
         let Some(player) = &mut self.player else { return };
-        self.resume_prompt = None;
-        self.current_fav = self.library.is_favorite_path(&player.state.path);
-        self.current_size = crate::library_ui::is_local_file(&player.state.path)
-            .then(|| std::fs::metadata(&player.state.path).ok().map(|m| m.len()))
-            .flatten();
-        self.ab = AbLoop::default();
-        player.set_ab_loop(self.ab);
-        self.view = View::default();
-        player.set_view(self.view);
+        let path = &player.state.path;
+        let key = crate::history::file_key(path);
+        let bookmarks = match (&key, &self.tracker.store) {
+            (Some(k), Some(st)) => st.bookmarks(k),
+            _ => Vec::new(),
+        };
+        self.now = NowPlaying {
+            fav: self.library.is_favorite_path(path),
+            size: crate::library_ui::is_local_file(path)
+                .then(|| std::fs::metadata(path).ok().map(|m| m.len()))
+                .flatten(),
+            marks: Marks { key, chapters: player.chapters(), bookmarks },
+            ..NowPlaying::default()
+        };
+        player.set_ab_loop(self.now.ab);
+        player.set_view(self.now.view);
         if self.vr.format.take().is_some() {
             player.set_panorama(false, &self.tracker.settings);
         }
         self.vr.pending = true;
         self.quick.crop = Crop::Off;
         player.set_crop(None);
-        let key = crate::history::file_key(&player.state.path);
-        let bookmarks = match (&key, &self.tracker.store) {
-            (Some(k), Some(st)) => st.bookmarks(k),
-            _ => Vec::new(),
-        };
-        self.marks = Marks { key, chapters: player.chapters(), bookmarks };
         let resume = self.tracker.file_loaded(&player.state);
-        let taken = self.take_over.take().filter(|(path, _, _)| *path == player.state.path);
-        let start_at = self.start_at.take().filter(|(path, _)| *path == player.state.path);
-        if let Some((_, pos, paused)) = taken {
-            // Taken over from a multi-view slot: it just carries on.
-            player.seek_to(pos, true);
-            player.mpv.set_flag("pause", paused);
-        } else if let Some((_, at)) = start_at {
-            player.seek_to(at, true);
-            let msg = tf("From the favorited moment {} · Home to restart", &[&fmt_time(at)]);
-            self.osd = Some((msg, now, 3.5));
-        } else {
-            match resume {
+        let start = self.next_start.take().filter(|(p, _)| *p == player.state.path);
+        match start.map(|(_, s)| s) {
+            Some(StartFrom::TakeOver { position, paused }) => {
+                // Taken over from a multi-view slot: it just carries on.
+                player.seek_to(position, true);
+                player.mpv.set_flag("pause", paused);
+            }
+            Some(StartFrom::Favorite(at)) => {
+                player.seek_to(at, true);
+                let msg = tf("From the favorited moment {} · Home to restart", &[&fmt_time(at)]);
+                self.osd = Some((msg, now, 3.5));
+            }
+            None => match resume {
                 Resume::Resumed(pos) => {
                     player.seek_to(pos, true);
                     let msg = tf("Resumed at {} · Home to restart", &[&fmt_time(pos)]);
                     self.osd = Some((msg, now, 3.5));
                 }
-                Resume::Ask(pos) => self.resume_prompt = Some((pos, now)),
+                Resume::Ask(pos) => self.now.resume_prompt = Some((pos, now)),
                 Resume::None => {}
-            }
+            },
         }
     }
 

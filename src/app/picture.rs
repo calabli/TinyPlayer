@@ -17,10 +17,10 @@ pub(super) struct Panoramic {
 impl App {
     pub(super) fn apply_view(&mut self, ctx: &egui::Context, osd: bool) {
         if let Some(p) = &self.player {
-            p.set_view(self.view);
+            p.set_view(self.now.view);
         }
         if osd {
-            self.show_osd(ctx, tf("Zoom  {}%", &[&self.view.percent()]));
+            self.show_osd(ctx, tf("Zoom  {}%", &[&self.now.view.percent()]));
         }
     }
 
@@ -32,7 +32,7 @@ impl App {
                 self.show_osd(ctx, tf("Field of view  {}°", &[&self.vr.look.fov_degrees()]));
             }
         } else {
-            self.view.zoom_by(delta);
+            self.now.view.zoom_by(delta);
             self.apply_view(ctx, osd);
         }
     }
@@ -44,7 +44,7 @@ impl App {
                 self.show_osd(ctx, tf("Field of view  {}°", &[&self.vr.look.fov_degrees()]));
             }
         } else {
-            self.view = View::default();
+            self.now.view = View::default();
             self.apply_view(ctx, osd);
         }
     }
@@ -56,10 +56,10 @@ impl App {
             self.vr.look = vr::Look::default();
         }
         self.vr.format = format;
-        self.view = View::default();
+        self.now.view = View::default();
         self.quick.crop = Crop::Off;
         let Some(p) = &self.player else { return };
-        p.set_view(self.view);
+        p.set_view(self.now.view);
         p.set_crop(None);
         p.set_panorama(format.is_some(), &self.tracker.settings);
         if remember && !self.tracker.incognito
@@ -149,7 +149,7 @@ impl App {
     /// picture is dragged around instead, and a panorama turned.
     pub(super) fn video_surface(&mut self, ui: &mut egui::Ui, s: &crate::player::State, full: Rect) -> egui::Response {
         let ctx = ui.ctx().clone();
-        let zoomed = self.view.zoomed() && !self.window.pip.on;
+        let zoomed = self.now.view.zoomed() && !self.window.pip.on;
         let panorama = self.vr.format.filter(|_| !self.window.pip.on);
         let draggable = self.window.frameless || zoomed || panorama.is_some();
         let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
@@ -168,8 +168,8 @@ impl App {
             if surface.dragged() {
                 let fit = view::fit_size((s.width as f64, s.height as f64), (full.width() as f64, full.height() as f64));
                 let d = surface.drag_delta();
-                let scale = self.view.scale();
-                self.view.pan_by(d.x as f64 / (fit.0 * scale), d.y as f64 / (fit.1 * scale));
+                let scale = self.now.view.scale();
+                self.now.view.pan_by(d.x as f64 / (fit.0 * scale), d.y as f64 / (fit.1 * scale));
                 self.apply_view(&ctx, false);
             }
             if surface.hovered() {

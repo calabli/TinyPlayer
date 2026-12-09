@@ -216,7 +216,7 @@ impl App {
         let seg = Rect::from_min_size(pos2(left + 12.0, hy - 13.0), vec2(seg_w, 26.0));
         p.rect_filled(seg, 9.0, Color32::from_black_alpha(78));
         p.rect_stroke(seg, 9.0, Stroke::new(0.5, Color32::from_white_alpha(24)), StrokeKind::Inside);
-        let tabs = [(false, format!("{} · {n}", tr("Playlist"))), (true, format!("{} · {}", tr("Marks"), self.marks.len()))];
+        let tabs = [(false, format!("{} · {n}", tr("Playlist"))), (true, format!("{} · {}", tr("Marks"), self.now.marks.len()))];
         for (idx, (marks, label)) in tabs.into_iter().enumerate() {
             let on = self.side.marks == marks;
             let tab_w = ((seg_w - 4.0) / 2.0).max(0.0);
@@ -420,7 +420,7 @@ impl App {
         let p = ui.painter_at(side);
         let list = Rect::from_min_max(pos2(left, side.top() + 48.0), pos2(right, side.bottom() - 34.0));
         let lp = ui.painter_at(list.intersect(side));
-        let rows = self.marks.rows();
+        let rows = self.now.marks.rows();
         self.side.scroll = self.side.scroll.clamp(0.0, (rows.len() as f32 * ROW_H - list.height()).max(0.0));
         if rows.is_empty() {
             lp.text(list.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, tr("No chapters or bookmarks"), FontId::proportional(13.0), TEXT_2.gamma_multiply(a));
@@ -479,9 +479,9 @@ impl App {
         if let (Some(t), Some(pl)) = (seek, &self.player) {
             pl.seek_to(t, true);
         }
-        if let (Some(id), Some(store), Some(key)) = (remove, &self.tracker.store, &self.marks.key) {
+        if let (Some(id), Some(store), Some(key)) = (remove, &self.tracker.store, &self.now.marks.key) {
             store.remove_bookmark(id);
-            self.marks.bookmarks = store.bookmarks(key);
+            self.now.marks.bookmarks = store.bookmarks(key);
         }
     }
 

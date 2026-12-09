@@ -34,7 +34,7 @@ impl App {
                 self.quick.fov = self.vr.look.fov_degrees();
                 self.quick.sleep = self.sleep.mode();
                 self.quick.sleep_left = self.sleep.left(std::time::Instant::now());
-                let act = self.quick.show(ui, stage, BAR_H, player, &mut self.tracker.settings, self.view);
+                let act = self.quick.show(ui, stage, BAR_H, player, &mut self.tracker.settings, self.now.view);
                 if act.settings_changed {
                     self.tracker.save_settings();
                     player.apply_settings(&self.tracker.settings);
@@ -81,7 +81,7 @@ impl App {
         let stats = *self.settings_overlay.stats.get_or_insert_with(|| self.tracker.stats());
         let before = self.tracker.settings.clone();
         let update_status = self.updates.checker.status_text();
-        let devices = self.device_volumes.rows();
+        let devices = self.audio.volumes.rows();
         let mut incognito = self.tracker.incognito;
         let act = settings_panel::show(
             ui,
@@ -114,7 +114,7 @@ impl App {
             self.set_device_volume(&ctx, &id, volume);
         }
         if let Some(id) = act.forget_device
-            && self.device_volumes.forget(&id)
+            && self.audio.volumes.forget(&id)
                 && let Some(store) = &self.tracker.store {
                     store.remove_device_volume(&id);
                 }

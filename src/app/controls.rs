@@ -143,23 +143,23 @@ impl App {
         seg(track.left(), track.right(), Color32::from_white_alpha(62));
         seg(track.left(), at(s.cached_until / s.duration), Color32::from_white_alpha(105));
         seg(track.left(), at(frac), Color32::WHITE);
-        if let Some(a_pos) = self.ab.a {
+        if let Some(a_pos) = self.now.ab.a {
             let ax = at(a_pos / s.duration);
-            if let Some(b_pos) = self.ab.b {
+            if let Some(b_pos) = self.now.ab.b {
                 seg(ax, at(b_pos / s.duration), AB_COLOR);
             }
-            for t in [Some(a_pos), self.ab.b].into_iter().flatten() {
+            for t in [Some(a_pos), self.now.ab.b].into_iter().flatten() {
                 let x = at(t / s.duration);
                 painter.line_segment([pos2(x, line_y - 6.0), pos2(x, line_y + 6.0)], Stroke::new(2.0, a(AB_COLOR)));
             }
         }
         knob(painter, pos2(at(frac), line_y), if hot { 6.5 } else { 5.0 }, alpha);
 
-        for t in self.marks.chapters.iter().map(|c| c.time).filter(|t| *t > 0.0) {
+        for t in self.now.marks.chapters.iter().map(|c| c.time).filter(|t| *t > 0.0) {
             let x = at(t / s.duration);
             painter.line_segment([pos2(x, line_y - 2.5), pos2(x, line_y + 2.5)], Stroke::new(1.5, a(Color32::from_black_alpha(190))));
         }
-        for b in &self.marks.bookmarks {
+        for b in &self.now.marks.bookmarks {
             painter.circle_filled(pos2(at(b.time / s.duration), line_y), 3.2, a(BOOKMARK_COLOR));
         }
 
@@ -170,8 +170,8 @@ impl App {
         if let Some(f) = pointer_frac {
             if hot {
                 let time = fmt_time(f * s.duration);
-                let label = match self.marks.chapter_at(f * s.duration) {
-                    Some(i) => format!("{}  {time}", self.marks.chapters[i].title),
+                let label = match self.now.marks.chapter_at(f * s.duration) {
+                    Some(i) => format!("{}  {time}", self.now.marks.chapters[i].title),
                     None => time,
                 };
                 let g = painter.layout_no_wrap(label, FontId::monospace(11.0), TEXT);
@@ -425,7 +425,7 @@ impl App {
 
     /// "Last watched 12:40  Resume Enter  Start over", above the control bar.
     pub(super) fn draw_resume_prompt(&mut self, ui: &mut egui::Ui, full: Rect, now: f64) {
-        let Some((pos, shown_at)) = self.resume_prompt else { return };
+        let Some((pos, shown_at)) = self.now.resume_prompt else { return };
         let age = now - shown_at;
         ui.ctx().request_repaint_after_secs(0.25);
         let p = ui.painter().clone();
@@ -468,11 +468,11 @@ impl App {
             if let Some(player) = &self.player {
                 player.seek_to(pos, true);
             }
-            self.resume_prompt = None;
+            self.now.resume_prompt = None;
             let ctx = ui.ctx().clone();
             self.show_osd(&ctx, format!("RESUME  {}", fmt_time(pos)));
         } else if sr.clicked() {
-            self.resume_prompt = None;
+            self.now.resume_prompt = None;
         }
     }
 }

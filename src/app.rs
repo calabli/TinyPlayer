@@ -8,8 +8,7 @@ use eframe::egui::{
 };
 use eframe::glow;
 
-use crate::ab_loop::AbLoop;
-use crate::audio_output::{DeviceVolumes, OutputDevice, OutputMonitor};
+use crate::audio_output::DeviceVolumes;
 use crate::background;
 use crate::crop_detect::CropDetect;
 use crate::float_window;
@@ -49,6 +48,10 @@ mod multi;
 mod recycle;
 mod panels;
 mod events;
+mod now_playing;
+mod audio;
+use now_playing::{NowPlaying, StartFrom};
+use audio::AudioOutputs;
 use lock::*;
 use controls::*;
 use chrome::*;
@@ -123,8 +126,6 @@ pub struct App {
     window: NativeWindow,
     settings_overlay: SettingsOverlay,
     tracker: Tracker,
-    /// (saved position, time shown) while asking whether to resume.
-    resume_prompt: Option<(f64, f64)>,
     recent: Vec<Entry>,
     recent_dirty: bool,
     playlist: Playlist,
@@ -134,10 +135,6 @@ pub struct App {
     speed_menu: bool,
     library: LibraryView,
     scanner: Scanner,
-    /// Whether the playing file is favorited; None if it isn't in the library.
-    current_fav: Option<bool>,
-    /// Size of the playing file, for the top bar; None for a stream.
-    current_size: Option<u64>,
     bin: recycle::Bin,
     /// Results of background folder scans: (playlist generation, playing file name, files).
     fill_tx: std::sync::mpsc::Sender<(u64, String, Vec<String>)>,
@@ -146,9 +143,6 @@ pub struct App {
     /// Current mpv sub-margin-y (raised while the control bar shows).
     sub_margin: i32,
     instance_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
-    ab: AbLoop,
-    marks: Marks,
-    view: View,
     /// Background work stays paused until this time, while a file opens.
     opening_until: f64,
     /// The idle page is the library, rather than the player's start page.
@@ -160,9 +154,6 @@ pub struct App {
     updates: Updates,
     crop_detect: CropDetect,
     last_refresh_check: f64,
-    output_monitor: OutputMonitor,
-    device_volumes: DeviceVolumes,
-    output_device: Option<OutputDevice>,
     hover_thumbs: HoverThumbs,
     keep_awake: KeepAwake,
     media_keys: Option<MediaKeys>,
@@ -170,12 +161,11 @@ pub struct App {
     multi: MultiView,
     /// Files dropped while in multi-view, placed by slot in flush_open.
     multi_drop: Vec<String>,
-    /// A video the main player takes over from a multi-view slot: it carries
-    /// on from this position (and pause state) once loaded.
-    take_over: Option<(String, f64, bool)>,
-    /// A favorite opened from the favorites: it starts at the moment it was
-    /// favorited at, whatever the resume setting.
-    start_at: Option<(String, f64)>,
+    /// State of the file that's playing; opening another starts it over.
+    now: NowPlaying,
+    /// Where the next file to load starts, ahead of the resume setting.
+    next_start: Option<(String, StartFrom)>,
+    audio: AudioOutputs,
 }
 
 impl App {
@@ -253,7 +243,6 @@ impl App {
             window: NativeWindow::default(),
             settings_overlay: SettingsOverlay::default(),
             tracker,
-            resume_prompt: None,
             recent: Vec::new(),
             recent_dirty: true,
             playlist,
@@ -263,17 +252,12 @@ impl App {
             speed_menu: false,
             library: LibraryView::new(),
             scanner,
-            current_fav: None,
-            current_size: None,
             bin: recycle::Bin::default(),
             fill_tx,
             fill_rx,
             quick: QuickPanel::default(),
             sub_margin: 22,
             instance_rx,
-            ab: AbLoop::default(),
-            marks: Marks::default(),
-            view: View::default(),
             opening_until: 0.0,
             show_library: false,
             lock: LibraryLock { password: library_lock, unlocked: false, dialog: None },
@@ -288,16 +272,14 @@ impl App {
             },
             crop_detect: CropDetect::new(),
             last_refresh_check: 0.0,
-            output_monitor: OutputMonitor::start(cc.egui_ctx.clone()),
-            device_volumes,
-            output_device: None,
             hover_thumbs,
             keep_awake: KeepAwake::new(),
             media_keys,
             multi: MultiView::default(),
             multi_drop: Vec::new(),
-            take_over: None,
-            start_at: None,
+            now: NowPlaying::default(),
+            next_start: None,
+            audio: AudioOutputs::new(cc.egui_ctx.clone(), device_volumes),
         }
     }
 
@@ -342,70 +324,15 @@ impl App {
         theme::sync_window_theme(ctx, !light || playing);
     }
 
-    /// Writes any device volume that's due. `force` skips the wait.
-    fn save_device_volume(&mut self, now: f64, force: bool) {
-        if let (Some((id, device)), Some(store)) = (self.device_volumes.take_unsaved(now, force), &self.tracker.store) {
-            store.set_device_volume(&id, &device);
-        }
-    }
-
-    /// Switches to the volume of the output device in use, and keeps that
-    /// device's volume up to date.
-    fn sync_device_volume(&mut self, ctx: &egui::Context) {
-        let Some(volume) = self.player.as_ref().map(|p| p.state.volume) else { return };
-        let now = ctx.input(|i| i.time);
-        if let Some(device) = self.output_monitor.take_change() {
-            self.output_device = Some(device);
-        }
-        let wanted = self.output_device.clone().filter(|_| self.tracker.settings.device_volume);
-        let mut osd = None;
-        if self.device_volumes.current() != wanted.as_ref().map(|d| d.id.as_str()) {
-            self.save_device_volume(now, true);
-            let first = self.device_volumes.current().is_none();
-            match &wanted {
-                Some(device) => {
-                    let target = self.device_volumes.switch_to(device, volume, now);
-                    if let (Some(v), Some(player)) = (target, &self.player) {
-                        player.restore_volume(v);
-                    }
-                    if !first {
-                        osd = Some(format!("{}  VOLUME  {}%", device.name, target.unwrap_or(volume).round()));
-                    }
-                }
-                None => self.device_volumes.leave(),
-            }
-        }
-        self.device_volumes.observe(volume, now);
-        self.save_device_volume(now, false);
-        if self.device_volumes.pending() {
-            ctx.request_repaint_after_secs(0.5);
-        }
-        if let Some(text) = osd {
-            self.show_osd(ctx, text);
-        }
-    }
-
-    /// A volume changed on the settings page.
-    fn set_device_volume(&mut self, ctx: &egui::Context, id: &str, volume: f64) {
-        let now = ctx.input(|i| i.time);
-        let Some((device, current)) = self.device_volumes.set(id, volume, now) else { return };
-        if let Some(store) = &self.tracker.store {
-            store.set_device_volume(id, &device);
-        }
-        if let (true, Some(player)) = (current, &self.player) {
-            player.set_volume(device.volume);
-        }
-    }
-
     fn press_ab(&mut self, ctx: &egui::Context) {
         let Some(player) = &self.player else { return };
-        self.ab.press(player.state.position);
-        player.set_ab_loop(self.ab);
+        self.now.ab.press(player.state.position);
+        player.set_ab_loop(self.now.ab);
         // B is set at or behind the playhead, so mpv would never reach it.
-        if let (Some(a), Some(_)) = (self.ab.a, self.ab.b) {
+        if let (Some(a), Some(_)) = (self.now.ab.a, self.now.ab.b) {
             player.seek_to(a, true);
         }
-        let text = match (self.ab.a, self.ab.b) {
+        let text = match (self.now.ab.a, self.now.ab.b) {
             (Some(a), None) => format!("A  {}", fmt_time(a)),
             (Some(a), Some(b)) => tf("A-B loop  {} – {}", &[&fmt_time(a), &fmt_time(b)]),
             _ => tr("A-B loop cleared").to_string(),
@@ -415,26 +342,26 @@ impl App {
 
     fn jump_chapter(&mut self, ctx: &egui::Context, forward: bool) {
         let Some(player) = &self.player else { return };
-        if self.marks.chapters.is_empty() {
+        if self.now.marks.chapters.is_empty() {
             self.show_osd(ctx, tr("No chapters in this file"));
             return;
         }
         let pos = player.state.position;
-        let target = if forward { self.marks.next_chapter(pos) } else { self.marks.prev_chapter(pos) };
+        let target = if forward { self.now.marks.next_chapter(pos) } else { self.now.marks.prev_chapter(pos) };
         let Some(i) = target else {
             self.show_osd(ctx, if forward { tr("Last chapter") } else { tr("First chapter") });
             return;
         };
-        let chapter = &self.marks.chapters[i];
+        let chapter = &self.now.marks.chapters[i];
         player.seek_to(chapter.time, true);
-        let text = format!("{} / {}  {}", i + 1, self.marks.chapters.len(), chapter.title);
+        let text = format!("{} / {}  {}", i + 1, self.now.marks.chapters.len(), chapter.title);
         self.show_osd(ctx, text);
     }
 
     fn add_bookmark(&mut self, ctx: &egui::Context) {
         let Some(player) = &self.player else { return };
         let (pos, path) = (player.state.position, player.state.path.clone());
-        let Some(key) = self.marks.key.clone() else {
+        let Some(key) = self.now.marks.key.clone() else {
             self.show_osd(ctx, tr("Bookmarks need a local file"));
             return;
         };
@@ -442,14 +369,14 @@ impl App {
             self.show_osd(ctx, tr("Bookmarks aren't saved in private mode"));
             return;
         }
-        if self.marks.has_bookmark_near(pos) {
+        if self.now.marks.has_bookmark_near(pos) {
             self.show_osd(ctx, tr("Already bookmarked here"));
             return;
         }
         let Some(store) = &self.tracker.store else { return };
-        let label = self.marks.chapter_at(pos).map_or("", |i| self.marks.chapters[i].title.as_str());
+        let label = self.now.marks.chapter_at(pos).map_or("", |i| self.now.marks.chapters[i].title.as_str());
         store.add_bookmark(&key, &path, pos, label);
-        self.marks.bookmarks = store.bookmarks(&key);
+        self.now.marks.bookmarks = store.bookmarks(&key);
         self.show_osd(ctx, tf("Bookmarked  {}", &[&fmt_time(pos)]));
     }
 
@@ -502,7 +429,7 @@ impl App {
         let at = (pos.is_finite() && pos >= 1.0).then_some(pos);
         match self.library.toggle_favorite_path(&path, at) {
             Some(on) => {
-                self.current_fav = Some(on);
+                self.now.fav = Some(on);
                 let msg = match (on, at) {
                     (true, Some(at)) => tf("★ Added to favorites at {}", &[&fmt_time(at)]),
                     (true, None) => tr("★ Added to favorites").to_owned(),
@@ -571,8 +498,8 @@ impl eframe::App for App {
         // Expire it here, not only where it's drawn: frameless playback hides
         // it, and a stale one would still take Enter (resume) from full screen.
         let now = ctx.input(|i| i.time);
-        if self.resume_prompt.is_some_and(|(_, at)| now - at > RESUME_PROMPT_SECS) {
-            self.resume_prompt = None;
+        if self.now.resume_prompt.is_some_and(|(_, at)| now - at > RESUME_PROMPT_SECS) {
+            self.now.resume_prompt = None;
         }
         let was_pip = self.window.pip.on;
         self.handle_input(&ctx);
