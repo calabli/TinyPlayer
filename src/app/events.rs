@@ -33,6 +33,7 @@ impl App {
         self.vr.pending = true;
         self.quick.crop = Crop::Off;
         player.set_crop(None);
+        self.quick.reset_rotate(player);
         let resume = self.tracker.file_loaded(&player.state);
         match NextStart::take_for(&mut self.next_start, &player.state.path) {
             Some(StartFrom::TakeOver { position, paused }) => {

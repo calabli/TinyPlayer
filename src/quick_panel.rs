@@ -3,7 +3,7 @@
 //!
 //! Aspect, hardware decoding, enhancement, tone mapping, interpolation,
 //! subtitle size/position/style, normalization and the equalizer are saved
-//! settings; crop and zoom last for the file; rotation, flips, colors and delays last for this run;
+//! settings; crop, zoom and rotation last for the file; flips, colors and delays last for this run;
 //! the VR format is remembered for each file.
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -536,7 +536,15 @@ impl QuickPanel {
 
     fn set_rotate(&mut self, player: &Player, deg: i64) {
         self.rotate = deg.rem_euclid(360);
-        player.mpv.set_property_string("video-rotate", &self.rotate.to_string());
+        // Async: this also runs while a file opens, when a waiting call stalls.
+        player.mpv.set_property_async("video-rotate", &self.rotate.to_string());
+    }
+
+    /// Rotation is for the file it was set on: the next one starts upright.
+    pub fn reset_rotate(&mut self, player: &Player) {
+        if self.rotate != 0 {
+            self.set_rotate(player, 0);
+        }
     }
 }
 
