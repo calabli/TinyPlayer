@@ -84,6 +84,8 @@ struct Api {
     set_option_string: unsafe extern "C" fn(*mut RawHandle, *const c_char, *const c_char) -> c_int,
     set_property: unsafe extern "C" fn(*mut RawHandle, *const c_char, c_int, *mut c_void) -> c_int,
     command: unsafe extern "C" fn(*mut RawHandle, *mut *const c_char) -> c_int,
+    set_property_async: unsafe extern "C" fn(*mut RawHandle, u64, *const c_char, c_int, *mut c_void) -> c_int,
+    command_async: unsafe extern "C" fn(*mut RawHandle, u64, *mut *const c_char) -> c_int,
     observe_property: unsafe extern "C" fn(*mut RawHandle, u64, *const c_char, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(*mut RawHandle, c_double) -> *mut RawEvent,
     set_wakeup_callback: unsafe extern "C" fn(*mut RawHandle, Option<Callback>, *mut c_void),
@@ -134,6 +136,8 @@ impl Api {
             set_option_string: sym!("mpv_set_option_string"),
             set_property: sym!("mpv_set_property"),
             command: sym!("mpv_command"),
+            set_property_async: sym!("mpv_set_property_async"),
+            command_async: sym!("mpv_command_async"),
             observe_property: sym!("mpv_observe_property"),
             wait_event: sym!("mpv_wait_event"),
             set_wakeup_callback: sym!("mpv_set_wakeup_callback"),
@@ -269,6 +273,25 @@ impl Mpv {
         ptrs.push(ptr::null());
         let code = unsafe { (self.api.command)(self.handle, ptrs.as_mut_ptr()) };
         self.check(code, &format!("command {}", args.first().unwrap_or(&"")))
+    }
+
+    /// Like [`Self::command`], but queued without waiting for the core.
+    /// Calls on the render thread must not wait: while a file opens, the core
+    /// waits for a frame to be rendered, and a waiting call stalls both.
+    pub fn command_async(&self, args: &[&str]) {
+        let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        // mpv copies the arguments before returning.
+        unsafe { (self.api.command_async)(self.handle, 0, ptrs.as_mut_ptr()) };
+    }
+
+    /// Like [`Self::set_property_string`], without waiting for the core.
+    pub fn set_property_async(&self, name: &str, value: &str) {
+        let (n, v) = (cstr(name), cstr(value));
+        let mut p = v.as_ptr();
+        // mpv copies the value before returning.
+        unsafe { (self.api.set_property_async)(self.handle, 0, n.as_ptr(), FORMAT_STRING, (&raw mut p).cast()) };
     }
 
     pub fn set_double(&self, name: &str, mut value: f64) {

@@ -20,7 +20,9 @@ impl App {
             size: crate::library_ui::is_local_file(path)
                 .then(|| std::fs::metadata(path).ok().map(|m| m.len()))
                 .flatten(),
-            marks: Marks { key, chapters: player.chapters(), bookmarks },
+            // Chapters are read once its first frame is up (see settle_opening).
+            marks: Marks { key, chapters: Vec::new(), bookmarks },
+            opening_at_frame: Some((self.video.as_ref().map_or(0, |v| v.rendered), std::time::Instant::now())),
             ..NowPlaying::default()
         };
         player.set_ab_loop(self.now.ab);
@@ -36,7 +38,7 @@ impl App {
             Some(StartFrom::TakeOver { position, paused }) => {
                 // Taken over from a multi-view slot: it just carries on.
                 player.seek_to(position, true);
-                player.mpv.set_flag("pause", paused);
+                player.mpv.set_property_async("pause", if paused { "yes" } else { "no" });
             }
             Some(StartFrom::Favorite(at)) => {
                 player.seek_to(at, true);
@@ -52,6 +54,21 @@ impl App {
                 Resume::Ask(pos) => self.now.resume_prompt = Some((pos, now)),
                 Resume::None => {}
             },
+        }
+    }
+
+    /// Once the opened file has shown its first frame, mpv answers calls
+    /// again without waiting on this thread: reads what the opening left out.
+    pub(super) fn settle_opening(&mut self) {
+        let Some((at, since)) = self.now.opening_at_frame else { return };
+        // Without a video surface nothing waits on rendering.
+        let no_frame_yet = self.video.as_ref().is_some_and(|v| v.rendered <= at);
+        if no_frame_yet && since.elapsed() < super::now_playing::OPENING_AT_MOST {
+            return;
+        }
+        self.now.opening_at_frame = None;
+        if let Some(p) = &self.player {
+            self.now.marks.chapters = p.chapters();
         }
     }
 

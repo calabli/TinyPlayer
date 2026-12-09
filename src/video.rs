@@ -242,12 +242,14 @@ pub struct VideoTarget {
     projector: Option<Projector>,
     max_tex: Option<i32>,
     drawn: Option<Projection>,
+    /// Frames mpv has rendered into it so far.
+    pub rendered: u64,
 }
 
 impl VideoTarget {
     pub fn new(gl: &glow::Context, frame: &mut eframe::Frame) -> Result<Self, String> {
         let video = Layer::new(gl, frame)?;
-        Ok(Self { frame: video, view: None, projector: None, max_tex: None, drawn: None })
+        Ok(Self { frame: video, view: None, projector: None, max_tex: None, drawn: None, rendered: 0 })
     }
 
     /// Renders a new frame if mpv has one, or if the target was resized, and
@@ -277,6 +279,7 @@ impl VideoTarget {
             let id = self.frame.fbo.0.get() as i32;
             // No flip: mpv's FBO output already matches egui's top-down UVs.
             render.render(id, size[0], size[1], false);
+            self.rendered += 1;
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             }

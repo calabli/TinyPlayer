@@ -18,6 +18,10 @@ pub(super) struct NowPlaying {
     pub marks: Marks,
     /// (saved position, time shown) while asking whether to resume.
     pub resume_prompt: Option<(f64, f64)>,
+    /// (frames rendered, time) when it opened, until it has shown a frame of
+    /// its own. Until then mpv's core waits on the render thread, which is
+    /// this one, so nothing here may make a call into mpv that waits for the core.
+    pub opening_at_frame: Option<(u64, Instant)>,
 }
 
 /// Where a file starts, ahead of the resume setting.
@@ -38,6 +42,8 @@ pub(super) struct NextStart {
 }
 
 const NEXT_START_FOR: Duration = Duration::from_secs(60);
+/// A file with no video shows no frame: it counts as open after this long.
+pub(super) const OPENING_AT_MOST: Duration = Duration::from_secs(1);
 
 impl NextStart {
     /// Only the latest one is kept: a later start replaces an earlier one.

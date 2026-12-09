@@ -505,6 +505,7 @@ impl eframe::App for App {
         self.handle_input(&ctx);
         self.sync_window_frame(&ctx);
         self.library.hide_history = self.tracker.incognito;
+        self.settle_opening();
         self.sync_vr(&ctx);
         self.sync_device_volume(&ctx);
         self.flush_open(&ctx);
@@ -636,7 +637,8 @@ impl eframe::App for App {
         }
         self.hover_thumbs.receive(ctx);
         let Some(player) = &mut self.player else { return };
-        if now - self.last_refresh_check > REFRESH_CHECK_SECS {
+        // Its reads wait for the core, which waits on rendering while a file opens.
+        if now - self.last_refresh_check > REFRESH_CHECK_SECS && self.now.opening_at_frame.is_none() {
             self.last_refresh_check = now;
             player.sync_refresh();
         }

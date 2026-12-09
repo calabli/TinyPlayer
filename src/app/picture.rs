@@ -87,7 +87,7 @@ impl App {
             self.set_vr(ctx, None, false);
             self.show_osd(ctx, tr("This computer's graphics can't show VR panoramas"));
         }
-        if !self.vr.pending {
+        if !self.vr.pending || self.now.opening_at_frame.is_some() {
             return;
         }
         let Some(p) = &self.player else { return };

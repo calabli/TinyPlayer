@@ -235,8 +235,8 @@ impl Player {
     // ---- Commands ----
 
     pub fn open(&self, path: &str) {
-        let _ = self.mpv.command(&["loadfile", path, "replace"]);
-        self.mpv.set_flag("pause", false);
+        self.mpv.command_async(&["loadfile", path, "replace"]);
+        self.mpv.set_property_async("pause", "no");
     }
 
     pub fn toggle_pause(&self) {
@@ -252,7 +252,7 @@ impl Player {
     pub fn seek_to(&self, secs: f64, exact: bool) {
         let t = format!("{:.3}", secs.max(0.0));
         let flags = if exact { "absolute+exact" } else { "absolute+keyframes" };
-        let _ = self.mpv.command(&["seek", &t, flags]);
+        self.mpv.command_async(&["seek", &t, flags]);
     }
 
     pub fn seek_by(&self, delta: f64) {
@@ -301,8 +301,8 @@ impl Player {
     /// Sets or clears mpv's A-B loop points.
     pub fn set_ab_loop(&self, ab: crate::ab_loop::AbLoop) {
         let value = |t: Option<f64>| t.map_or("no".to_string(), |t| format!("{t:.3}"));
-        self.mpv.set_property_string("ab-loop-a", &value(ab.a));
-        self.mpv.set_property_string("ab-loop-b", &value(ab.b));
+        self.mpv.set_property_async("ab-loop-a", &value(ab.a));
+        self.mpv.set_property_async("ab-loop-b", &value(ab.b));
     }
 
     pub fn cycle_subtitles(&self) {
@@ -432,9 +432,9 @@ impl Player {
     }
 
     pub fn set_view(&self, v: crate::view::View) {
-        self.mpv.set_double("video-zoom", v.zoom);
-        self.mpv.set_double("video-pan-x", v.pan_x);
-        self.mpv.set_double("video-pan-y", v.pan_y);
+        self.mpv.set_property_async("video-zoom", &v.zoom.to_string());
+        self.mpv.set_property_async("video-pan-x", &v.pan_x.to_string());
+        self.mpv.set_property_async("video-pan-y", &v.pan_y.to_string());
     }
 
     /// Enlarges the video to fill its area, cropping the black bars, or fits it back.
@@ -444,7 +444,7 @@ impl Player {
 
     /// `area` is in mpv's `WxH+X+Y` form; None shows the whole frame.
     pub fn set_crop(&self, area: Option<&str>) {
-        self.mpv.set_property_string("video-crop", area.unwrap_or(""));
+        self.mpv.set_property_async("video-crop", area.unwrap_or(""));
     }
 
     pub fn is_hdr(&self) -> bool {
