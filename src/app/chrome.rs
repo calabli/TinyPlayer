@@ -350,7 +350,7 @@ impl App {
             match self.library.show(ui, stage) {
                 LibAction::Play(path) => self.pending_open.push(path),
                 LibAction::PlayAt(path, at) => {
-                    self.next_start = Some((path.clone(), StartFrom::Favorite(at)));
+                    self.next_start = Some(NextStart::new(path.clone(), StartFrom::Favorite(at)));
                     self.pending_open.push(path);
                 }
                 LibAction::PlayAll(paths) => self.play_all(&paths),

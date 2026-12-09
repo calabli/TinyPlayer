@@ -4,8 +4,9 @@
 use super::*;
 
 impl App {
-    /// A new file is open: reset what belonged to the last one, and resume
-    /// where it was left (or carry on from a multi-view slot).
+    /// A new file is open: reset what belonged to the last one, then start it
+    /// where it should: carrying on from a multi-view slot, at the moment it
+    /// was favorited, or where it was left (by the resume setting).
     pub(super) fn on_file_loaded(&mut self, now: f64) {
         let Some(player) = &mut self.player else { return };
         let path = &player.state.path;
@@ -31,8 +32,7 @@ impl App {
         self.quick.crop = Crop::Off;
         player.set_crop(None);
         let resume = self.tracker.file_loaded(&player.state);
-        let start = self.next_start.take().filter(|(p, _)| *p == player.state.path);
-        match start.map(|(_, s)| s) {
+        match NextStart::take_for(&mut self.next_start, &player.state.path) {
             Some(StartFrom::TakeOver { position, paused }) => {
                 // Taken over from a multi-view slot: it just carries on.
                 player.seek_to(position, true);

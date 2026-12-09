@@ -50,7 +50,7 @@ mod panels;
 mod events;
 mod now_playing;
 mod audio;
-use now_playing::{NowPlaying, StartFrom};
+use now_playing::{NextStart, NowPlaying, StartFrom};
 use audio::AudioOutputs;
 use lock::*;
 use controls::*;
@@ -164,7 +164,7 @@ pub struct App {
     /// State of the file that's playing; opening another starts it over.
     now: NowPlaying,
     /// Where the next file to load starts, ahead of the resume setting.
-    next_start: Option<(String, StartFrom)>,
+    next_start: Option<NextStart>,
     audio: AudioOutputs,
 }
 
@@ -658,6 +658,10 @@ impl eframe::App for App {
         let eof_edge = eof && !self.was_eof;
         self.was_eof = eof;
         let idle = player.state.idle;
+        if idle && !self.multi.on {
+            // Stopped: nothing of the last file stays around, its marks included.
+            self.now = NowPlaying::default();
+        }
         self.tick_sleep_timer(ctx, eof_edge);
         if idle && self.recent_dirty {
             self.recent = self.tracker.recent(5);

@@ -77,7 +77,7 @@ impl App {
             multiview::Exit::Main => self.multi.disable(Some(main)),
             multiview::Exit::Pane { path, position, paused } => {
                 self.multi.disable(Some(main));
-                self.next_start = Some((path.clone(), StartFrom::TakeOver { position, paused }));
+                self.next_start = Some(NextStart::new(path.clone(), StartFrom::TakeOver { position, paused }));
                 self.pending_open.push(path);
             }
         }
