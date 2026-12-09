@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.55
+
+- Videos no longer stall for a moment as they start, most noticeable when the next video plays on its own
+- A favorite that failed to open no longer makes a later open of the same file jump to the favorited moment
+- After stopping, the marks in the sidebar no longer show the stopped video
+
 ## 0.1.54
 
 - Favoriting with the star or Ctrl/⌘+D while playing notes the moment it was at. In the favorites, the card shows that moment, and playing it starts there
