@@ -137,6 +137,7 @@ Settings → Statistics shows 7 days, 30 days, all time, or a custom range picke
 - At the end: play the next one / loop the list / loop one; shuffle plays every file once before repeating
 - The sidebar **floats over the video and never resizes it**. Open it with the ‹ at the video's right edge while paused, the list button on the control bar, or L
 - In the sidebar: click to play, drag to reorder, hover for an × to remove; the wheel over the sidebar scrolls the list instead of changing the volume
+- Each row shows its duration, and the row with "Sort" shows the whole list's total duration and size (just the duration when the sidebar is narrow). They're read in the background once the sidebar opens, rows in view first, with "…" while it's still counting; hover them for the number of files and how many aren't counted yet or have no known duration or size (streams, missing files)
 
 TinyPlayer keeps the list itself (not mpv's built-in playlist), so it controls looping, shuffling and ordering.
 

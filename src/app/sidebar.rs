@@ -1,7 +1,7 @@
 //! The playlist sidebar, its chapters and bookmarks tab, and the edge handle.
 
 use super::*;
-use super::playlist_metadata::{PlaylistMetadata, Sort, SortBy};
+use super::playlist_metadata::{PlaylistMetadata, Sort, SortBy, Totals};
 
 /// The playlist sidebar's state.
 pub(super) struct Sidebar {
@@ -169,14 +169,16 @@ impl App {
         let painter = ui.painter_at(side);
         let y = side.top() + 59.0;
         let font = FontId::proportional(11.0);
-        painter.text(pos2(side.right() - 36.0, y), Align2::RIGHT_CENTER,
-            tr("Duration"), font.clone(), TEXT_3.gamma_multiply(alpha));
-        if self.playlist.len() < 2 {
-            return;
-        }
         let label = if self.side.metadata.sorting() { tr("Cancel sorting") } else { tr("Sort playlist") };
         let galley = painter.layout_no_wrap(label.to_owned(), font.clone(), TEXT_2);
         let rect = Rect::from_min_size(pos2(side.left() + 12.0, y - 10.0), vec2(galley.size().x + 20.0, 20.0));
+        let sortable = self.playlist.len() >= 2;
+        let totals = self.side.metadata.totals(&self.playlist.items);
+        let room = side.right() - 36.0 - if sortable { rect.right() + 8.0 } else { side.left() + 12.0 };
+        self.playlist_totals(ui, &painter, pos2(side.right() - 36.0, y), room, totals, alpha);
+        if !sortable {
+            return;
+        }
         let resp = ui.interact(rect.intersect(side), ui.scope_id().with("pl_sort"), Sense::click());
         if resp.hovered() {
             painter.rect_filled(rect, 5.0, theme::accent_alpha(16));
@@ -205,6 +207,40 @@ impl App {
         }).is_some() {
             self.side.popup = Some(egui::Popup::default_response_id(&resp));
         }
+    }
+
+    /// The whole list's duration and size, above the duration column, with
+    /// the details on hover. Leaves out the size when there's no room.
+    fn playlist_totals(&self, ui: &mut egui::Ui, painter: &egui::Painter, right_center: egui::Pos2, room: f32, t: Totals, alpha: f32) {
+        let font = FontId::proportional(11.0);
+        let more = if t.measuring { " …" } else { "" };
+        let duration = fmt_time(t.seconds);
+        let size = crate::recycle_page::size_text(t.bytes as i64);
+        let full = format!("{duration}  ·  {size}{more}");
+        let mut galley = painter.layout_no_wrap(full, font.clone(), TEXT_3);
+        if galley.size().x > room {
+            galley = painter.layout_no_wrap(format!("{duration}{more}"), font, TEXT_3);
+        }
+        let rect = Align2::RIGHT_CENTER.anchor_size(right_center, galley.size());
+        painter.galley(rect.min, galley, TEXT_3.gamma_multiply(alpha));
+        let resp = ui.interact(rect, ui.scope_id().with("pl_totals"), Sense::hover());
+        resp.on_hover_ui(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let line = |ui: &mut egui::Ui, text: String| {
+                ui.label(egui::RichText::new(text).size(11.5).color(TEXT_2));
+            };
+            line(ui, tf("{} files", &[&self.playlist.len()]));
+            line(ui, tf("Total duration {}", &[&duration]));
+            line(ui, tf("Total size {}", &[&size]));
+            if t.unknown > 0 {
+                let note = if t.measuring {
+                    tf("Still measuring {} files", &[&t.unknown])
+                } else {
+                    tf("{} files left out: duration or size unknown", &[&t.unknown])
+                };
+                ui.label(egui::RichText::new(note).size(11.0).color(TEXT_3));
+            }
+        });
     }
 
     /// The Playlist / Marks switch at the top.
@@ -273,7 +309,7 @@ impl App {
         let idx_w = (n.max(10).to_string().len() as f32 * 7.5 + 14.0).max(30.0);
         let start = (self.side.scroll / ROW_H).floor() as usize;
         let end = (((self.side.scroll + list.height().max(0.0)) / ROW_H).ceil() as usize).min(n);
-        self.side.metadata.request_visible(&ctx, &self.playlist.items[start..end]);
+        self.side.metadata.request_visible(&ctx, &self.playlist.items[start..end], &self.playlist.items);
         for i in start..end {
             let y = list.top() + i as f32 * ROW_H - self.side.scroll;
             let row = Rect::from_min_size(pos2(left, y), vec2(side.width(), ROW_H));

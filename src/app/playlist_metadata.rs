@@ -1,4 +1,5 @@
-//! Reads playlist sort keys and visible durations off the UI thread.
+//! Reads playlist sort keys, visible durations and the list's totals off the
+//! UI thread.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,18 @@ pub(super) enum SortBy {
     Name,
     Size,
     Duration,
+}
+
+/// The whole list's length and size, from what has been measured so far.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(super) struct Totals {
+    pub(super) seconds: f64,
+    pub(super) bytes: u64,
+    /// Files whose duration or size isn't known (yet, or at all: streams,
+    /// missing files, ones the probe can't read).
+    pub(super) unknown: usize,
+    /// Still measuring: the sums will grow.
+    pub(super) measuring: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -139,15 +152,38 @@ impl PlaylistMetadata {
         }
     }
 
-    pub(super) fn request_visible(&mut self, ctx: &egui::Context, items: &[Item]) {
+    /// Measures the rows in view first, then the rest of the list for its totals.
+    pub(super) fn request_visible(&mut self, ctx: &egui::Context, visible: &[Item], all: &[Item]) {
         if self.scan.is_some() {
             return;
         }
-        let paths = items.iter().filter(|i| !self.durations.contains_key(&i.path))
+        let paths = visible.iter().filter(|i| !self.durations.contains_key(&i.path))
             .map(|i| i.path.clone()).collect::<Vec<_>>();
         if !paths.is_empty() {
-            self.scan = start_scan(ctx, paths, SortBy::Duration, None);
+            self.scan = start_scan(ctx, paths, Measure::DURATIONS, None);
+            return;
         }
+        let paths = all.iter()
+            .filter(|i| !self.durations.contains_key(&i.path) || !self.sizes.contains_key(&i.path))
+            .map(|i| i.path.clone()).collect::<Vec<_>>();
+        if !paths.is_empty() {
+            self.scan = start_scan(ctx, paths, Measure::BOTH, None);
+        }
+    }
+
+    /// Sums what's known of `items`.
+    pub(super) fn totals(&self, items: &[Item]) -> Totals {
+        let mut t = Totals { measuring: self.scan.is_some(), ..Totals::default() };
+        for item in items {
+            let seconds = self.duration(&item.path);
+            let bytes = self.sizes.get(&item.path).copied().flatten();
+            t.seconds += seconds.unwrap_or(0.0);
+            t.bytes += bytes.unwrap_or(0);
+            if seconds.is_none() || bytes.is_none() {
+                t.unknown += 1;
+            }
+        }
+        t
     }
 
     /// Returns true if the list was sorted immediately using known values.
@@ -162,7 +198,8 @@ impl PlaylistMetadata {
             self.apply_sort(playlist, sort);
             return true;
         }
-        self.scan = start_scan(ctx, paths, sort.by, Some((sort, playlist.generation())));
+        let what = if sort.by == SortBy::Size { Measure::SIZES } else { Measure::DURATIONS };
+        self.scan = start_scan(ctx, paths, what, Some((sort, playlist.generation())));
         false
     }
 
@@ -227,26 +264,40 @@ fn compare_known<T>(
     }
 }
 
-fn start_scan(ctx: &egui::Context, paths: Vec<String>, by: SortBy, sort: Option<(Sort, u64)>) -> Option<Scan> {
+/// What a scan reads of each file.
+#[derive(Clone, Copy)]
+struct Measure {
+    sizes: bool,
+    durations: bool,
+}
+
+impl Measure {
+    const SIZES: Self = Self { sizes: true, durations: false };
+    const DURATIONS: Self = Self { sizes: false, durations: true };
+    const BOTH: Self = Self { sizes: true, durations: true };
+}
+
+fn start_scan(ctx: &egui::Context, paths: Vec<String>, what: Measure, sort: Option<(Sort, u64)>) -> Option<Scan> {
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let cancelled = stop.clone();
     let ctx = ctx.clone();
     std::thread::Builder::new().name("playlist-metadata".into()).spawn(move || {
-        let mut prober = (by == SortBy::Duration).then(DurationProbe::new).and_then(Result::ok);
+        let mut prober = what.durations.then(DurationProbe::new).and_then(Result::ok);
         let mut last_repaint = Instant::now();
         for path in paths {
             if cancelled.load(AtomicOrdering::Relaxed) {
                 break;
             }
             let file = if path.contains("://") { None } else { std::fs::metadata(Path::new(&path)).ok().filter(|m| m.is_file()) };
-            let value = match by {
-                SortBy::Size => Measured::Bytes(file.map(|m| m.len())),
-                SortBy::Duration => Measured::Seconds(file.and_then(|_| prober.as_mut()?.duration(&path, &cancelled))),
-                SortBy::Name => break,
-            };
-            if tx.send((path, value)).is_err() {
+            if what.sizes && tx.send((path.clone(), Measured::Bytes(file.as_ref().map(|m| m.len())))).is_err() {
                 break;
+            }
+            if what.durations {
+                let secs = file.and_then(|_| prober.as_mut()?.duration(&path, &cancelled));
+                if tx.send((path, Measured::Seconds(secs))).is_err() {
+                    break;
+                }
             }
             if last_repaint.elapsed() >= Duration::from_millis(100) {
                 ctx.request_repaint();
@@ -284,6 +335,20 @@ mod tests {
         assert_eq!(playlist.items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
             ["long.mp4", "short.mp4", "unknown.mp4"]);
         assert_eq!(playlist.current, Some(1));
+    }
+
+    #[test]
+    fn totals_sum_what_is_known_and_count_the_rest() {
+        let paths: Vec<String> = ["a.mp4", "b.mp4", "c.mp4"].map(str::to_owned).to_vec();
+        let mut playlist = Playlist::new(LoopMode::Off, false);
+        playlist.set_files(&paths, false);
+        let metadata = PlaylistMetadata {
+            durations: HashMap::from([(paths[0].clone(), Some(30.0)), (paths[1].clone(), Some(90.5)), (paths[2].clone(), None)]),
+            sizes: HashMap::from([(paths[0].clone(), Some(500)), (paths[1].clone(), Some(100))]),
+            ..PlaylistMetadata::default()
+        };
+        assert_eq!(metadata.totals(&playlist.items), Totals { seconds: 120.5, bytes: 600, unknown: 1, measuring: false });
+        assert_eq!(PlaylistMetadata::default().totals(&playlist.items).unknown, 3);
     }
 
     #[test]

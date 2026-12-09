@@ -607,3 +607,10 @@ Couldn't move it to the recycle bin: {}	无法移到回收站：{}
 Couldn't restore it: {}	无法还原：{}
 Moved to the recycle bin	已移到回收站
 Move to the recycle bin ({})	移到回收站（{}）
+
+# Playlist totals
+{} files	{} 个文件
+Total duration {}	总时长 {}
+Total size {}	总大小 {}
+Still measuring {} files	还有 {} 个文件在统计
+{} files left out: duration or size unknown	{} 个文件的时长或大小未知，没有计入
