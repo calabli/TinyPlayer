@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.57
+
+- The playlist shows the whole list's total duration and size; hover them for the number of files and any not counted yet
+
 ## 0.1.56
 
 - Rotating the picture now applies to the current video only: the next video opens upright, as with crop and zoom
