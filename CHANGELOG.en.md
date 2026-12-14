@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.58
+
+- Sorting by name matches the system: the same as Explorer on Windows and Finder on macOS. Chinese goes by pinyin, and symbols come before digits and letters. The playlist, the library, the folders view and the recycle bin all use this order
+
 ## 0.1.57
 
 - The playlist shows the whole list's total duration and size; hover them for the number of files and any not counted yet
