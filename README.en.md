@@ -134,6 +134,7 @@ Settings → Statistics shows 7 days, 30 days, all time, or a custom range picke
 
 - Opening a single file adds the other media files of its folder in **natural order** ("Lesson 2" before "Lesson 10"); turn this off in Settings → Playback. **Playback starts at once, and the folder is scanned in the background**, then merged into the list, so it never delays the start (a folder of 20,000 files starts playing right away). If the list is changed by hand or another file is opened during the scan, its result is dropped
 - Dropping or opening a folder plays the whole folder
+- **Natural order** follows the system's file manager: Explorer's comparison (`StrCmpLogicalW`) on Windows, Finder's (`localizedStandardCompare`) on macOS. Numbers go by value and case is ignored, symbols come before digits and letters, and other scripts follow the system language (Chinese by pinyin on a Chinese system). Linux has no one file manager to follow, so there numbers go by value and the rest by code point. Every name sort uses it: the library, the folders view and the recycle bin too
 - At the end: play the next one / loop the list / loop one; shuffle plays every file once before repeating
 - The sidebar **floats over the video and never resizes it**. Open it with the ‹ at the video's right edge while paused, the list button on the control bar, or L
 - In the sidebar: click to play, drag to reorder, hover for an × to remove; the wheel over the sidebar scrolls the list instead of changing the volume

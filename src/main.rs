@@ -23,6 +23,7 @@ mod mac_open;
 mod marks;
 mod media_keys;
 mod mpv;
+mod name_order;
 mod multiview;
 mod player;
 mod quick_panel;

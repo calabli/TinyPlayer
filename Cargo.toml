@@ -23,7 +23,7 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Receives files opened from Finder; both are already in the tree through winit.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObjCRuntime", "NSString", "NSURL"] }
 
 [target.'cfg(windows)'.dependencies]
 # Souvlaki needs the window handle to reach the Windows media controls.

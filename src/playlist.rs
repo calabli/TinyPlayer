@@ -106,40 +106,9 @@ fn file_name(p: &str) -> &str {
     p.rsplit(['/', '\\']).next().unwrap_or(p)
 }
 
-/// Compares strings treating runs of digits as numbers, case-insensitively.
+/// Orders names as the system's file manager does (see [`crate::name_order`]).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (a.peek().copied(), b.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut s = String::new();
-                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
-                        s.push(c);
-                        it.next();
-                    }
-                    s
-                };
-                let (na, nb) = (take(&mut a), take(&mut b));
-                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
-                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| na.len().cmp(&nb.len()));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            (Some(x), Some(y)) => {
-                let ord = x.to_lowercase().cmp(y.to_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                a.next();
-                b.next();
-            }
-        }
-    }
+    crate::name_order::cmp(a, b)
 }
 
 impl Playlist {
@@ -595,13 +564,6 @@ mod tests {
         p.items = (0..n).map(|i| Item::new(format!("/v/{i}.mp4"))).collect();
         p.current = Some(0);
         p
-    }
-
-    #[test]
-    fn natural_order() {
-        let mut v = vec!["\u{7B2C}10\u{8BB2}.mp4", "\u{7B2C}2\u{8BB2}.mp4", "\u{7B2C}1\u{8BB2}.mp4", "Intro.mp4", "ep02.mkv", "EP1.mkv"];
-        v.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(v, ["EP1.mkv", "ep02.mkv", "Intro.mp4", "\u{7B2C}1\u{8BB2}.mp4", "\u{7B2C}2\u{8BB2}.mp4", "\u{7B2C}10\u{8BB2}.mp4"]);
     }
 
     #[test]
