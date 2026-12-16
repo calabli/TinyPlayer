@@ -4,6 +4,11 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.59
+
+- Dragging videos onto a playing video splits the window in two: drop on the top half to play them now, on the bottom half to play them right after the current video without stopping it
+- Dropping a subtitle file on the window adds it to the video that's playing instead of replacing the playlist
+
 ## 0.1.58
 
 - Sorting by name matches the system: the same as Explorer on Windows and Finder on macOS. Chinese goes by pinyin, and symbols come before digits and letters. The playlist, the library, the folders view and the recycle bin all use this order
