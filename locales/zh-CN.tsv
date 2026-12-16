@@ -614,3 +614,13 @@ Total duration {}	总时长 {}
 Total size {}	总大小 {}
 Still measuring {} files	还有 {} 个文件在统计
 {} files left out: duration or size unknown	{} 个文件的时长或大小未知，没有计入
+
+# Dropping files on the player
+Play now	立即播放
+Replaces the playlist	替换播放列表
+Play later	稍后播放
+Plays after this video, in the playlist	插入播放列表，当前视频播完后接着播
+{} added · plays after this video	已加入 {} 个 · 当前视频播完后播放
+Drop to load subtitles	松开以加载字幕
+Adds it to the video that's playing	加到正在播放的视频上
+Open a video before adding subtitles	请先打开视频，再加载字幕

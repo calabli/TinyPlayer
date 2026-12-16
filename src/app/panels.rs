@@ -42,7 +42,7 @@ impl App {
                 if act.load_subtitle
                     && let Some(file) = rfd::FileDialog::new()
                         .set_title(tr("Load subtitle file"))
-                        .add_filter(tr("Subtitles"), &["srt", "ass", "ssa", "vtt", "sub", "sup", "idx"])
+                        .add_filter(tr("Subtitles"), playlist::SUBTITLE_EXTS)
                         .pick_file()
                     {
                         let f = file.to_string_lossy().into_owned();

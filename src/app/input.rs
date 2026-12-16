@@ -57,11 +57,8 @@ impl App {
         if moved || !keys.is_empty() || !wheels.is_empty() {
             self.last_activity = now;
         }
-        if self.multi.on && !dropped.is_empty() {
-            // Handled in flush_open, where `self` isn't borrowed.
-            self.multi_drop.extend(dropped);
-        } else {
-            self.pending_open.extend(dropped);
+        if !dropped.is_empty() {
+            self.on_drop(ctx, dropped);
         }
         if ctx.egui_wants_keyboard_input() || self.update_dialog_visible() || self.lock.dialog.is_some() {
             return;

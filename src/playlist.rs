@@ -80,10 +80,33 @@ pub struct Playlist {
     pending_fill: Option<(u64, PathBuf, String)>,
 }
 
+/// Subtitle files mpv can load onto a video.
+pub const SUBTITLE_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup", "idx"];
+
+pub fn is_subtitle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SUBTITLE_EXTS.iter().any(|m| m.eq_ignore_ascii_case(e)))
+}
+
 pub fn is_media(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| MEDIA_EXTS.iter().any(|m| m.eq_ignore_ascii_case(e)))
+}
+
+/// `paths` with each folder replaced by the media files in it.
+fn expand(paths: &[String]) -> Vec<String> {
+    let mut items = Vec::new();
+    for p in paths {
+        let path = Path::new(p);
+        if path.is_dir() {
+            items.extend(scan_dir(path));
+        } else {
+            items.push(p.clone());
+        }
+    }
+    items
 }
 
 /// Media files directly inside `dir`, in natural order ("Lesson 2" before "Lesson 10").
@@ -166,15 +189,7 @@ impl Playlist {
         self.pending_fill = None;
         self.next_up = None;
         self.repeat_after_insert = None;
-        let mut items = Vec::new();
-        for p in paths {
-            let path = Path::new(p);
-            if path.is_dir() {
-                items.extend(scan_dir(path));
-            } else {
-                items.push(p.clone());
-            }
-        }
+        let items = expand(paths);
         if let [single] = paths {
             let p = Path::new(single);
             if fill_folder && !p.is_dir() && is_media(p)
@@ -372,6 +387,32 @@ impl Playlist {
         i
     }
 
+    /// Puts `paths` (folders opened up) right after the current item, in this
+    /// order, so they play once it ends; when shuffling too. With nothing
+    /// current they go at the end. Returns how many went in.
+    pub fn insert_after_current(&mut self, paths: &[String]) -> usize {
+        let new = expand(paths);
+        let n = new.len();
+        if n == 0 {
+            return 0;
+        }
+        let at = self.current.map_or(self.items.len(), |c| c + 1);
+        self.generation += 1;
+        self.items.splice(at..at, new.into_iter().map(Item::new));
+        let shift = |e: usize| if e >= at { e + n } else { e };
+        self.current = self.current.map(shift);
+        self.next_up = self.next_up.map(shift);
+        self.repeat_after_insert = self.repeat_after_insert.map(shift);
+        if self.shuffle {
+            for i in &mut self.order {
+                *i = shift(*i);
+            }
+            let pos = self.current.map_or(self.order.len(), |c| self.order_pos(c) + 1);
+            self.order.splice(pos..pos, at..at + n);
+        }
+        n
+    }
+
     /// Moves item `from` so it ends up at index `to`.
     pub fn move_item(&mut self, from: usize, to: usize) {
         let n = self.items.len();
@@ -564,6 +605,42 @@ mod tests {
         p.items = (0..n).map(|i| Item::new(format!("/v/{i}.mp4"))).collect();
         p.current = Some(0);
         p
+    }
+
+    #[test]
+    fn inserted_after_current_plays_next_in_order() {
+        let names = |p: &Playlist| p.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&["a".into(), "b".into(), "c".into()], false);
+        p.select(1);
+        assert_eq!(p.insert_after_current(&["x".into(), "y".into()]), 2);
+        assert_eq!(names(&p), ["a", "b", "x", "y", "c"]);
+        assert_eq!(p.current, Some(1));
+        assert_eq!(p.next(true), Some(2));
+        assert_eq!(p.next(true), Some(3));
+        assert_eq!(p.next(true), Some(4));
+
+        // Shuffling: still next, then the rest of the shuffled order.
+        let mut p = list(6, LoopMode::Off);
+        p.set_shuffle(true);
+        let cur = p.current.unwrap();
+        p.insert_after_current(&["x".into(), "y".into()]);
+        let cur = p.current.unwrap_or(cur);
+        assert_eq!(p.items[cur + 1].path, "x");
+        let first = p.next(true).unwrap();
+        let second = p.next(true).unwrap();
+        assert_eq!((p.items[first].path.as_str(), p.items[second].path.as_str()), ("x", "y"));
+        let mut seen = vec![cur, first, second];
+        while let Some(i) = p.next(true) {
+            seen.push(i);
+        }
+        seen.sort();
+        assert_eq!(seen, (0..8).collect::<Vec<_>>());
+
+        // Nothing playing: at the end.
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.insert_after_current(&["x".into()]);
+        assert_eq!(names(&p), ["x"]);
     }
 
     #[test]

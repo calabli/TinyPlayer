@@ -48,6 +48,7 @@ mod multi;
 mod recycle;
 mod panels;
 mod events;
+mod drop;
 mod now_playing;
 mod audio;
 use now_playing::{NextStart, NowPlaying, StartFrom};
@@ -559,7 +560,6 @@ impl eframe::App for App {
         }
         self.handle_video_click(&ctx, &surface, stage, s.idle);
 
-        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let mut window_controls_alpha = 0.0;
 
         if s.idle {
@@ -582,12 +582,7 @@ impl eframe::App for App {
             draw_frameless_window_controls(ui, stage, window_controls_alpha, TEXT);
         }
 
-        if hovering_files && !multi {
-            let r = full.shrink(12.0);
-            painter.rect_filled(full, 0.0, theme::scrim(150));
-            icons::corner_brackets(&painter, r, 24.0, Stroke::new(1.5, ACCENT));
-            painter.text(full.center(), Align2::CENTER_CENTER, tr("Drop to play"), FontId::proportional(16.0), TEXT);
-        }
+        self.draw_drop_overlay(&ctx, &painter, full);
 
         self.draw_bin_undo(&ctx, full);
         self.draw_overlays(ui, full);
