@@ -47,7 +47,11 @@ impl App {
         if self.playing() && zone(ctx, ctx.content_rect()) == Zone::Later {
             let n = self.playlist.insert_after_current(&videos);
             self.side.scroll_to_current = true;
-            self.show_osd(ctx, tf("{} added · plays after this video", &[&n]));
+            if n == 0 {
+                self.show_osd(ctx, tr("This video is already playing"));
+            } else {
+                self.show_osd(ctx, tf("{} added · plays after this video", &[&n]));
+            }
         } else {
             self.pending_open.extend(videos);
         }

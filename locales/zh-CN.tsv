@@ -621,6 +621,7 @@ Replaces the playlist	替换播放列表
 Play later	稍后播放
 Plays after this video, in the playlist	插入播放列表，当前视频播完后接着播
 {} added · plays after this video	已加入 {} 个 · 当前视频播完后播放
+This video is already playing	这个视频正在播放
 Drop to load subtitles	松开以加载字幕
 Adds it to the video that's playing	加到正在播放的视频上
 Open a video before adding subtitles	请先打开视频，再加载字幕

@@ -2,6 +2,7 @@
 //! loop/shuffle rules, reordering and folder auto-fill stay under our control.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const MEDIA_EXTS: &[&str] = &[
@@ -109,6 +110,25 @@ fn expand(paths: &[String]) -> Vec<String> {
     items
 }
 
+/// What makes two paths the same file in the list: on Windows and macOS
+/// names ignore case, and Windows takes either slash.
+fn path_key(p: &str) -> String {
+    if cfg!(target_os = "windows") {
+        p.replace('/', "\\").to_lowercase()
+    } else if cfg!(target_os = "macos") {
+        p.to_lowercase()
+    } else {
+        p.to_owned()
+    }
+}
+
+/// `paths` with later copies of the same path left out.
+fn dedup(mut paths: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    paths.retain(|p| seen.insert(path_key(p)));
+    paths
+}
+
 /// Media files directly inside `dir`, in natural order ("Lesson 2" before "Lesson 10").
 /// Uses the directory entry's own file type (no extra stat per file), which
 /// matters on network drives and big folders.
@@ -198,7 +218,7 @@ impl Playlist {
                     self.pending_fill = Some((self.generation, dir.to_path_buf(), name));
                 }
         }
-        self.items = items.into_iter().map(Item::new).collect();
+        self.items = dedup(items).into_iter().map(Item::new).collect();
         if self.items.is_empty() {
             self.current = None;
             return None;
@@ -390,14 +410,23 @@ impl Playlist {
     /// Puts `paths` (folders opened up) right after the current item, in this
     /// order, so they play once it ends; when shuffling too. With nothing
     /// current they go at the end. Returns how many went in.
+    ///
+    /// A path already in the list moves to its new place instead of
+    /// appearing twice; the playing item stays where it is.
     pub fn insert_after_current(&mut self, paths: &[String]) -> usize {
-        let new = expand(paths);
+        let mut new = dedup(expand(paths));
+        if let Some(c) = self.current {
+            let playing = path_key(&self.items[c].path);
+            new.retain(|p| path_key(p) != playing);
+        }
         let n = new.len();
         if n == 0 {
             return 0;
         }
-        let at = self.current.map_or(self.items.len(), |c| c + 1);
         self.generation += 1;
+        let keys: HashSet<String> = new.iter().map(|p| path_key(p)).collect();
+        self.retain_items(|item| !keys.contains(&path_key(&item.path)));
+        let at = self.current.map_or(self.items.len(), |c| c + 1);
         self.items.splice(at..at, new.into_iter().map(Item::new));
         let shift = |e: usize| if e >= at { e + n } else { e };
         self.current = self.current.map(shift);
@@ -411,6 +440,28 @@ impl Playlist {
             self.order.splice(pos..pos, at..at + n);
         }
         n
+    }
+
+    /// Drops the items `keep` says no to, never the playing one, and keeps
+    /// every index (and the shuffle order) pointing at the same items. A
+    /// queued item that goes is no longer queued.
+    fn retain_items(&mut self, mut keep: impl FnMut(&Item) -> bool) {
+        let mut new_index = Vec::with_capacity(self.items.len());
+        let mut kept = 0;
+        let mut i = 0;
+        let current = self.current;
+        self.items.retain(|item| {
+            let stay = current == Some(i) || keep(item);
+            new_index.push(stay.then_some(kept));
+            kept += usize::from(stay);
+            i += 1;
+            stay
+        });
+        let map = |e: Option<usize>| e.and_then(|e| new_index[e]);
+        self.current = map(self.current);
+        self.next_up = map(self.next_up);
+        self.repeat_after_insert = map(self.repeat_after_insert);
+        self.order = self.order.iter().filter_map(|&e| new_index[e]).collect();
     }
 
     /// Moves item `from` so it ends up at index `to`.
@@ -641,6 +692,47 @@ mod tests {
         let mut p = Playlist::new(LoopMode::Off, false);
         p.insert_after_current(&["x".into()]);
         assert_eq!(names(&p), ["x"]);
+    }
+
+    #[test]
+    fn dropped_again_moves_instead_of_repeating() {
+        let names = |p: &Playlist| p.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Replacing the list keeps the first copy of each path.
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&s(&["a", "b", "a", "c", "b"]), false);
+        assert_eq!(names(&p), ["a", "b", "c"]);
+
+        // Added later: the old entries go, the new place wins.
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&s(&["a", "b", "c", "d", "e"]), false);
+        p.select(2);
+        p.queue_next(4);
+        assert_eq!(p.insert_after_current(&s(&["a", "e", "x", "x"])), 3);
+        assert_eq!(names(&p), ["b", "c", "a", "e", "x", "d"]);
+        assert_eq!(p.current, Some(1));
+        assert_eq!(p.next_up(), None);
+
+        // The playing item stays put and isn't added again.
+        assert_eq!(p.insert_after_current(&s(&["c"])), 0);
+        assert_eq!(p.insert_after_current(&s(&["c", "b"])), 1);
+        assert_eq!(names(&p), ["c", "b", "a", "e", "x", "d"]);
+        assert_eq!(p.current, Some(0));
+
+        // Shuffling: every item still plays exactly once.
+        let mut p = list(6, LoopMode::Off);
+        p.set_shuffle(true);
+        p.insert_after_current(&s(&["/v/3.mp4", "y"]));
+        assert_eq!(p.len(), 7);
+        let first = p.next(true).unwrap();
+        assert_eq!(p.items[first].path, "/v/3.mp4");
+        let mut seen = vec![0, first];
+        while let Some(i) = p.next(true) {
+            seen.push(i);
+        }
+        seen.sort();
+        assert_eq!(seen, (0..7).collect::<Vec<_>>());
     }
 
     #[test]
