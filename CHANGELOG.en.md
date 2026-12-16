@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.60
+
+- The playlist no longer holds the same file twice: dropping in a video that's already there moves it to its new place
+
 ## 0.1.59
 
 - Dragging videos onto a playing video splits the window in two: drop on the top half to play them now, on the bottom half to play them right after the current video without stopping it
