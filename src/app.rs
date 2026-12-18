@@ -704,8 +704,9 @@ impl eframe::App for App {
         }
         self.scanner.quit();
         self.library.shut_down();
-        self.tracker.shutdown();
+        // Finish every pane before the main tracker clears history on exit.
         self.multi.shut_down(gl);
+        self.tracker.shutdown();
         if let (Some(v), Some(gl)) = (self.video.take(), gl) {
             v.destroy(gl);
         }

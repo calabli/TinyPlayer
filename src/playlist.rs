@@ -114,6 +114,9 @@ fn expand(paths: &[String]) -> Vec<String> {
 /// What makes two paths the same file in the list: on Windows and macOS
 /// names ignore case, and Windows takes either slash.
 fn path_key(p: &str) -> String {
+    if p.contains("://") {
+        return p.to_owned();
+    }
     if cfg!(target_os = "windows") {
         p.replace('/', "\\").to_lowercase()
     } else if cfg!(target_os = "macos") {
@@ -218,7 +221,7 @@ impl Playlist {
         self.repeat_after_insert = None;
         if let [single] = paths {
             let p = Path::new(single);
-            if fill_folder && !p.is_dir() && is_media(p)
+            if fill_folder && !single.contains("://") && !p.is_dir() && is_media(p)
                 && let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
                     let name = name.to_string_lossy().into_owned();
                     self.pending_fill = Some((self.generation, dir.to_path_buf(), name));
@@ -252,7 +255,8 @@ impl Playlist {
                 n == playing_name
             }
         };
-        let Some(i) = siblings.iter().position(|s| same(s)) else { return false };
+        let Some(i) = siblings.iter().position(|s| file_name(s) == playing_name)
+            .or_else(|| siblings.iter().position(|s| same(s))) else { return false };
         // Keep the exact path string mpv is playing for the current item.
         let current_path = self.items[0].path.clone();
         self.items = siblings.into_iter().map(Item::new).collect();
@@ -378,7 +382,16 @@ impl Playlist {
             Some(c) if c > i => Some(c - 1),
             other => other,
         };
-        self.reshuffle();
+        if removed_current && self.shuffle && self.current.is_some() {
+            // Sidebar removal does not advance first, unlike remove_current.
+            let pos = self.order_pos(i);
+            self.current = self.order.get(pos + 1).or_else(|| self.order.get(pos.saturating_sub(1)))
+                .and_then(|&entry| after_remove(Some(entry)));
+        }
+        self.order.retain(|&entry| entry != i);
+        for entry in &mut self.order {
+            *entry -= usize::from(*entry > i);
+        }
         removed_current
     }
 
@@ -407,9 +420,18 @@ impl Playlist {
         Some((old, playing))
     }
 
+    /// A background move may finish after a different queue was opened.
+    pub fn restore_item(&mut self, generation: u64, index: usize, path: String) -> Option<usize> {
+        (self.generation == generation).then(|| self.insert(index, Item::new(path)))
+    }
+
     /// Puts `item` back at index `i` (or at the end), such as a video taken
     /// back from the recycle bin. Returns where it went.
     pub fn insert(&mut self, i: usize, item: Item) -> usize {
+        let key = path_key(&item.path);
+        if let Some(existing) = self.items.iter().position(|row| path_key(&row.path) == key) {
+            return existing;
+        }
         let i = i.min(self.items.len());
         self.generation += 1;
         self.items.insert(i, item);
@@ -418,7 +440,11 @@ impl Playlist {
         self.repeat_after_insert = shift(self.repeat_after_insert);
         for index in &mut self.repeat_queue { *index += usize::from(*index >= i); }
         self.current = shift(self.current);
-        self.reshuffle();
+        if self.shuffle {
+            for entry in &mut self.order { *entry += usize::from(*entry >= i); }
+            let at = self.current.map_or(self.order.len(), |c| self.order_pos(c));
+            self.order.insert(at, i);
+        }
         i
     }
 
@@ -494,7 +520,6 @@ impl Playlist {
         }
         self.generation += 1;
         self.relocate(from, to);
-        self.reshuffle();
     }
 
     fn relocate(&mut self, from: usize, to: usize) {
@@ -515,6 +540,7 @@ impl Playlist {
         self.next_up = self.next_up.map(remap);
         self.repeat_after_insert = self.repeat_after_insert.map(remap);
         for i in &mut self.repeat_queue { *i = remap(*i); }
+        for i in &mut self.order { *i = remap(*i); }
     }
 
     /// Sort the displayed queue while retaining the current entry, queued
@@ -919,6 +945,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn removing_and_reordering_does_not_restart_shuffle() {
+        let mut p = list(4, LoopMode::Off);
+        p.shuffle = true;
+        p.order = vec![0, 1, 2, 3];
+        p.current = Some(1);
+        assert_eq!(p.remove_current(), Some((1, Some(1))));
+        p.move_item(0, 2);
+        let next = p.next(true).unwrap();
+        assert_eq!(p.items[next].path, "/v/3.mp4");
+        assert_eq!(p.next(true), None);
+    }
+
+    #[test]
+    fn urls_keep_case_sensitive_paths_and_tokens() {
+        let mut p = list(1, LoopMode::Off);
+        let urls = ["https://cdn.example/A.mp4", "https://cdn.example/a.mp4",
+            "https://cdn.example/a?sig=A", "https://cdn.example/a?sig=a"].map(str::to_owned);
+        p.set_files(&urls, false);
+        assert_eq!(p.len(), 4);
+        assert_eq!(p.insert(0, Item::new(urls[2].clone())), 2);
+        assert_eq!(p.len(), 4);
+    }
+
+    #[test]
+    fn sidebar_removal_uses_the_shuffled_successor() {
+        let mut p = list(4, LoopMode::Off);
+        p.shuffle = true;
+        p.order = vec![2, 1, 0, 3];
+        p.current = Some(1);
+        assert!(p.remove(1));
+        assert_eq!(p.current, Some(0));
+        assert_eq!(p.order, [1, 0, 2]);
+        assert_eq!(p.next(true), Some(2));
+        assert_eq!(p.next(true), None);
+    }
+
+    #[test]
+    fn undo_does_not_insert_into_a_different_queue() {
+        let mut p = list(3, LoopMode::Off);
+        p.remove_current();
+        let generation = p.generation();
+        p.set_files(&["other.mp4".into()], false);
+        assert_eq!(p.restore_item(generation, 0, "/v/0.mp4".into()), None);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.items[0].path, "other.mp4");
     }
 
 }

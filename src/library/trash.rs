@@ -41,7 +41,9 @@ pub(super) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
         tx.commit()?;
     }
     // Library can also be opened by itself, before the history store.
-    db.execute_batch("CREATE TABLE IF NOT EXISTS bookmarks (
+    db.execute_batch("CREATE TABLE IF NOT EXISTS pending_purge (
+        id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS bookmarks (
         id INTEGER PRIMARY KEY, key TEXT NOT NULL, path TEXT NOT NULL, time REAL NOT NULL,
         label TEXT NOT NULL, created_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
@@ -88,16 +90,36 @@ fn to_io(err: rusqlite::Error) -> io::Error {
     io::Error::other(err)
 }
 
+/// Keep the original handle open across player shutdown and all retries.
+/// Never follow the last component when deciding whether deletion is allowed.
+pub(crate) fn bin_source(path: &Path) -> io::Result<same_file::Handle> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Only regular files can be recycled"));
+    }
+    same_file::Handle::from_path(path)
+}
+
+fn verify_source(path: &Path, expected: &same_file::Handle) -> io::Result<()> {
+    if &bin_source(path)? != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "File changed before deletion"));
+    }
+    Ok(())
+}
+
 impl Library {
     /// Moves `path` into the recycle bin. `duration` is used when the file
     /// isn't in the library, which would otherwise know it.
+    #[cfg(test)]
     pub fn move_to_bin(&self, path: &Path, duration: f64) -> io::Result<Entry> {
+        self.move_checked(path, duration, &bin_source(path)?)
+    }
+
+    pub(crate) fn move_checked(&self, path: &Path, duration: f64, expected: &same_file::Handle) -> io::Result<Entry> {
         let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
-        let meta = std::fs::metadata(path)?;
-        if !meta.is_file() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let meta = expected.as_file().metadata()?;
+        let absolute = std::path::absolute(path)?;
+        let parent = absolute.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let canon = std::fs::canonicalize(parent)?.join(absolute.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         let original = display_path(&canon);
         let name = canon.file_name().unwrap_or(OsStr::new("video")).to_string_lossy().into_owned();
         let tag = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -110,12 +132,16 @@ impl Library {
                 continue;
             }
             let stored = dir.join(format!("{tag:x}-{name}"));
+            verify_source(&canon, expected)?;
             if let Err(err) = crate::file_move::rename_exclusive(&canon, &stored) {
                 first_err.get_or_insert(err);
                 continue;
             }
-            let result = self.record_in_bin(&original, &stored, meta.len() as i64, duration, &format!("{}|{}", canon.display(), meta.len()))
-                .and_then(|entry| tx.commit().map(|_| entry));
+            // A replacement between the check and rename must be put back too.
+            let result = verify_source(&stored, expected).and_then(|()| {
+                self.record_in_bin(&original, &stored, meta.len() as i64, duration, &format!("{}|{}", canon.display(), meta.len()))
+                    .and_then(|entry| tx.commit().map(|_| entry)).map_err(to_io)
+            });
             return match result {
                 Ok(entry) => Ok(entry),
                 Err(err) => {
@@ -126,7 +152,7 @@ impl Library {
                     if back != canon {
                         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("Restored to {}", back.display())));
                     }
-                    Err(to_io(err))
+                    Err(err)
                 }
             };
         }
@@ -182,7 +208,7 @@ impl Library {
         self.db.query_row("SELECT COUNT(*) FROM trash", [], |r| r.get(0)).unwrap_or(0)
     }
 
-    fn bin_entry(&self, id: i64) -> Option<(Entry, Option<i64>)> {
+    fn bin_entry(&self, id: i64) -> rusqlite::Result<Option<(Entry, Option<i64>)>> {
         self.db.query_row(
             "SELECT id, original, stored, size, duration, thumb, deleted_at, video_id FROM trash WHERE id = ?1",
             [id],
@@ -190,7 +216,7 @@ impl Library {
                 id: r.get(0)?, original: r.get(1)?, stored: r.get(2)?, size: r.get(3)?,
                 duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?,
             }, r.get(7)?)),
-        ).optional().ok().flatten()
+        ).optional()
     }
 
     /// Puts a video back where it was, making its folder again if needed. A
@@ -198,7 +224,7 @@ impl Library {
     /// "name (2)". Returns where it went.
     pub fn restore_from_bin(&self, id: i64) -> io::Result<PathBuf> {
         let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
-        let (entry, video_id) = self.bin_entry(id).ok_or(io::ErrorKind::NotFound)?;
+        let (entry, video_id) = self.bin_entry(id).map_err(to_io)?.ok_or(io::ErrorKind::NotFound)?;
         let original = Path::new(&entry.original);
         let dir = original.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let name = original.file_name().ok_or(io::ErrorKind::InvalidInput)?;
@@ -243,6 +269,7 @@ impl Library {
             }
         }
         Self::transfer_history(tx, &format!("bin:{}", entry.stored), &key, &path, &title)?;
+        tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
         Ok(())
     }
@@ -254,27 +281,22 @@ impl Library {
         let mut deleted = 0;
         let mut failed = 0;
         for &id in ids {
-            let Ok(tx) = self.write_transaction(BUSY_TIMEOUT) else {
-                failed += 1;
-                continue;
-            };
-            let Some((entry, video_id)) = self.bin_entry(id) else { continue };
-            let stored = Path::new(&entry.stored);
-            match std::fs::remove_file(stored) {
-                Ok(()) => {}
-                // Gone already, from a disk that's here: just forget it.
-                Err(err) if err.kind() == io::ErrorKind::NotFound && stored.parent().is_some_and(Path::is_dir) => {}
+            // Persist intent before unlinking. Recovery only reconciles missing
+            // files, never retries a destructive operation on a reused path.
+            match self.db.execute("INSERT OR REPLACE INTO pending_purge SELECT id FROM trash WHERE id = ?1", [id]) {
+                Ok(0) => continue,
+                Err(_) => { failed += 1; continue; }
+                _ => {}
+            }
+            let entry = match self.finish_purge(id, true) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
                 Err(err) => {
-                    eprintln!("Couldn't delete {}: {err}", entry.stored);
+                    eprintln!("Couldn't purge recycle bin item {id}: {err}");
                     failed += 1;
                     continue;
                 }
-            }
-            if let Err(err) = self.forget_purged(&entry, video_id).and_then(|()| tx.commit()) {
-                eprintln!("Couldn't forget a deleted video: {err}");
-                failed += 1;
-                continue;
-            }
+            };
             deleted += 1;
             if let Some(thumb) = entry.thumb.as_deref()
                 && self.thumb_unused(thumb) {
@@ -284,8 +306,47 @@ impl Library {
         (deleted, failed)
     }
 
+    fn finish_purge(&self, id: i64, unlink: bool) -> io::Result<Option<Entry>> {
+        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
+        let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? else { return Ok(None) };
+        let stored = Path::new(&entry.stored);
+        if !unlink {
+            match std::fs::symlink_metadata(stored) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && stored.parent().is_some_and(Path::is_dir) => {}
+                Err(e) => return Err(e),
+                Ok(_) => return Ok(None),
+            }
+        }
+        // Run all fallible SQL first. An unlink error rolls these changes back.
+        self.forget_purged(&entry, video_id).map_err(to_io)?;
+        if unlink {
+            match std::fs::remove_file(stored) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound && stored.parent().is_some_and(Path::is_dir) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if let Err(err) = tx.commit() {
+            // The physical deletion succeeded. The durable marker survives rollback.
+            eprintln!("Purge {id} needs database cleanup: {err}");
+        }
+        Ok(Some(entry))
+    }
+
+    fn recover_purges(&self) {
+        let ids: Vec<i64> = self.db.prepare("SELECT id FROM pending_purge")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        for id in ids {
+            if let Err(err) = self.finish_purge(id, false) {
+                eprintln!("Couldn't reconcile purge {id}: {err}");
+            }
+        }
+    }
+
     fn forget_purged(&self, entry: &Entry, video_id: Option<i64>) -> rusqlite::Result<()> {
         let tx = &self.db;
+        tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
         if let Some(video) = video_id {
             let removed = tx.execute("DELETE FROM videos WHERE id = ?1 AND missing = ?2 AND path = ?3",
@@ -318,13 +379,11 @@ impl Library {
 
 /// Empties expired videos in the background, on a connection of its own.
 pub fn purge_expired_in_background(days: u32) {
-    if days == 0 {
-        return;
-    }
     let _ = std::thread::Builder::new().name("recycle-bin".into()).spawn(move || {
         // Startup has enough to do first.
         std::thread::sleep(Duration::from_secs(5));
         if let Ok(lib) = Library::open(&Library::db_path()) {
+            lib.recover_purges();
             lib.purge_expired(days);
         }
     });
@@ -586,6 +645,98 @@ mod tests {
         assert_eq!(lib.bin_count(), 1);
         lib.db.execute_batch("DROP TRIGGER fail_restore").unwrap();
         assert_eq!(lib.restore_from_bin(entry.id).unwrap(), path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recycling_a_symlink_leaves_its_target_in_place() {
+        let (lib, dir) = setup("symlink");
+        let file = dir.join("media/real.mp4");
+        let link = dir.join("media/link.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(lib.move_to_bin(&link, 0.0).is_err());
+        assert_eq!(std::fs::read(link).unwrap(), b"real");
+        assert_eq!(lib.bin_count(), 0);
+    }
+
+    #[test]
+    fn a_retry_cannot_move_a_replacement_with_the_same_size() {
+        let (lib, dir) = setup("replaced");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let source = bin_source(&file).unwrap();
+        std::fs::rename(&file, dir.join("elsewhere.mp4")).unwrap();
+        std::fs::write(&file, b"fake").unwrap();
+        assert!(lib.move_checked(&file, 0.0, &source).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"fake");
+        assert_eq!(lib.bin_count(), 0);
+    }
+
+    #[test]
+    fn a_failed_purge_statement_keeps_the_file_restorable() {
+        let (lib, dir) = setup("purge-failed");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        lib.db.execute_batch("CREATE TRIGGER fail_purge BEFORE DELETE ON trash BEGIN SELECT RAISE(ABORT, 'failed'); END").unwrap();
+        assert_eq!(lib.purge_from_bin(&[entry.id]), (0, 1));
+        lib.recover_purges();
+        assert_eq!(std::fs::read(&entry.stored).unwrap(), b"real");
+        lib.db.execute_batch("DROP TRIGGER fail_purge").unwrap();
+        assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
+        assert_eq!(std::fs::read(file).unwrap(), b"real");
+    }
+
+    #[test]
+    fn recovery_finishes_only_the_purges_that_already_unlinked() {
+        let (lib, dir) = setup("purge-restart");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"first").unwrap();
+        let first = lib.move_to_bin(&file, 0.0).unwrap();
+        std::fs::write(&file, b"second").unwrap();
+        let second = lib.move_to_bin(&file, 0.0).unwrap();
+        lib.db.execute("INSERT INTO pending_purge SELECT id FROM trash", []).unwrap();
+        std::fs::remove_file(first.stored).unwrap();
+        drop(lib);
+        let lib = Library::open(&dir.join("t.db")).unwrap();
+        lib.recover_purges();
+        assert_eq!(lib.bin_entries(), std::slice::from_ref(&second));
+        assert_eq!(std::fs::read(second.stored).unwrap(), b"second");
+    }
+
+    #[test]
+    fn a_consumed_bin_id_never_returns_the_replacement_file() {
+        let (lib, dir) = setup("consumed");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        std::fs::write(&file, b"fake").unwrap();
+        let other = Library::open(&dir.join("t.db")).unwrap();
+        let restored = other.restore_from_bin(entry.id).unwrap();
+        assert_eq!(std::fs::read(restored).unwrap(), b"real");
+        assert_eq!(lib.restore_from_bin(entry.id).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(file).unwrap(), b"fake");
+    }
+
+    #[test]
+    fn failed_commit_after_unlink_is_reconciled_on_restart() {
+        let (lib, dir) = setup("commit-failed");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        // A deferred constraint fails at COMMIT, after every statement succeeded.
+        lib.db.execute_batch("PRAGMA foreign_keys=ON;
+            CREATE TABLE blocker (id INTEGER REFERENCES trash(id) DEFERRABLE INITIALLY DEFERRED);
+            INSERT INTO blocker SELECT id FROM trash;").unwrap();
+        assert_eq!(lib.purge_from_bin(&[entry.id]), (1, 0));
+        assert!(!Path::new(&entry.stored).exists());
+        assert_eq!(lib.bin_count(), 1);
+        lib.db.execute_batch("DROP TABLE blocker").unwrap();
+        drop(lib);
+        let lib = Library::open(&dir.join("t.db")).unwrap();
+        lib.recover_purges();
+        assert_eq!(lib.bin_count(), 0);
     }
 
 }

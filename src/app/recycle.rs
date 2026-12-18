@@ -6,7 +6,7 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::library::Library;
-use crate::library::trash::Entry;
+use crate::library::trash::{Entry, bin_source};
 
 /// How long "Undo" stays on screen.
 const UNDO_SECS: f64 = 5.0;
@@ -27,7 +27,7 @@ pub(super) struct Bin {
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
     /// The latest video moved in, its place in the playlist, and when.
-    undo: Option<(Entry, Option<usize>, f64)>,
+    undo: Option<(Entry, Option<usize>, u64, f64)>,
 }
 
 impl Default for Bin {
@@ -51,6 +51,13 @@ impl App {
         if self.playlist.current.and_then(|i| self.playlist.items.get(i)).is_some_and(|item| item.path != path) {
             return;
         }
+        let source = match bin_source(Path::new(&path)) {
+            Ok(source) => source,
+            Err(err) => {
+                self.show_osd(ctx, tf("Couldn't move it to the recycle bin: {}", &[&err.to_string()]));
+                return;
+            }
+        };
         let duration = player.state.duration;
         self.tracker.finish();
         let (index, next) = match self.playlist.remove_current() {
@@ -70,12 +77,16 @@ impl App {
         let tx = self.bin.tx.clone();
         let wake = ctx.clone();
         let db = Library::db_path();
+        let original = path.clone();
         let spawned = std::thread::Builder::new().name("move-to-bin".into()).spawn(move || {
-            let result = move_with_retries(&db, &path, duration);
+            let result = move_with_retries(&db, &path, duration, &source);
             let _ = tx.send(Done { result, path, index, generation });
             wake.request_repaint();
         });
         if let Err(err) = spawned {
+            if let Some(i) = index {
+                self.playlist.insert(i, playlist::Item::new(original));
+            }
             self.show_osd(ctx, tf("Couldn't move it to the recycle bin: {}", &[&err.to_string()]));
         }
     }
@@ -86,15 +97,14 @@ impl App {
             match done.result {
                 Ok(entry) => {
                     let now = ctx.input(|i| i.time);
-                    self.bin.undo = Some((entry, done.index, now));
+                    self.bin.undo = Some((entry, done.index, done.generation, now));
                     self.recent_dirty = true;
                     self.library.mark_dirty();
                 }
                 Err(err) => {
                     // It's still there: back into the list, not playing.
-                    if let Some(i) = done.index
-                        && self.playlist.generation() == done.generation {
-                        self.playlist.insert(i, playlist::Item::new(done.path));
+                    if let Some(i) = done.index {
+                        self.playlist.restore_item(done.generation, i, done.path);
                     }
                     self.show_osd(ctx, tf("Couldn't move it to the recycle bin: {}", &[&err]));
                 }
@@ -104,21 +114,18 @@ impl App {
 
     fn undo_bin(&mut self, ctx: &egui::Context) {
         let Some(lib) = self.library.lib() else { return };
-        let Some((entry, index, _)) = self.bin.undo.take() else { return };
-        let restored = match lib.restore_from_bin(entry.id) {
-            // Restored from the Recycle bin page meanwhile: just play it, if
-            // what's there now is that file and not another of the same name.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound
-                && std::fs::metadata(&entry.original).is_ok_and(|m| m.is_file() && m.len() as i64 == entry.size) => {
-                Ok(std::path::PathBuf::from(&entry.original))
-            }
-            other => other,
-        };
+        let Some((entry, index, generation, _)) = self.bin.undo.take() else { return };
+        // A consumed ID may have been restored under a different name or purged.
+        // Never substitute whatever happens to occupy the original path.
+        let restored = lib.restore_from_bin(entry.id);
         match restored {
             Ok(path) => {
                 self.library.mark_dirty();
+                self.recent_dirty = true;
                 let path = path.to_string_lossy().into_owned();
-                let i = self.playlist.insert(index.unwrap_or(usize::MAX), playlist::Item::new(path));
+                let Some(i) = self.playlist.restore_item(generation, index.unwrap_or(usize::MAX), path) else {
+                    return;
+                };
                 self.show_library = false;
                 self.play_index(i);
             }
@@ -129,7 +136,7 @@ impl App {
     /// "Moved to the recycle bin · Undo", near the bottom of the window,
     /// over the player or the library.
     pub(super) fn draw_bin_undo(&mut self, ctx: &egui::Context, full: Rect) {
-        let Some((entry, _, at)) = &self.bin.undo else { return };
+        let Some((entry, _, _, at)) = &self.bin.undo else { return };
         let now = ctx.input(|i| i.time);
         let age = now - at;
         if age >= UNDO_SECS {
@@ -177,13 +184,13 @@ impl App {
     }
 }
 
-fn move_with_retries(db: &Path, path: &str, duration: f64) -> Result<Entry, String> {
+fn move_with_retries(db: &Path, path: &str, duration: f64, source: &same_file::Handle) -> Result<Entry, String> {
     let lib = Library::open(db).map_err(|e| e.to_string())?;
     let mut last = String::new();
     for _ in 0..MOVE_TRIES {
-        match lib.move_to_bin(Path::new(path), duration) {
+        match lib.move_checked(Path::new(path), duration, source) {
             Ok(entry) => return Ok(entry),
-            Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::Other) => return Err(err.to_string()),
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::Other) => return Err(err.to_string()),
             Err(err) => last = err.to_string(),
         }
         std::thread::sleep(std::time::Duration::from_millis(100));

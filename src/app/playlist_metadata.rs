@@ -88,10 +88,8 @@ impl SizeReader {
 #[derive(Default)]
 pub(super) struct PlaylistMetadata {
     durations: HashMap<String, Option<f64>>,
-    sizes: HashMap<String, Option<u64>>,
-    /// Sizes read for the hover card, and when. Kept apart from `sizes`, so
-    /// sorting by size still reads every file afresh.
-    hover_sizes: HashMap<String, (Option<u64>, Instant)>,
+    /// The hover card, totals and sorting share the same measurement.
+    sizes: HashMap<String, (Option<u64>, Instant)>,
     /// Paths handed to the reader and not answered yet.
     hover_asked: HashSet<String>,
     reader: Option<SizeReader>,
@@ -124,7 +122,7 @@ impl PlaylistMetadata {
         if path.contains("://") {
             return None;
         }
-        let known = self.hover_sizes.get(path).copied();
+        let known = self.sizes.get(path).copied();
         let fresh = known.is_some_and(|(_, at)| at.elapsed() < HOVER_SIZE_FRESH);
         if !fresh && !self.hover_asked.contains(path) {
             if self.reader.is_none() {
@@ -139,10 +137,9 @@ impl PlaylistMetadata {
 
     /// Takes in the sizes the reader has answered.
     fn take_sizes(&mut self) {
-        let Some(reader) = &self.reader else { return };
-        while let Ok((path, size)) = reader.answers.try_recv() {
+        while let Some((path, size)) = self.reader.as_ref().and_then(|r| r.answers.try_recv().ok()) {
             self.hover_asked.remove(&path);
-            self.hover_sizes.insert(path, (size, Instant::now()));
+            self.accept(path, Measured::Bytes(size));
         }
     }
 
@@ -199,14 +196,14 @@ impl PlaylistMetadata {
 
     fn contribution(&self, path: &str) -> (f64, u64, usize) {
         let seconds = self.duration(path);
-        let bytes = self.sizes.get(path).copied().flatten();
+        let bytes = self.sizes.get(path).and_then(|v| v.0);
         (seconds.unwrap_or_default(), bytes.unwrap_or_default(), usize::from(seconds.is_none() || bytes.is_none()))
     }
 
     fn accept(&mut self, path: String, value: Measured) {
         let old = self.contribution(&path);
         match value {
-            Measured::Bytes(size) => { self.sizes.insert(path.clone(), size); }
+            Measured::Bytes(size) => { self.sizes.insert(path.clone(), (size, Instant::now())); }
             Measured::Seconds(seconds) => {
                 if seconds.is_some() || !self.durations.contains_key(&path) {
                     self.durations.insert(path.clone(), seconds);
@@ -227,7 +224,8 @@ impl PlaylistMetadata {
         self.scheduled = false;
         let paths = playlist.items.iter().filter(|i| match sort.by {
             SortBy::Name => false,
-            SortBy::Size => !self.sizes.contains_key(&i.path),
+            SortBy::Size => !i.path.contains("://") && self.sizes.get(&i.path)
+                .is_none_or(|(size, at)| size.is_none() || at.elapsed() >= HOVER_SIZE_FRESH),
             SortBy::Duration => !self.durations.contains_key(&i.path),
         }).map(|i| i.path.clone()).collect::<Vec<_>>();
         if paths.is_empty() {
@@ -276,8 +274,8 @@ impl PlaylistMetadata {
             match sort.by {
                 SortBy::Name => direction(natural_cmp(&a.title, &b.title)),
                 SortBy::Size => compare_known(
-                    self.sizes.get(&a.path).copied().flatten(),
-                    self.sizes.get(&b.path).copied().flatten(), u64::cmp, direction,
+                    self.sizes.get(&a.path).and_then(|v| v.0),
+                    self.sizes.get(&b.path).and_then(|v| v.0), u64::cmp, direction,
                 ),
                 SortBy::Duration => compare_known(
                     self.duration(&a.path), self.duration(&b.path), f64::total_cmp, direction,
@@ -356,7 +354,7 @@ mod tests {
         playlist.set_files(&paths, false);
         let metadata = PlaylistMetadata {
             durations: HashMap::from([(paths[0].clone(), Some(30.0)), (paths[2].clone(), Some(60.0))]),
-            sizes: HashMap::from([(paths[0].clone(), Some(500)), (paths[2].clone(), Some(100))]),
+            sizes: HashMap::from([(paths[0].clone(), (Some(500), Instant::now())), (paths[2].clone(), (Some(100), Instant::now()))]),
             ..PlaylistMetadata::default()
         };
         metadata.apply_sort(&mut playlist, Sort { by: SortBy::Duration, descending: true });
@@ -378,7 +376,7 @@ mod tests {
         playlist.set_files(&paths, false);
         let mut metadata = PlaylistMetadata {
             durations: HashMap::from([(paths[0].clone(), Some(30.0)), (paths[1].clone(), Some(90.5)), (paths[2].clone(), None)]),
-            sizes: HashMap::from([(paths[0].clone(), Some(500)), (paths[1].clone(), Some(100))]),
+            sizes: HashMap::from([(paths[0].clone(), (Some(500), Instant::now())), (paths[1].clone(), (Some(100), Instant::now()))]),
             ..PlaylistMetadata::default()
         };
         assert_eq!(metadata.totals(&playlist), Totals { seconds: 120.5, bytes: 600, unknown: 1, measuring: false });
@@ -413,7 +411,7 @@ mod tests {
         assert_eq!(metadata.size(&ctx, &path), Some(1234));
         assert!(metadata.hover_asked.is_empty());
         // A few seconds old: read again, showing the old size meanwhile.
-        metadata.hover_sizes.get_mut(&path).unwrap().1 = Instant::now() - HOVER_SIZE_FRESH;
+        metadata.sizes.get_mut(&path).unwrap().1 = Instant::now() - HOVER_SIZE_FRESH;
         assert_eq!(metadata.size(&ctx, &path), Some(1234));
         assert_eq!(settle(&mut metadata, &path), Some(10));
 
@@ -425,8 +423,19 @@ mod tests {
         assert_eq!(settle(&mut metadata, &folder), None);
         assert_eq!(metadata.size(&ctx, "https://example.com/a.mp4"), None);
         assert!(!metadata.hover_asked.contains("https://example.com/a.mp4"));
-        // Hovering doesn't spare a size sort from reading the file.
-        assert!(metadata.sizes.is_empty());
+        let mut playlist = Playlist::new(LoopMode::Off, false);
+        playlist.set_files(&[path, missing.clone()], false);
+        assert_eq!(metadata.totals(&playlist).bytes, 10);
+        std::fs::write(&missing, [0u8; 4]).unwrap();
+        std::fs::write(&file, [0u8; 7]).unwrap();
+        metadata.sizes.get_mut(&playlist.items[0].path).unwrap().1 = Instant::now() - HOVER_SIZE_FRESH;
+        assert!(!metadata.sort(&ctx, &mut playlist, Sort { by: SortBy::Size, descending: false }));
+        for _ in 0..200 {
+            if metadata.poll(&ctx, &mut playlist) { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(playlist.items[0].path, missing);
+        assert_eq!(metadata.totals(&playlist).bytes, 11);
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

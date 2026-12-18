@@ -2570,6 +2570,7 @@ dependencies = [
  "rfd",
  "rusqlite",
  "rustls",
+ "same-file",
  "sha2",
  "souvlaki",
  "tokio",

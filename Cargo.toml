@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/calabli/TinyPlayer"
 
 [dependencies]
+same-file = "1"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 libloading = "0.9.0"
