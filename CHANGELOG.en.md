@@ -4,6 +4,14 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.62
+
+- The recycle bin checks file identity to avoid deleting replacement files. Items added by earlier versions require manual cleanup
+- Batch restores and deletions run in the background with progress and cancellation. Searching deselects hidden videos
+- Removing the last video in shuffle mode no longer replays a previous video. Undo restores playback order, position and pause state
+- Fixed autoplay when a short video ends before its folder finishes scanning. Improved Play Next, drag sorting and file size totals
+- Undoing a library move checks for changed files and folders. Fixed playback history left behind when exiting multi-view
+
 ## 0.1.61
 
 - Fixed a risk of deleting the wrong video when using the recycle bin in multiple windows. Failed moves and restores now try to put the file back safely
