@@ -8,8 +8,8 @@ pub(super) struct Sidebar {
     pub(super) open: bool,
     /// While frameless, the sidebar stays out until this time.
     pub(super) reveal_until: f64,
-    /// Index of the playlist row being dragged.
-    pub(super) drag_from: Option<usize>,
+    /// Stable identity and queue revision captured at drag start.
+    pub(super) drag_from: Option<(playlist::EntryId, u64)>,
     /// Where it was drawn last frame; nothing while hidden.
     pub(super) rect: Rect,
     pub(super) scroll: f32,
@@ -272,26 +272,31 @@ impl App {
         }
     }
 
-    /// The playlist rows: play, remove, and drag to reorder.
+    fn scroll_playlist(&mut self, height: f32) {
+        let n = self.playlist.len();
+        let max_scroll = (n as f32 * ROW_H - height).max(0.0);
+        if self.side.scroll_to_current {
+            if let Some(c) = self.playlist.current {
+                let top = c as f32 * ROW_H;
+                if top < self.side.scroll {
+                    self.side.scroll = top;
+                } else if top + ROW_H > self.side.scroll + height {
+                    self.side.scroll = top + ROW_H - height;
+                }
+            }
+            self.side.scroll_to_current = false;
+        }
+        self.side.scroll = self.side.scroll.clamp(0.0, max_scroll);
+    }
+
+    /// Draw the visible rows and record interactions for the end of the frame.
     fn playlist_rows(&mut self, ui: &mut egui::Ui, side: Rect, a: f32, action: &mut Option<SideAction>) {
         let ctx = ui.ctx().clone();
         let left = side.left();
         let right = side.right();
         let n = self.playlist.len();
         let list = Rect::from_min_max(pos2(left, side.top() + 74.0), pos2(right, side.bottom() - 34.0));
-        let max_scroll = (n as f32 * ROW_H - list.height()).max(0.0);
-        if self.side.scroll_to_current {
-            if let Some(c) = self.playlist.current {
-                let top = c as f32 * ROW_H;
-                if top < self.side.scroll {
-                    self.side.scroll = top;
-                } else if top + ROW_H > self.side.scroll + list.height() {
-                    self.side.scroll = top + ROW_H - list.height();
-                }
-            }
-            self.side.scroll_to_current = false;
-        }
-        self.side.scroll = self.side.scroll.clamp(0.0, max_scroll);
+        self.scroll_playlist(list.height().max(0.0));
         let lp = ui.painter_at(list.intersect(side));
 
         if n == 0 {
@@ -299,24 +304,22 @@ impl App {
             lp.text(list.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, tr("Drop files or folders to play"), FontId::proportional(11.0), TEXT_3.gamma_multiply(a));
         }
 
-        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let generation = self.playlist.generation();
+        self.side.drag_from = self.side.drag_from.filter(|&(_, rev)| rev == generation);
         let dragging = self.side.drag_from.is_some();
-        let drop_index = pointer.map(|p| {
-            (((p.y - list.top() + self.side.scroll) / ROW_H) + 0.5).floor().clamp(0.0, n as f32) as usize
-        });
-
         // Index column grows with the number of digits (e.g. 20001 items).
         let idx_w = (n.max(10).to_string().len() as f32 * 7.5 + 14.0).max(30.0);
-        let start = (self.side.scroll / ROW_H).floor() as usize;
+        let start = ((self.side.scroll / ROW_H).floor() as usize).min(n);
         let end = (((self.side.scroll + list.height().max(0.0)) / ROW_H).ceil() as usize).min(n);
         self.side.metadata.request_visible(&ctx, &self.playlist.items[start..end], &self.playlist.items);
+        let next_up = self.playlist.next_up();
         for i in start..end {
             let y = list.top() + i as f32 * ROW_H - self.side.scroll;
             let row = Rect::from_min_size(pos2(left, y), vec2(side.width(), ROW_H));
-            let resp = ui.interact(row.intersect(list).intersect(side), ui.scope_id().with(("pl_row", i)), Sense::click_and_drag());
+            let resp = ui.interact(row.intersect(list).intersect(side), ui.scope_id().with(("pl_row", self.playlist.items[i].id)), Sense::click_and_drag());
             let current = self.playlist.current == Some(i);
-            let queued = self.playlist.next_up() == Some(i);
-            let being_dragged = self.side.drag_from == Some(i);
+            let queued = next_up == Some(i);
+            let being_dragged = self.side.drag_from == Some((self.playlist.items[i].id, generation));
 
             if current {
                 lp.rect_filled(row, 0.0, theme::accent_alpha(14));
@@ -349,7 +352,7 @@ impl App {
                 FontId::monospace(11.0), TEXT_2.gamma_multiply(fade));
 
             if row_hot && side.contains(close_rect.center()) {
-                let cresp = ui.interact(close_rect.intersect(list), ui.scope_id().with(("pl_rm", i)), Sense::click());
+                let cresp = ui.interact(close_rect.intersect(list), ui.scope_id().with(("pl_rm", item.id)), Sense::click());
                 icons::draw(&lp, Icon::Close, close_rect.center(), 12.0, if cresp.hovered() { ACCENT } else { TEXT_3 });
                 if cresp.clicked() {
                     *action = Some(SideAction::Remove(i));
@@ -378,7 +381,7 @@ impl App {
             };
 
             if resp.drag_started() {
-                self.side.drag_from = Some(i);
+                self.side.drag_from = Some((self.playlist.items[i].id, generation));
             } else if resp.clicked() && action.is_none() {
                 *action = Some(SideAction::Play(i));
             }
@@ -387,12 +390,26 @@ impl App {
             }
         }
 
-        // Drop indicator and finishing a drag.
+        self.finish_playlist_drag(ui, list, action);
+    }
+
+    fn finish_playlist_drag(&mut self, ui: &egui::Ui, list: Rect, action: &mut Option<SideAction>) {
+        if self.side.drag_from.is_none() { return; }
+        let ctx = ui.ctx();
+        let n = self.playlist.len();
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let lp = ui.painter_at(list);
+        let left = list.left();
+        let right = list.right();
+        let drop_index = pointer.map(|p| {
+            (((p.y - list.top() + self.side.scroll) / ROW_H) + 0.5).floor().clamp(0.0, n as f32) as usize
+        });
         let released = ctx.input(|i| !i.pointer.primary_down());
-        if let (Some(from), Some(to)) = (self.side.drag_from, drop_index) {
+        if let (Some((id, _)), Some(to)) = (self.side.drag_from, drop_index) {
             let y = list.top() + to as f32 * ROW_H - self.side.scroll;
             lp.line_segment([pos2(left + 8.0, y), pos2(right - 8.0, y)], Stroke::new(2.0, ACCENT));
             if released {
+                let Some(from) = self.playlist.index_of(id) else { self.side.drag_from = None; return };
                 let target = if to > from { to - 1 } else { to };
                 *action = Some(SideAction::Move(from, target));
                 self.side.drag_from = None;

@@ -64,7 +64,7 @@ impl Moves {
         before != self.pending.len()
     }
 
-    fn completed_file(&mut self, job: Job, to: PathBuf, source_left: bool) {
+    fn completed_file(&mut self, job: Job, to: PathBuf, source_left: bool, snapshot: Option<crate::file_identity::Snapshot>) {
         if source_left {
             self.progress.partial += 1;
             return;
@@ -72,9 +72,9 @@ impl Moves {
         if let Some(src) = self.sources.get(&job.id)
             && src.path == display_path(&job.from) {
                 self.pending.push_back(src.moved(&to, job.folder_id));
-                if let Some(dir) = job.from.parent() {
+                if let (Some(dir), Some(expected)) = (job.from.parent(), snapshot) {
                     self.undo_tasks.push(Task::File(Job {
-                        id: job.id, from: to, to_dir: dir.to_path_buf(),
+                        expected: Some(expected), id: job.id, from: to, to_dir: dir.to_path_buf(),
                         to_name: job.from.file_name().map(Into::into), folder_id: src.folder_id,
                     }));
                 }
@@ -82,7 +82,7 @@ impl Moves {
         self.progress.moved += 1;
     }
 
-    fn completed_folder(&mut self, job: FolderJob, to: PathBuf, source_left: bool) {
+    fn completed_folder(&mut self, job: FolderJob, to: PathBuf, source_left: bool, snapshot: Option<crate::file_identity::Snapshot>) {
         let mut origin = None;
         for src in self.sources.values() {
             if let Ok(rest) = Path::new(&src.path).strip_prefix(&job.from) {
@@ -98,9 +98,9 @@ impl Moves {
             self.progress.partial += 1;
             return;
         }
-        if let Some(dir) = job.from.parent() {
+        if let (Some(dir), Some(expected)) = (job.from.parent(), snapshot) {
             self.undo_tasks.push(Task::Folder(FolderJob {
-                from: to, to_dir: dir.to_path_buf(), to_name: job.from.file_name().map(Into::into),
+                expected: Some(expected), from: to, to_dir: dir.to_path_buf(), to_name: job.from.file_name().map(Into::into),
                 folder_id: origin.unwrap_or(job.folder_id),
             }));
         }
@@ -120,12 +120,12 @@ impl Moves {
                 }
                 Ok(Msg::Copied { done, total }) => (self.progress.done, self.progress.total) = (done, total),
                 Ok(Msg::Verifying) => self.progress.verifying = true,
-                Ok(Msg::Moved { job, to, source_left }) => {
-                    self.completed_file(job, to, source_left);
+                Ok(Msg::Moved { job, to, source_left, snapshot }) => {
+                    self.completed_file(job, to, source_left, snapshot);
                     changed = true;
                 }
-                Ok(Msg::FolderMoved { job, to, source_left }) => {
-                    self.completed_folder(job, to, source_left);
+                Ok(Msg::FolderMoved { job, to, source_left, snapshot }) => {
+                    self.completed_folder(job, to, source_left, snapshot);
                     changed = true;
                 }
                 Ok(Msg::Failed) => self.progress.failed += 1,
@@ -255,7 +255,7 @@ mod tests {
         moves.sources.insert(videos[0].id, MoveSource::from(&videos[0]));
         let (tx, rx) = mpsc::channel();
         moves.mover = Some(Mover::start(vec![Task::File(Job {
-            id: videos[0].id, from, to_dir: dest, to_name: None, folder_id: dest_root,
+            expected: None, id: videos[0].id, from, to_dir: dest, to_name: None, folder_id: dest_root,
         })], move || {
             let _ = tx.send(());
         }));

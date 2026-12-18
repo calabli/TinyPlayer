@@ -80,7 +80,7 @@ impl SizeReader {
                 }
                 ctx.request_repaint();
             }
-        }).ok()?;
+        }).map_err(|e| eprintln!("Cannot start playlist metadata reader: {e}")).ok()?;
         Some(Self { ask, answers })
     }
 }
@@ -338,7 +338,7 @@ fn start_scan(ctx: &egui::Context, paths: Vec<String>, what: Measure, sort: Opti
         }
         drop(tx);
         ctx.request_repaint();
-    }).ok()?;
+    }).map_err(|e| eprintln!("Cannot start playlist metadata reader: {e}")).ok()?;
     Some(Scan { rx, stop, sort })
 }
 

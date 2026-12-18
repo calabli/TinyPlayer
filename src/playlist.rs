@@ -1,6 +1,8 @@
 //! The play queue. Owned by the app (not mpv's internal playlist) so that
 //! loop/shuffle rules, reordering and folder auto-fill stay under our control.
 
+mod edits;
+
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -45,8 +47,12 @@ impl LoopMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct EntryId(u64);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
+    pub id: EntryId,
     pub path: String,
     pub title: String,
 }
@@ -58,7 +64,9 @@ impl Item {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone());
-        Self { path, title }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { id: EntryId(NEXT.fetch_add(1, Ordering::Relaxed)), path, title }
     }
 }
 
@@ -66,10 +74,12 @@ impl Item {
 pub struct Playlist {
     pub items: Vec<Item>,
     pub current: Option<usize>,
-    next_up: Option<usize>,
+    next_up: Option<EntryId>,
+    // A delete can wrap into a new shuffle cycle. Undo needs the previous permutation.
+    removed_order: Option<(u64, usize, Vec<usize>)>,
     /// Repeat-one returns to this entry after the inserted item finishes.
-    repeat_after_insert: Option<usize>,
-    repeat_queue: std::collections::VecDeque<usize>,
+    repeat_after_insert: Option<EntryId>,
+    repeat_queue: std::collections::VecDeque<EntryId>,
     pub loop_mode: LoopMode,
     shuffle: bool,
     /// Play order when shuffling: a permutation of item indices.
@@ -137,16 +147,22 @@ fn dedup(mut paths: Vec<String>) -> Vec<String> {
 /// Uses the directory entry's own file type (no extra stat per file), which
 /// matters on network drives and big folders.
 pub fn scan_dir(dir: &Path) -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<String> = rd
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .filter(|p| is_media(p))
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+    try_scan_dir(dir).unwrap_or_else(|err| {
+        eprintln!("Cannot scan media directory: {err}");
+        Vec::new()
+    })
+}
+
+pub fn try_scan_dir(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && is_media(&entry.path()) {
+            files.push(entry.path().to_string_lossy().into_owned());
+        }
+    }
     files.sort_by(|a, b| natural_cmp(file_name(a), file_name(b)));
-    files
+    Ok(files)
 }
 
 fn file_name(p: &str) -> &str {
@@ -168,6 +184,7 @@ impl Playlist {
             items: Vec::new(),
             current: None,
             next_up: None,
+            removed_order: None,
             repeat_after_insert: None,
             repeat_queue: Default::default(),
             loop_mode,
@@ -191,14 +208,25 @@ impl Playlist {
         self.generation
     }
 
+    pub fn index_of(&self, id: EntryId) -> Option<usize> {
+        self.items.iter().position(|item| item.id == id)
+    }
+
     pub fn next_up(&self) -> Option<usize> {
-        self.next_up
+        self.index_of(self.next_up?)
+    }
+
+    fn forget_ids(&mut self, removed: impl Fn(EntryId) -> bool) {
+        self.next_up = self.next_up.filter(|&id| !removed(id));
+        self.repeat_after_insert = self.repeat_after_insert.filter(|&id| !removed(id));
+        self.repeat_queue.retain(|&id| !removed(id));
     }
 
     /// A single priority slot. Selecting it again cancels the request.
     pub fn queue_next(&mut self, i: usize) {
         if i < self.items.len() && self.current != Some(i) {
-            self.next_up = (self.next_up != Some(i)).then_some(i);
+            let id = self.items[i].id;
+            self.next_up = (self.next_up != Some(id)).then_some(id);
         }
     }
 
@@ -215,6 +243,7 @@ impl Playlist {
             return None;
         }
         self.generation += 1;
+        self.removed_order = None;
         self.pending_fill = None;
         self.repeat_queue.clear();
         self.next_up = None;
@@ -274,7 +303,7 @@ impl Playlist {
                 self.repeat_after_insert = None;
             }
             self.current = Some(i);
-            if self.next_up == Some(i) {
+            if self.next_up == Some(self.items[i].id) {
                 self.next_up = None;
             }
         }
@@ -288,23 +317,23 @@ impl Playlist {
         if self.loop_mode != LoopMode::One {
             self.repeat_queue.clear();
         }
-        if let Some(queued) = self.next_up.take() {
-            self.repeat_queue.retain(|&i| i != queued);
+        if let Some(id) = self.next_up.take() && let Some(queued) = self.index_of(id) {
+            self.repeat_queue.retain(|&i| i != id);
             if self.loop_mode == LoopMode::One {
-                self.repeat_after_insert = self.repeat_after_insert.or(Some(cur));
+                self.repeat_after_insert = self.repeat_after_insert.or(Some(self.items[cur].id));
             } else {
                 self.repeat_after_insert = None;
             }
             return Some(self.insert_next(cur, queued));
         }
-        if let Some(queued) = self.repeat_queue.pop_front() {
-            self.repeat_after_insert.get_or_insert(cur);
+        if let Some(id) = self.repeat_queue.pop_front() && let Some(queued) = self.index_of(id) {
+            self.repeat_after_insert.get_or_insert(self.items[cur].id);
             self.current = Some(queued);
             return self.current;
         }
         let repeat = self.repeat_after_insert.take();
         if auto && self.loop_mode == LoopMode::One {
-            self.current = Some(repeat.unwrap_or(cur));
+            self.current = Some(repeat.and_then(|id| self.index_of(id)).unwrap_or(cur));
             return self.current;
         }
         let pos = self.order_pos(cur);
@@ -355,215 +384,9 @@ impl Playlist {
     }
 
     pub fn set_shuffle(&mut self, on: bool) {
+        self.removed_order = None;
         self.shuffle = on;
         self.reshuffle();
-    }
-
-    /// Removes item `i`. Returns true if the playing item was removed.
-    pub fn remove(&mut self, i: usize) -> bool {
-        if i >= self.items.len() {
-            return false;
-        }
-        self.generation += 1;
-        self.items.remove(i);
-        let after_remove = |entry| match entry {
-            Some(next) if next == i => None,
-            Some(next) if next > i => Some(next - 1),
-            other => other,
-        };
-        self.next_up = after_remove(self.next_up);
-        self.repeat_after_insert = after_remove(self.repeat_after_insert);
-        self.repeat_queue = self.repeat_queue.iter().filter_map(|&i| after_remove(Some(i))).collect();
-        let removed_current = self.current == Some(i);
-        self.current = match self.current {
-            Some(c) if c == i => {
-                if self.items.is_empty() { None } else { Some(i.min(self.items.len() - 1)) }
-            }
-            Some(c) if c > i => Some(c - 1),
-            other => other,
-        };
-        if removed_current && self.shuffle && self.current.is_some() {
-            // Sidebar removal does not advance first, unlike remove_current.
-            let pos = self.order_pos(i);
-            self.current = self.order.get(pos + 1).or_else(|| self.order.get(pos.saturating_sub(1)))
-                .and_then(|&entry| after_remove(Some(entry)));
-        }
-        self.order.retain(|&entry| entry != i);
-        for entry in &mut self.order {
-            *entry -= usize::from(*entry > i);
-        }
-        removed_current
-    }
-
-    /// Takes the playing item out and moves on as Next would: a queued item
-    /// first, then shuffle order, wrapping with list loop. Returns the index
-    /// the item had when it was taken out, and where the item that plays now
-    /// is, or None when nothing is left to play.
-    pub fn remove_current(&mut self) -> Option<(usize, Option<usize>)> {
-        let cur = self.current?;
-        // Playing a queued item from before the current one moves the current one up.
-        let moved_up = !self.shuffle && self.next_up.is_some_and(|q| q < cur);
-        let mut next = self.next(false);
-        let old = if moved_up { cur - 1 } else { cur };
-        // Wrapping around in shuffle deals a new order, which can start with
-        // the very item being taken out: the one after it plays instead.
-        if next == Some(old) && self.shuffle && self.items.len() > 1 {
-            let pos = (self.order_pos(old) + 1) % self.items.len();
-            next = Some(self.order_at(pos));
-            self.current = next;
-        }
-        self.remove(old);
-        let playing = match next {
-            Some(n) if n != old => self.current,
-            _ => None,
-        };
-        Some((old, playing))
-    }
-
-    /// A background move may finish after a different queue was opened.
-    pub fn restore_item(&mut self, generation: u64, index: usize, path: String) -> Option<usize> {
-        (self.generation == generation).then(|| self.insert(index, Item::new(path)))
-    }
-
-    /// Puts `item` back at index `i` (or at the end), such as a video taken
-    /// back from the recycle bin. Returns where it went.
-    pub fn insert(&mut self, i: usize, item: Item) -> usize {
-        let key = path_key(&item.path);
-        if let Some(existing) = self.items.iter().position(|row| path_key(&row.path) == key) {
-            return existing;
-        }
-        let i = i.min(self.items.len());
-        self.generation += 1;
-        self.items.insert(i, item);
-        let shift = |entry: Option<usize>| entry.map(|e| if e >= i { e + 1 } else { e });
-        self.next_up = shift(self.next_up);
-        self.repeat_after_insert = shift(self.repeat_after_insert);
-        for index in &mut self.repeat_queue { *index += usize::from(*index >= i); }
-        self.current = shift(self.current);
-        if self.shuffle {
-            for entry in &mut self.order { *entry += usize::from(*entry >= i); }
-            let at = self.current.map_or(self.order.len(), |c| self.order_pos(c));
-            self.order.insert(at, i);
-        }
-        i
-    }
-
-    /// Puts `paths` (folders opened up) right after the current item, in this
-    /// order, so they play once it ends; when shuffling too. With nothing
-    /// current they go at the end. Returns how many went in.
-    ///
-    /// A path already in the list moves to its new place instead of
-    /// appearing twice; the playing item stays where it is.
-    pub fn insert_after_current(&mut self, paths: &[String]) -> usize {
-        let mut new = dedup(expand(paths));
-        if let Some(c) = self.current {
-            let playing = path_key(&self.items[c].path);
-            new.retain(|p| path_key(p) != playing);
-        }
-        let n = new.len();
-        if n == 0 {
-            return 0;
-        }
-        self.generation += 1;
-        let keys: HashSet<String> = new.iter().map(|p| path_key(p)).collect();
-        self.retain_items(|item| !keys.contains(&path_key(&item.path)));
-        let at = self.current.map_or(self.items.len(), |c| c + 1);
-        self.items.splice(at..at, new.into_iter().map(Item::new));
-        let shift = |e: usize| if e >= at { e + n } else { e };
-        self.current = self.current.map(shift);
-        self.next_up = self.next_up.map(shift);
-        self.repeat_after_insert = self.repeat_after_insert.map(shift);
-        for index in &mut self.repeat_queue { *index = shift(*index); }
-        if self.current.is_some() && self.loop_mode == LoopMode::One {
-            for index in (at..at + n).rev() {
-                self.repeat_queue.push_front(index);
-            }
-        }
-        if self.shuffle {
-            for i in &mut self.order {
-                *i = shift(*i);
-            }
-            let pos = self.current.map_or(self.order.len(), |c| self.order_pos(c) + 1);
-            self.order.splice(pos..pos, at..at + n);
-        }
-        n
-    }
-
-    /// Drops the items `keep` says no to, never the playing one, and keeps
-    /// every index (and the shuffle order) pointing at the same items. A
-    /// queued item that goes is no longer queued.
-    fn retain_items(&mut self, mut keep: impl FnMut(&Item) -> bool) {
-        let mut new_index = Vec::with_capacity(self.items.len());
-        let mut kept = 0;
-        let mut i = 0;
-        let current = self.current;
-        self.items.retain(|item| {
-            let stay = current == Some(i) || keep(item);
-            new_index.push(stay.then_some(kept));
-            kept += usize::from(stay);
-            i += 1;
-            stay
-        });
-        let map = |e: Option<usize>| e.and_then(|e| new_index[e]);
-        self.current = map(self.current);
-        self.next_up = map(self.next_up);
-        self.repeat_after_insert = map(self.repeat_after_insert);
-        self.repeat_queue = self.repeat_queue.iter().filter_map(|&i| new_index[i]).collect();
-        self.order = self.order.iter().filter_map(|&e| new_index[e]).collect();
-    }
-
-    /// Moves item `from` so it ends up at index `to`.
-    pub fn move_item(&mut self, from: usize, to: usize) {
-        let n = self.items.len();
-        if from >= n || to >= n || from == to {
-            return;
-        }
-        self.generation += 1;
-        self.relocate(from, to);
-    }
-
-    fn relocate(&mut self, from: usize, to: usize) {
-        let item = self.items.remove(from);
-        self.items.insert(to, item);
-        let remap = |c| {
-            if c == from {
-                to
-            } else if from < c && c <= to {
-                c - 1
-            } else if to <= c && c < from {
-                c + 1
-            } else {
-                c
-            }
-        };
-        self.current = self.current.map(remap);
-        self.next_up = self.next_up.map(remap);
-        self.repeat_after_insert = self.repeat_after_insert.map(remap);
-        for i in &mut self.repeat_queue { *i = remap(*i); }
-        for i in &mut self.order { *i = remap(*i); }
-    }
-
-    /// Sort the displayed queue while retaining the current entry, queued
-    /// override and the existing randomized traversal by entry identity.
-    pub fn sort(&mut self, mut compare: impl FnMut(&Item, &Item) -> Ordering) {
-        if self.items.len() < 2 {
-            return;
-        }
-        self.generation += 1;
-        let mut items: Vec<_> = self.items.drain(..).enumerate().collect();
-        items.sort_by(|(_, a), (_, b)| compare(a, b));
-        let mut new_index = vec![0; items.len()];
-        self.items.extend(items.into_iter().enumerate().map(|(new, (old, item))| {
-            new_index[old] = new;
-            item
-        }));
-        self.current = self.current.map(|i| new_index[i]);
-        self.next_up = self.next_up.map(|i| new_index[i]);
-        self.repeat_after_insert = self.repeat_after_insert.map(|i| new_index[i]);
-        for i in &mut self.repeat_queue { *i = new_index[*i]; }
-        for i in &mut self.order {
-            *i = new_index[*i];
-        }
     }
 
     /// Promotes the override directly after the current entry so the
@@ -658,7 +481,7 @@ mod tests {
         let mut p = Playlist::new(LoopMode::Off, false);
         p.set_files(&["a".into(), "b".into(), "c".into(), "d".into()], false);
         p.select(2);
-        p.next_up = Some(0);
+        p.queue_next(0);
         let (old, i) = p.remove_current().unwrap();
         assert_eq!(old, 1, "c moved up when a was played");
         assert_eq!(p.items[i.unwrap()].path, "a");
@@ -993,6 +816,45 @@ mod tests {
         assert_eq!(p.restore_item(generation, 0, "/v/0.mp4".into()), None);
         assert_eq!(p.len(), 1);
         assert_eq!(p.items[0].path, "other.mp4");
+    }
+
+    #[test]
+    fn removing_the_last_shuffle_entry_stops_and_undo_keeps_it_last() {
+        let mut p = list(3, LoopMode::Off);
+        p.shuffle = true;
+        p.order = vec![1, 0, 2];
+        p.current = Some(2);
+        assert!(p.remove(2));
+        assert_eq!(p.current, None);
+        let i = p.restore_item(p.generation(), 2, "/v/2.mp4".into()).unwrap();
+        p.select(i);
+        assert_eq!(p.order, [1, 0, 2]);
+        assert_eq!(p.next(true), None);
+    }
+
+    #[test]
+    fn undo_after_shuffle_wrap_restores_the_previous_cycle() {
+        let mut p = list(4, LoopMode::All);
+        p.shuffle = true;
+        p.order = vec![0, 3, 2, 1];
+        p.current = Some(1);
+        let (i, _) = p.remove_current().unwrap();
+        p.restore_item(p.generation(), i, "/v/1.mp4".into()).unwrap();
+        assert_eq!(p.order, [0, 3, 2, 1]);
+    }
+
+    #[test]
+    fn sort_keeps_row_identity_and_invalidates_drag_generation() {
+        let mut p = list(3, LoopMode::Off);
+        let id = p.items[2].id;
+        let generation = p.generation();
+        p.queue_next(2);
+        p.sort(|a, b| b.title.cmp(&a.title));
+        assert_ne!(p.generation(), generation);
+        assert_eq!(p.index_of(id), Some(0));
+        assert_eq!(p.next_up(), Some(0));
+        p.remove(0);
+        assert_eq!(p.index_of(id), None);
     }
 
 }

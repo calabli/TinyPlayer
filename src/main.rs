@@ -8,6 +8,7 @@ mod background;
 mod civil;
 mod crop_detect;
 mod duplicates;
+mod file_identity;
 mod file_move;
 mod float_window;
 mod history;

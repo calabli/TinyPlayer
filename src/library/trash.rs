@@ -10,7 +10,8 @@
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+mod purge;
+pub use purge::purge_expired_in_background;
 
 use rusqlite::{OptionalExtension, params};
 
@@ -41,7 +42,9 @@ pub(super) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
         tx.commit()?;
     }
     // Library can also be opened by itself, before the history store.
-    db.execute_batch("CREATE TABLE IF NOT EXISTS pending_purge (
+    db.execute_batch("CREATE TABLE IF NOT EXISTS trash_identity (
+        id INTEGER PRIMARY KEY, identity TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS pending_purge (
         id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS bookmarks (
         id INTEGER PRIMARY KEY, key TEXT NOT NULL, path TEXT NOT NULL, time REAL NOT NULL,
@@ -139,8 +142,12 @@ impl Library {
             }
             // A replacement between the check and rename must be put back too.
             let result = verify_source(&stored, expected).and_then(|()| {
-                self.record_in_bin(&original, &stored, meta.len() as i64, duration, &format!("{}|{}", canon.display(), meta.len()))
-                    .and_then(|entry| tx.commit().map(|_| entry)).map_err(to_io)
+                let identity = crate::file_identity::file(&stored)?;
+                let entry = self.record_in_bin(&original, &stored, meta.len() as i64, duration,
+                    &format!("{}|{}", canon.display(), meta.len())).map_err(to_io)?;
+                tx.execute("INSERT INTO trash_identity VALUES (?1, ?2)", params![entry.id, identity]).map_err(to_io)?;
+                tx.commit().map_err(to_io)?;
+                Ok(entry)
             });
             return match result {
                 Ok(entry) => Ok(entry),
@@ -189,18 +196,14 @@ impl Library {
     }
 
     /// Everything in the bin, most recently deleted first.
-    pub fn bin_entries(&self) -> Vec<Entry> {
-        let Ok(mut stmt) = self.db.prepare(
+    pub fn bin_entries(&self) -> rusqlite::Result<Vec<Entry>> {
+        let mut stmt = self.db.prepare(
             "SELECT id, original, stored, size, duration, thumb, deleted_at FROM trash ORDER BY deleted_at DESC, id DESC",
-        ) else {
-            return Vec::new();
-        };
+        )?;
         stmt.query_map([], |r| Ok(Entry {
             id: r.get(0)?, original: r.get(1)?, stored: r.get(2)?, size: r.get(3)?,
             duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?,
-        }))
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default()
+        }))?.collect()
     }
 
     #[cfg(test)]
@@ -219,6 +222,18 @@ impl Library {
         ).optional()
     }
 
+    fn verify_stored(&self, entry: &Entry, path: &Path) -> io::Result<String> {
+        let saved: Option<String> = self.db.query_row(
+            "SELECT identity FROM trash_identity WHERE id=?1", [entry.id], |r| r.get(0)
+        ).optional().map_err(to_io)?;
+        let actual = crate::file_identity::file(path)?;
+        // Legacy entries have only size and path. Never auto-expire them.
+        if saved.is_some_and(|id| id != actual) || std::fs::symlink_metadata(path)?.len() as i64 != entry.size {
+            return Err(io::Error::other("File in recycle bin has changed"));
+        }
+        Ok(actual)
+    }
+
     /// Puts a video back where it was, making its folder again if needed. A
     /// file that took its name meanwhile keeps it; this one becomes
     /// "name (2)". Returns where it went.
@@ -230,11 +245,19 @@ impl Library {
         let name = original.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(dir)?;
         let stored = Path::new(&entry.stored);
-        let restored = crate::file_move::rename_into(stored, dir, name)?;
-        let result = self.record_restore(&entry, video_id, &restored).and_then(|()| tx.commit());
+        self.verify_stored(&entry, stored)?;
+        // A replacement can still own the catalog path after disappearing from disk.
+        // Reserve its metadata and restore under a numbered name instead.
+        let restored = crate::file_move::rename_available(stored, dir, name, |candidate| {
+            self.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM videos WHERE path=?1)",
+                [display_path(candidate)], |r| r.get(0)).map_err(to_io)
+        })?;
+        let result = self.verify_stored(&entry, &restored).and_then(|_| {
+            self.record_restore(&entry, video_id, &restored).and_then(|()| tx.commit()).map_err(to_io)
+        });
         if let Err(err) = result {
             crate::file_move::rename_exclusive(&restored, stored)?;
-            return Err(to_io(err));
+            return Err(err);
         }
         Ok(restored)
     }
@@ -250,14 +273,6 @@ impl Library {
                 params![video, entry.stored, IN_BIN], |r| r.get::<_, String>(0),
             ).optional()?;
             if let Some(old) = source {
-                if let Some(stale) = tx.query_row(
-                    "SELECT id FROM videos WHERE path = ?1 AND id != ?2 AND missing = 1",
-                    params![path, video], |r| r.get::<_, i64>(0),
-                ).optional()? {
-                    tx.execute("DELETE FROM video_tags WHERE video_id = ?1", [stale])?;
-                    tx.execute("DELETE FROM collection_items WHERE video_id = ?1", [stale])?;
-                    tx.execute("DELETE FROM videos WHERE id = ?1", [stale])?;
-                }
                 tx.execute(
                     "UPDATE videos SET path = ?2, title = ?3, key = ?4, missing = 0 WHERE id = ?1 AND path = ?5 AND missing = ?6",
                     params![video, path, title, key, entry.stored, IN_BIN],
@@ -269,124 +284,11 @@ impl Library {
             }
         }
         Self::transfer_history(tx, &format!("bin:{}", entry.stored), &key, &path, &title)?;
+        tx.execute("DELETE FROM trash_identity WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
         Ok(())
     }
-
-    /// Deletes these videos for good, with their library rows. Returns how
-    /// many were deleted and how many couldn't be, such as on a disk that's
-    /// unplugged. Ones no longer in the bin count as neither.
-    pub fn purge_from_bin(&self, ids: &[i64]) -> (usize, usize) {
-        let mut deleted = 0;
-        let mut failed = 0;
-        for &id in ids {
-            // Persist intent before unlinking. Recovery only reconciles missing
-            // files, never retries a destructive operation on a reused path.
-            match self.db.execute("INSERT OR REPLACE INTO pending_purge SELECT id FROM trash WHERE id = ?1", [id]) {
-                Ok(0) => continue,
-                Err(_) => { failed += 1; continue; }
-                _ => {}
-            }
-            let entry = match self.finish_purge(id, true) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => continue,
-                Err(err) => {
-                    eprintln!("Couldn't purge recycle bin item {id}: {err}");
-                    failed += 1;
-                    continue;
-                }
-            };
-            deleted += 1;
-            if let Some(thumb) = entry.thumb.as_deref()
-                && self.thumb_unused(thumb) {
-                    let _ = std::fs::remove_file(thumb);
-                }
-        }
-        (deleted, failed)
-    }
-
-    fn finish_purge(&self, id: i64, unlink: bool) -> io::Result<Option<Entry>> {
-        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
-        let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? else { return Ok(None) };
-        let stored = Path::new(&entry.stored);
-        if !unlink {
-            match std::fs::symlink_metadata(stored) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound && stored.parent().is_some_and(Path::is_dir) => {}
-                Err(e) => return Err(e),
-                Ok(_) => return Ok(None),
-            }
-        }
-        // Run all fallible SQL first. An unlink error rolls these changes back.
-        self.forget_purged(&entry, video_id).map_err(to_io)?;
-        if unlink {
-            match std::fs::remove_file(stored) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound && stored.parent().is_some_and(Path::is_dir) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if let Err(err) = tx.commit() {
-            // The physical deletion succeeded. The durable marker survives rollback.
-            eprintln!("Purge {id} needs database cleanup: {err}");
-        }
-        Ok(Some(entry))
-    }
-
-    fn recover_purges(&self) {
-        let ids: Vec<i64> = self.db.prepare("SELECT id FROM pending_purge")
-            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
-            .unwrap_or_default();
-        for id in ids {
-            if let Err(err) = self.finish_purge(id, false) {
-                eprintln!("Couldn't reconcile purge {id}: {err}");
-            }
-        }
-    }
-
-    fn forget_purged(&self, entry: &Entry, video_id: Option<i64>) -> rusqlite::Result<()> {
-        let tx = &self.db;
-        tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
-        tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
-        if let Some(video) = video_id {
-            let removed = tx.execute("DELETE FROM videos WHERE id = ?1 AND missing = ?2 AND path = ?3",
-                params![video, IN_BIN, entry.stored])?;
-            if removed > 0 {
-                tx.execute("DELETE FROM video_tags WHERE video_id = ?1", [video])?;
-                tx.execute("DELETE FROM collection_items WHERE video_id = ?1", [video])?;
-            }
-        }
-        let key = format!("bin:{}", entry.stored);
-        for table in ["history", "bookmarks"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE key = ?1"), [&key])?;
-        }
-        tx.execute("DELETE FROM settings WHERE k = ?1", [format!("vr:{key}")])?;
-        Ok(())
-    }
-
-    /// Empties what has been in the bin longer than `days` (0 keeps it all).
-    pub fn purge_expired(&self, days: u32) -> usize {
-        if days == 0 {
-            return 0;
-        }
-        let cutoff = now_secs() - i64::from(days) * 86_400;
-        let ids: Vec<i64> = self.db.prepare("SELECT id FROM trash WHERE deleted_at < ?1")
-            .and_then(|mut q| q.query_map([cutoff], |r| r.get(0))?.collect())
-            .unwrap_or_default();
-        self.purge_from_bin(&ids).0
-    }
-}
-
-/// Empties expired videos in the background, on a connection of its own.
-pub fn purge_expired_in_background(days: u32) {
-    let _ = std::thread::Builder::new().name("recycle-bin".into()).spawn(move || {
-        // Startup has enough to do first.
-        std::thread::sleep(Duration::from_secs(5));
-        if let Ok(lib) = Library::open(&Library::db_path()) {
-            lib.recover_purges();
-            lib.purge_expired(days);
-        }
-    });
 }
 
 /// Where a file can go, best first: a folder on its own disk, so the move is
@@ -477,7 +379,7 @@ mod tests {
         assert!(!file.exists());
         assert!(Path::new(&entry.stored).exists());
         assert!(lib.videos().is_empty(), "a video in the bin is hidden");
-        assert_eq!(lib.bin_entries(), std::slice::from_ref(&entry));
+        assert_eq!(lib.bin_entries().unwrap(), std::slice::from_ref(&entry));
         assert_eq!(entry.original, display_path(&file));
         // A scan of a folder that holds the bin leaves it there.
         assert!(!lib.upsert_file(folder, Path::new(&entry.stored), 5, 1).unwrap());
@@ -516,7 +418,7 @@ mod tests {
         std::fs::write(&file, b"b").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
         std::fs::remove_dir(&sub).unwrap();
-        assert!(!lib.bin_entries()[0].folder_exists());
+        assert!(!lib.bin_entries().unwrap()[0].folder_exists());
         assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
         assert!(file.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -556,7 +458,7 @@ mod tests {
         assert_eq!(lib.purge_expired(0), 0);
         assert_eq!(lib.bin_count(), 2, "0 days keeps everything");
         lib.purge_expired(30);
-        let left = lib.bin_entries();
+        let left = lib.bin_entries().unwrap();
         assert_eq!((left.len(), left[0].name().as_str()), (1, "new.mp4"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -576,7 +478,7 @@ mod tests {
         std::fs::write(&b, b"second").unwrap();
         let old = lib.move_to_bin(&a, 0.0).unwrap();
         let other = Library::open(&dir.join("t.db")).unwrap();
-        assert_eq!(other.bin_entries(), std::slice::from_ref(&old));
+        assert_eq!(other.bin_entries().unwrap(), std::slice::from_ref(&old));
         other.restore_from_bin(old.id).unwrap();
         let new = other.move_to_bin(&b, 0.0).unwrap();
         assert_ne!(old.id, new.id);
@@ -701,7 +603,7 @@ mod tests {
         drop(lib);
         let lib = Library::open(&dir.join("t.db")).unwrap();
         lib.recover_purges();
-        assert_eq!(lib.bin_entries(), std::slice::from_ref(&second));
+        assert_eq!(lib.bin_entries().unwrap(), std::slice::from_ref(&second));
         assert_eq!(std::fs::read(second.stored).unwrap(), b"second");
     }
 
@@ -737,6 +639,66 @@ mod tests {
         let lib = Library::open(&dir.join("t.db")).unwrap();
         lib.recover_purges();
         assert_eq!(lib.bin_count(), 0);
+    }
+
+    #[test]
+    fn replacing_the_stored_file_blocks_restore_purge_and_expiry() {
+        let (lib, dir) = setup("bin-replaced");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let e = lib.move_to_bin(&file, 0.0).unwrap();
+        std::fs::rename(&e.stored, dir.join("elsewhere")).unwrap();
+        std::fs::write(&e.stored, b"fake").unwrap();
+        lib.db.execute("UPDATE trash SET deleted_at=0", []).unwrap();
+        drop(lib);
+        let lib = Library::open(&dir.join("t.db")).unwrap();
+        assert_eq!(lib.purge_expired(1), 0);
+        assert_eq!(lib.purge_from_bin(&[e.id]), (0, 1));
+        assert!(lib.restore_from_bin(e.id).is_err());
+        assert_eq!(std::fs::read(&e.stored).unwrap(), b"fake");
+        assert_eq!(lib.bin_count(), 1);
+    }
+
+    #[test]
+    fn legacy_entries_require_manual_cleanup() {
+        let (lib, dir) = setup("legacy-identity");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let e = lib.move_to_bin(&file, 0.0).unwrap();
+        lib.db.execute_batch("DELETE FROM trash_identity; UPDATE trash SET deleted_at=0").unwrap();
+        assert_eq!(lib.purge_expired(1), 0);
+        assert_eq!(lib.restore_from_bin(e.id).unwrap(), file);
+    }
+
+    #[test]
+    fn interrupted_staging_recovers_without_unlinking() {
+        let (lib, dir) = setup("stage-recovery");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let e = lib.move_to_bin(&file, 0.0).unwrap();
+        lib.db.execute("INSERT INTO pending_purge VALUES (?1)", [e.id]).unwrap();
+        std::fs::rename(&e.stored, Library::purge_stage(&e)).unwrap();
+        lib.recover_purges();
+        assert_eq!(std::fs::read(e.stored).unwrap(), b"real");
+        assert_eq!(lib.bin_count(), 1);
+    }
+
+    #[test]
+    fn stale_catalog_path_preserves_both_video_records() {
+        let (lib, dir) = setup("stale-restore");
+        let media = dir.join("media");
+        let file = media.join("a.mp4");
+        let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+        std::fs::write(&file, b"real").unwrap();
+        lib.upsert_file(folder, &file, 4, 1).unwrap();
+        let e = lib.move_to_bin(&file, 0.0).unwrap();
+        std::fs::write(&file, b"second").unwrap();
+        lib.upsert_file(folder, &file, 6, 2).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let restored = lib.restore_from_bin(e.id).unwrap();
+        assert_ne!(restored, file);
+        assert_eq!(std::fs::read(restored).unwrap(), b"real");
+        assert_eq!(lib.videos().len(), 2);
     }
 
 }

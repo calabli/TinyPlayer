@@ -17,17 +17,31 @@ const MOVE_TRIES: u32 = 30;
 struct Done {
     result: Result<Entry, String>,
     path: String,
+    playback: Playback,
     /// Where it was in the playlist, and the playlist's generation once
     /// it was taken out: a failed move puts it back only into that list.
     index: Option<usize>,
     generation: u64,
 }
 
+struct Playback {
+    position: f64,
+    paused: bool,
+}
+
+struct Undo {
+    entry: Entry,
+    index: Option<usize>,
+    generation: u64,
+    playback: Playback,
+    at: f64,
+}
+
 pub(super) struct Bin {
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
     /// The latest video moved in, its place in the playlist, and when.
-    undo: Option<(Entry, Option<usize>, u64, f64)>,
+    undo: Option<Undo>,
 }
 
 impl Default for Bin {
@@ -59,6 +73,7 @@ impl App {
             }
         };
         let duration = player.state.duration;
+        let playback = Playback { position: player.state.position, paused: player.state.paused };
         self.tracker.finish();
         let (index, next) = match self.playlist.remove_current() {
             Some((removed, next)) => (Some(removed), next),
@@ -80,7 +95,9 @@ impl App {
         let original = path.clone();
         let spawned = std::thread::Builder::new().name("move-to-bin".into()).spawn(move || {
             let result = move_with_retries(&db, &path, duration, &source);
-            let _ = tx.send(Done { result, path, index, generation });
+            // A failed move may mean a different file now occupies this path.
+            let index = index.filter(|_| result.is_ok() || bin_source(Path::new(&path)).is_ok_and(|s| s == source));
+            let _ = tx.send(Done { result, path, index, generation, playback });
             wake.request_repaint();
         });
         if let Err(err) = spawned {
@@ -97,7 +114,9 @@ impl App {
             match done.result {
                 Ok(entry) => {
                     let now = ctx.input(|i| i.time);
-                    self.bin.undo = Some((entry, done.index, done.generation, now));
+                    self.bin.undo = Some(Undo {
+                        entry, index: done.index, generation: done.generation, playback: done.playback, at: now,
+                    });
                     self.recent_dirty = true;
                     self.library.mark_dirty();
                 }
@@ -114,7 +133,7 @@ impl App {
 
     fn undo_bin(&mut self, ctx: &egui::Context) {
         let Some(lib) = self.library.lib() else { return };
-        let Some((entry, index, generation, _)) = self.bin.undo.take() else { return };
+        let Some(Undo { entry, index, generation, playback, .. }) = self.bin.undo.take() else { return };
         // A consumed ID may have been restored under a different name or purged.
         // Never substitute whatever happens to occupy the original path.
         let restored = lib.restore_from_bin(entry.id);
@@ -126,6 +145,8 @@ impl App {
                 let Some(i) = self.playlist.restore_item(generation, index.unwrap_or(usize::MAX), path) else {
                     return;
                 };
+                let Playback { position, paused } = playback;
+                self.next_start = Some(NextStart::new(self.playlist.items[i].path.clone(), StartFrom::TakeOver { position, paused }));
                 self.show_library = false;
                 self.play_index(i);
             }
@@ -136,7 +157,7 @@ impl App {
     /// "Moved to the recycle bin · Undo", near the bottom of the window,
     /// over the player or the library.
     pub(super) fn draw_bin_undo(&mut self, ctx: &egui::Context, full: Rect) {
-        let Some((entry, _, _, at)) = &self.bin.undo else { return };
+        let Some(Undo { entry, at, .. }) = &self.bin.undo else { return };
         let now = ctx.input(|i| i.time);
         let age = now - at;
         if age >= UNDO_SECS {

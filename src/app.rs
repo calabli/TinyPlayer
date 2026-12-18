@@ -109,6 +109,8 @@ struct FrameLayout {
 
 type ProcAddr = Arc<dyn Fn(&std::ffi::CStr) -> *const std::ffi::c_void + Send + Sync>;
 
+type FolderScan = (u64, String, std::io::Result<Vec<String>>);
+
 pub struct App {
     // Field order matters: the render context must drop before the player.
     render: Option<RenderContext>,
@@ -132,14 +134,16 @@ pub struct App {
     playlist: Playlist,
     side: Sidebar,
     was_eof: bool,
+    was_paused: bool,
+    deferred_eof: Option<u64>,
     sleep: crate::sleep_timer::SleepTimer,
     speed_menu: bool,
     library: LibraryView,
     scanner: Scanner,
     bin: recycle::Bin,
     /// Results of background folder scans: (playlist generation, playing file name, files).
-    fill_tx: std::sync::mpsc::Sender<(u64, String, Vec<String>)>,
-    fill_rx: std::sync::mpsc::Receiver<(u64, String, Vec<String>)>,
+    fill_tx: std::sync::mpsc::Sender<FolderScan>,
+    fill_rx: std::sync::mpsc::Receiver<FolderScan>,
     quick: QuickPanel,
     /// Current mpv sub-margin-y (raised while the control bar shows).
     sub_margin: i32,
@@ -249,6 +253,8 @@ impl App {
             playlist,
             side: Sidebar::default(),
             was_eof: false,
+            was_paused: false,
+            deferred_eof: None,
             sleep: Default::default(),
             speed_menu: false,
             library: LibraryView::new(),
@@ -403,15 +409,17 @@ impl App {
         }
         if let Some((generation, dir, name)) = self.playlist.take_pending_fill() {
             let tx = self.fill_tx.clone();
-            let ctx = ctx.clone();
-            std::thread::Builder::new()
+            let wake = ctx.clone();
+            if let Err(err) = std::thread::Builder::new()
                 .name("folder-fill".into())
                 .spawn(move || {
-                    let files = playlist::scan_dir(&dir);
+                    let files = playlist::try_scan_dir(&dir);
                     let _ = tx.send((generation, name, files));
-                    ctx.request_repaint();
-                })
-                .ok();
+                    wake.request_repaint();
+                }) {
+                eprintln!("Folder scan could not start: {err}");
+                self.show_osd(ctx, tr("Couldn't list folders"));
+            }
         }
     }
 
@@ -443,6 +451,7 @@ impl App {
     }
 
     fn play_index(&mut self, i: usize) {
+        self.deferred_eof = None;
         if let (Some(player), Some(item)) = (&self.player, self.playlist.items.get(i)) {
             player.open(&item.path);
             self.playlist.select(i);
@@ -477,6 +486,10 @@ impl App {
                 }
             }
             Some(i) => self.play_index(i),
+            None if self.playlist.len() == 1 && !self.was_paused => {
+                // mpv pauses itself at EOF. Only resume an actual end, never a paused seek.
+                self.deferred_eof = Some(self.playlist.generation());
+            }
             None => {}
         }
     }
@@ -593,6 +606,10 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.library.poll_background(ctx);
         self.poll_bin(ctx);
+        if self.settings_overlay.panel.poll_bin(ctx) {
+            self.library.mark_dirty();
+            self.recent_dirty = true;
+        }
         if self.side.metadata.poll(ctx, &mut self.playlist) {
             self.side.scroll_to_current = true;
         }
@@ -654,6 +671,10 @@ impl eframe::App for App {
         let eof = player.state.eof && !player.state.idle;
         let eof_edge = eof && !self.was_eof;
         self.was_eof = eof;
+        if !eof {
+            self.deferred_eof = None;
+            self.was_paused = !player.state.idle && player.state.paused;
+        }
         let idle = player.state.idle;
         if idle && !self.multi.on {
             // Stopped: nothing of the last file stays around, its marks included.

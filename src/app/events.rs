@@ -97,8 +97,21 @@ impl App {
             }
         }
         while let Ok((generation, name, files)) = self.fill_rx.try_recv() {
-            if self.playlist.merge_folder(generation, &name, files) {
-                self.side.scroll_to_current = true;
+            if self.playlist.generation() != generation { continue; }
+            let resume = self.player.as_ref().is_some_and(|p| {
+                resume_after_scan(self.deferred_eof.take(), &self.playlist, &p.state, !self.pending_open.is_empty())
+            });
+            match files {
+                Ok(files) => {
+                    if self.playlist.merge_folder(generation, &name, files) {
+                        self.side.scroll_to_current = true;
+                        if resume { self.on_eof(); }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Folder scan failed: {err}");
+                    self.show_osd(ctx, tr("Couldn't list folders"));
+                }
             }
         }
     }
@@ -144,5 +157,31 @@ impl App {
             self.tracker.settings.multi_window = v == "1";
         }
         self.tracker.settings.multi_window
+    }
+}
+
+fn resume_after_scan(ended: Option<u64>, playlist: &Playlist, state: &crate::player::State, opening: bool) -> bool {
+    ended == Some(playlist.generation()) && !opening && state.eof && !state.idle
+        && playlist.items.first().is_some_and(|item| item.path == state.path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_scan_resumes_only_the_ended_session() {
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&["/media/a.mp4".into()], true);
+        let mut state = crate::player::State { path: p.items[0].path.clone(), eof: true, ..Default::default() };
+        let ended = Some(p.generation());
+        assert!(resume_after_scan(ended, &p, &state, false));
+        assert!(!resume_after_scan(None, &p, &state, false));
+        assert!(!resume_after_scan(ended, &p, &state, true));
+        state.eof = false;
+        assert!(!resume_after_scan(ended, &p, &state, false));
+        state.eof = true;
+        p.set_files(&[state.path.clone()], true);
+        assert!(!resume_after_scan(ended, &p, &state, false));
     }
 }

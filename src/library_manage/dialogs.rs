@@ -160,12 +160,12 @@ fn move_jobs(dir: Option<&Dir>, videos: &[&Video], folders: &[PathBuf]) -> Resul
         .collect();
     let mut jobs: Vec<Task> = top.iter()
         .filter(|f| f.parent() != Some(dir.path.as_path()))
-        .map(|f| Task::Folder(FolderJob { from: (*f).clone(), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root }))
+        .map(|f| Task::Folder(FolderJob { expected: None, from: (*f).clone(), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root }))
         .collect();
     jobs.extend(videos.iter()
         .filter(|v| Path::new(&v.path).parent() != Some(dir.path.as_path()))
         .filter(|v| !top.iter().any(|f| Path::new(&v.path).starts_with(f)))
-        .map(|v| Task::File(Job { id: v.id, from: PathBuf::from(&v.path), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root })));
+        .map(|v| Task::File(Job { expected: None, id: v.id, from: PathBuf::from(&v.path), to_dir: dir.path.clone(), to_name: None, folder_id: dir.root })));
     if jobs.is_empty() { Err("The videos are already here") } else { Ok(jobs) }
 }
 

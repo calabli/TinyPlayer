@@ -19,6 +19,10 @@ pub struct PanelState {
 }
 
 impl PanelState {
+    pub fn poll_bin(&mut self, ctx: &egui::Context) -> bool {
+        self.bin.poll_batch(ctx)
+    }
+
     /// Closes a dialog open on the current page; false when there's none.
     pub fn cancel_dialog(&mut self) -> bool {
         self.page == Page::RecycleBin && self.bin.cancel_dialog()
@@ -51,8 +55,6 @@ pub struct Actions {
     pub forget_device: Option<String>,
     pub toggle_lock: bool,
     pub clear_library: bool,
-    /// Videos came back from or left the recycle bin.
-    pub library_changed: bool,
 }
 
 const W: f32 = 660.0;
@@ -112,7 +114,6 @@ pub fn show(
     if st.page == Page::RecycleBin {
         let bin = crate::recycle_page::show(ui, &p, panel, nav.right(), &mut st.bin, library, settings, now);
         out.settings_changed |= bin.settings_changed;
-        out.library_changed |= bin.library_changed;
         return out;
     }
     if st.page == Page::Audio {

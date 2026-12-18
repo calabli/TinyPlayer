@@ -546,6 +546,17 @@ impl Updater {
         }
     }
 
+    fn launch_failed(&self, ctx: &egui::Context, err: std::io::Error) {
+        eprintln!("Cannot start update worker: {err}");
+        let msg = match self.phase {
+            Phase::Checking => Msg::Checked(None),
+            Phase::Downloading { .. } => Msg::Failed("Could not start download"),
+            _ => return,
+        };
+        let _ = self.tx.send(msg);
+        ctx.request_repaint();
+    }
+
     pub fn check(&mut self, ctx: &egui::Context) {
         if matches!(self.phase, Phase::Checking | Phase::Downloading { .. } | Phase::Preparing(_) | Phase::Ready(_)) {
             return;
@@ -553,7 +564,8 @@ impl Updater {
         self.phase = Phase::Checking;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         let english = crate::i18n::is_english();
-        std::thread::Builder::new()
+        let wake = ctx.clone();
+        if let Err(err) = std::thread::Builder::new()
             .name("update-check".into())
             .spawn(move || {
                 let latest = fetch_latest().map(|version| {
@@ -576,8 +588,9 @@ impl Updater {
                         ctx.request_repaint();
                     }
                 }
-            })
-            .ok();
+            }) {
+            self.launch_failed(&wake, err);
+        }
     }
 
     pub fn start_download(&mut self, ctx: &egui::Context) {
@@ -589,7 +602,8 @@ impl Updater {
         self.phase = Phase::Downloading { version: version.clone(), progress: Progress::default() };
         self.cancel = Arc::default();
         let (tx, ctx, cancel) = (self.tx.clone(), ctx.clone(), self.cancel.clone());
-        std::thread::Builder::new()
+        let wake = ctx.clone();
+        if let Err(err) = std::thread::Builder::new()
             .name("update-download".into())
             .spawn(move || {
                 let msg = match download(&version, &tx, &ctx, &cancel) {
@@ -599,8 +613,9 @@ impl Updater {
                 };
                 let _ = tx.send(msg);
                 ctx.request_repaint();
-            })
-            .ok();
+            }) {
+            self.launch_failed(&wake, err);
+        }
     }
 
     pub fn cancel_download(&self) {
@@ -710,6 +725,20 @@ mod tests {
     use super::*;
 
     const REDIRECT: &str = "HTTP/2 302 \r\nserver: GitHub.com\r\nLocation: https://github.com/calabli/TinyPlayer/releases/tag/v0.2.0\r\ncontent-length: 0\r\n\r\n";
+
+    #[test]
+    fn launch_errors_exit_busy_states_and_keep_the_retry_version() {
+        let ctx = egui::Context::default();
+        let mut u = Updater::new();
+        u.phase = Phase::Checking;
+        u.launch_failed(&ctx, std::io::Error::other("test"));
+        assert!(matches!(u.poll(&ctx), Some(PollResult::CheckFinished(None))));
+        assert!(matches!(u.phase, Phase::CheckFailed));
+        u.phase = Phase::Downloading { version: "1.2".into(), progress: Progress::default() };
+        u.launch_failed(&ctx, std::io::Error::other("test"));
+        assert!(matches!(u.poll(&ctx), Some(PollResult::Failed)));
+        assert!(matches!(u.phase, Phase::Failed { version, .. } if version == "1.2"));
+    }
 
     #[test]
     fn versions_compare_as_numbers() {

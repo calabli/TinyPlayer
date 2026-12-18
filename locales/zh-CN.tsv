@@ -581,7 +581,7 @@ Yesterday	昨天
 {} days ago	{} 天前
 Restored {}, {} couldn't be restored	已还原 {} 个，{} 个无法还原
 Restored {} to where they were	已将 {} 个还原到原位置
-Deleted {}, {} couldn't be deleted (is the disk connected?)	已删除 {} 个，{} 个无法删除（磁盘是否已连接？）
+Deleted {}, {} couldn't be deleted	已删除 {} 个，{} 个无法删除
 Deleted {} for good	已彻底删除 {} 个
 The library couldn't be opened.	无法打开媒体库。
 Recycle bin	回收站
@@ -625,3 +625,6 @@ This video is already playing	这个视频正在播放
 Drop to load subtitles	松开以加载字幕
 Adds it to the video that's playing	加到正在播放的视频上
 Open a video before adding subtitles	请先打开视频，再加载字幕
+Cancelled	已取消
+Recycle bin task failed	回收站操作失败
+Could not start download	无法启动下载任务

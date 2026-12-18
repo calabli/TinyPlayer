@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
+use crate::file_identity::Snapshot;
 use sha2::{Digest, Sha256};
 
 const CHUNK: usize = 1 << 20;
@@ -20,6 +21,7 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 pub struct Job {
     pub id: i64,
     pub from: PathBuf,
+    pub expected: Option<Snapshot>,
     pub to_dir: PathBuf,
     pub to_name: Option<OsString>,
     /// The library folder `to_dir` is in.
@@ -30,6 +32,7 @@ pub struct Job {
 #[derive(Clone, Debug)]
 pub struct FolderJob {
     pub from: PathBuf,
+    pub expected: Option<Snapshot>,
     pub to_dir: PathBuf,
     pub to_name: Option<OsString>,
     pub folder_id: i64,
@@ -46,8 +49,8 @@ pub enum Msg {
     Started { name: String },
     Copied { done: u64, total: u64 },
     Verifying,
-    Moved { job: Job, to: PathBuf, source_left: bool },
-    FolderMoved { job: FolderJob, to: PathBuf, source_left: bool },
+    Moved { job: Job, to: PathBuf, source_left: bool, snapshot: Option<Snapshot> },
+    FolderMoved { job: FolderJob, to: PathBuf, source_left: bool, snapshot: Option<Snapshot> },
     Failed,
     Finished,
 }
@@ -55,6 +58,10 @@ pub enum Msg {
 /// Try the requested filename, then numbered alternatives. The OS reserves
 /// each candidate atomically by refusing a rename over an existing entry.
 pub(crate) fn rename_into(from: &Path, dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    rename_available(from, dir, name, |_| Ok(true))
+}
+
+pub(crate) fn rename_available(from: &Path, dir: &Path, name: &OsStr, available: impl Fn(&Path) -> io::Result<bool>) -> io::Result<PathBuf> {
     let path = Path::new(name);
     let stem = path.file_stem().unwrap_or(name);
     for n in 1.. {
@@ -68,6 +75,7 @@ pub(crate) fn rename_into(from: &Path, dir: &Path, name: &OsStr) -> io::Result<P
             }
         }
         let to = dir.join(candidate);
+        if !available(&to)? { continue; }
         match rename_exclusive(from, &to) {
             Ok(()) => return Ok(to),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists
@@ -374,11 +382,18 @@ pub struct Mover {
     worker: Option<JoinHandle<()>>,
 }
 
+fn undo_snapshot(to: &Path, source_left: bool) -> Option<Snapshot> {
+    if source_left { return None; }
+    Snapshot::capture(to).map_err(|err| eprintln!("Move cannot be undone: {err}")).ok()
+}
+
 impl Mover {
     pub fn start(tasks: Vec<Task>, wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let failure_tx = tx.clone();
+        let job_count = tasks.len();
         let worker = std::thread::Builder::new()
             .name("file-move".into())
             .spawn(move || {
@@ -386,25 +401,32 @@ impl Mover {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let from = match &task {
-                        Task::File(job) => &job.from,
-                        Task::Folder(job) => &job.from,
+                    let (from, expected) = match &task {
+                        Task::File(job) => (&job.from, &job.expected),
+                        Task::Folder(job) => (&job.from, &job.expected),
                     };
                     let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let _ = tx.send(Msg::Started { name });
                     wake();
+                    if let Some(snapshot) = expected && let Err(err) = snapshot.verify(from) {
+                        eprintln!("Refusing move undo: {err}");
+                        let _ = tx.send(Msg::Failed);
+                        wake();
+                        continue;
+                    }
                     let done = match task {
                         Task::File(job) => move_file(&job.from, &job.to_dir, job.to_name.as_deref(), &stop, &tx)
-                            .map(|(to, source_left)| Msg::Moved { job, to, source_left }),
+                            .map(|(to, source_left)| Msg::Moved { job, snapshot: undo_snapshot(&to, source_left), to, source_left }),
                         Task::Folder(job) => move_folder(&job.from, &job.to_dir, job.to_name.as_deref(), &stop, &tx)
-                            .map(|(to, source_left)| Msg::FolderMoved { job, to, source_left }),
+                            .map(|(to, source_left)| Msg::FolderMoved { job, snapshot: undo_snapshot(&to, source_left), to, source_left }),
                     };
                     match done {
                         Ok(msg) => {
                             let _ = tx.send(msg);
                         }
                         Err(_) if stop.load(Ordering::Relaxed) => {}
-                        Err(_) => {
+                        Err(err) => {
+                            eprintln!("File move failed: {err}");
                             let _ = tx.send(Msg::Failed);
                         }
                     }
@@ -413,7 +435,10 @@ impl Mover {
                 let _ = tx.send(Msg::Finished);
                 wake();
             })
-            .ok();
+            .map_err(|e| {
+                eprintln!("Could not start file mover: {e}");
+                for _ in 0..job_count { let _ = failure_tx.send(Msg::Failed); }
+            }).ok();
         Self { rx, cancel, worker }
     }
 
@@ -584,6 +609,27 @@ mod tests {
         assert_eq!(fs::read(from.join("sub/changed.mp4")).unwrap(), b"edited");
         assert_eq!(fs::read(to.join("sub/changed.mp4")).unwrap(), b"old");
         assert_eq!(fs::read(to.join("unchanged.mp4")).unwrap(), b"video");
+    }
+
+    #[test]
+    fn undo_rejects_new_folder_contents_and_same_size_replacements() {
+        let dir = temp("undo-guard");
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("a.mp4");
+        fs::write(&file, b"real").unwrap();
+        let before = Snapshot::capture(&file).unwrap();
+        let tree = Snapshot::capture(&folder).unwrap();
+        fs::write(folder.join("new.mp4"), b"new").unwrap();
+        assert!(tree.verify(&folder).is_err());
+        fs::rename(&file, dir.join("elsewhere")).unwrap();
+        fs::write(&file, b"fake").unwrap();
+        let mover = Mover::start(vec![Task::File(Job {
+            id: 1, from: file.clone(), expected: Some(before), to_dir: dir.clone(), to_name: None, folder_id: 1,
+        })], || {});
+        assert!(mover.rx.iter().any(|msg| matches!(msg, Msg::Failed)));
+        assert_eq!(fs::read(file).unwrap(), b"fake");
+        assert!(!dir.join("a.mp4").exists());
     }
 
 }

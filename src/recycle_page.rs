@@ -2,6 +2,8 @@
 //! player, with restore and permanent delete for one, several or all, and
 //! how long things stay before they're emptied.
 
+mod worker;
+use worker::{Batch, Operation};
 use std::collections::HashSet;
 use std::rc::Rc;
 use crate::library_ui::thumbs::Thumbs;
@@ -36,11 +38,12 @@ enum Sort {
 
 enum Confirm {
     /// Delete these for good.
-    Purge(Vec<i64>),
+    Purge(Vec<i64>, i64),
 }
 
 #[derive(Default)]
 pub struct BinState {
+    batch: Option<Batch>,
     entries: Vec<Entry>,
     filtered: Option<(String, Sort, Rc<Vec<Entry>>)>,
     loaded_at: Option<f64>,
@@ -57,8 +60,6 @@ pub struct BinState {
 /// What the rest of the app has to know.
 #[derive(Default)]
 pub struct BinActions {
-    /// Videos came back or were deleted: the library shows them differently.
-    pub library_changed: bool,
     pub settings_changed: bool,
 }
 
@@ -100,7 +101,14 @@ impl BinState {
     }
 
     fn reload(&mut self, lib: &Library, now: f64) {
-        let entries = lib.bin_entries();
+        let entries = match lib.bin_entries() {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.loaded_at = Some(now);
+                self.say(err.to_string(), now);
+                return;
+            }
+        };
         self.loaded_at = Some(now);
         if self.entries == entries {
             return;
@@ -109,7 +117,7 @@ impl BinState {
         self.filtered = None;
         let ids: HashSet<i64> = self.entries.iter().map(|e| e.id).collect();
         self.selected.retain(|id| ids.contains(id));
-        if let Some(Confirm::Purge(pending)) = &self.confirm
+        if let Some(Confirm::Purge(pending, _)) = &self.confirm
             && pending.iter().any(|id| !ids.contains(id)) {
                 self.confirm = None;
             }
@@ -131,47 +139,21 @@ impl BinState {
             Sort::Size => v.sort_by_key(|e| std::cmp::Reverse(e.size)),
             Sort::Name => v.sort_by(|a, b| crate::playlist::natural_cmp(&a.name(), &b.name())),
         }
+        let shown: HashSet<_> = v.iter().map(|entry| entry.id).collect();
+        self.selected.retain(|id| shown.contains(id));
+        self.anchor = self.anchor.filter(|id| shown.contains(id));
         let visible = Rc::new(v.into_iter().cloned().collect());
         self.filtered = Some((self.query.clone(), self.sort, Rc::clone(&visible)));
         visible
     }
 
+    fn confirm_purge(&mut self, ids: HashSet<i64>) {
+        let size = self.entries.iter().filter(|e| ids.contains(&e.id)).map(|e| e.size).sum();
+        self.confirm = Some(Confirm::Purge(ids.into_iter().collect(), size));
+    }
+
     fn say(&mut self, text: String, now: f64) {
         self.note = Some((text, now));
-    }
-
-    fn restore(&mut self, lib: &Library, ids: &[i64], now: f64, out: &mut BinActions) {
-        let mut done = 0;
-        let mut failed = 0;
-        for &id in ids {
-            match lib.restore_from_bin(id) {
-                Ok(_) => done += 1,
-                Err(err) => {
-                    eprintln!("Couldn't restore from the recycle bin: {err}");
-                    failed += 1;
-                }
-            }
-        }
-        out.library_changed |= done > 0;
-        self.reload(lib, now);
-        let text = if failed > 0 {
-            tf("Restored {}, {} couldn't be restored", &[&done, &failed])
-        } else {
-            tf("Restored {} to where they were", &[&done])
-        };
-        self.say(text, now);
-    }
-
-    fn purge(&mut self, lib: &Library, ids: &[i64], now: f64, out: &mut BinActions) {
-        let (done, failed) = lib.purge_from_bin(ids);
-        out.library_changed = true;
-        self.reload(lib, now);
-        let text = if failed > 0 {
-            tf("Deleted {}, {} couldn't be deleted (is the disk connected?)", &[&done, &failed])
-        } else {
-            tf("Deleted {} for good", &[&done])
-        };
-        self.say(text, now);
     }
 }
 
@@ -193,11 +175,15 @@ pub fn show(
         p.text(pos2(left, panel.top() + 80.0), Align2::LEFT_CENTER, tr("The library couldn't be opened."), FontId::proportional(12.5), theme::text_2());
         return out;
     };
+    if let Some(batch) = &st.batch {
+        batch.draw(ui, p, panel);
+        return out;
+    }
     if st.loaded_at.is_none_or(|at| now - at > REFRESH_SECS) {
         st.reload(lib, now);
     }
     ui.ctx().request_repaint_after_secs(REFRESH_SECS as f32);
-    let (tools_y, foot_y) = draw_controls(ui, p, panel, nav_right, st, lib, settings, now, &mut out);
+    let (tools_y, foot_y) = draw_controls(ui, p, panel, nav_right, st, settings, now, &mut out);
     // The list.
     let list = Rect::from_min_max(pos2(left, tools_y + 24.0), pos2(right, foot_y - 22.0));
     p.rect_filled(list, 12.0, theme::panel());
@@ -233,14 +219,14 @@ pub fn show(
     let body = Rect::from_min_max(pos2(list.left(), head.bottom()), list.max);
     let input = draw_rows(ui, st, body, &visible, settings);
 
-    apply_actions(ui, p, panel, list, st, lib, now, &visible, input, &mut out);
+    apply_actions(ui, p, panel, list, st, now, &visible, input);
     out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_controls(
     ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, nav_right: f32,
-    st: &mut BinState, lib: &Library, settings: &mut Settings, now: f64, out: &mut BinActions,
+    st: &mut BinState, settings: &mut Settings, now: f64, out: &mut BinActions,
 ) -> (f32, f32) {
     let left = nav_right + 20.0;
     let right = panel.right() - 20.0;
@@ -255,13 +241,13 @@ fn draw_controls(
         p.text(pos2(nav_right + 24.0 + title_w + 10.0, head_y + 1.0), Align2::LEFT_CENTER, summary, FontId::proportional(11.5), theme::text_3());
     }
     let mut x = panel.right() - 46.0;
-    let enabled = count > 0 && st.confirm.is_none();
+    let enabled = count > 0 && st.confirm.is_none() && st.query.trim().is_empty();
     if button(ui, p, &mut x, head_y, "bin_empty", tr("Empty recycle bin"), Style::DangerOutline, enabled) {
-        st.confirm = Some(Confirm::Purge(st.entries.iter().map(|e| e.id).collect()));
+        st.confirm_purge(st.entries.iter().map(|e| e.id).collect());
     }
     if button(ui, p, &mut x, head_y, "bin_restore_all", tr("Restore all"), Style::Plain, enabled) {
         let ids: Vec<i64> = st.entries.iter().map(|e| e.id).collect();
-        st.restore(lib, &ids, now, out);
+        st.start_batch(ui.ctx(), ids, Operation::Restore, now);
     }
 
     // Search and sort.
@@ -278,7 +264,8 @@ fn draw_controls(
     p.rect_stroke(search, 8.0, Stroke::new(0.5, theme::line()), StrokeKind::Inside);
     let field = Rect::from_min_max(search.min + vec2(10.0, 4.0), search.max - vec2(8.0, 4.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
-        ui.add(
+        ui.add_enabled(
+            st.confirm.is_none(),
             egui::TextEdit::singleline(&mut st.query)
                 .hint_text(tr("Search names or folders"))
                 .frame(egui::Frame::NONE)
@@ -421,16 +408,18 @@ fn draw_rows(ui: &mut egui::Ui, st: &mut BinState, body: Rect, visible: &[Entry]
 
 #[allow(clippy::too_many_arguments)]
 fn apply_actions(
-    ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, list: Rect, st: &mut BinState, lib: &Library,
-    now: f64, visible: &[Entry], input: RowInput, out: &mut BinActions,
+    ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, list: Rect, st: &mut BinState,
+    now: f64, visible: &[Entry], input: RowInput,
 ) {
-    let RowInput { clicked, row_action } = input;
+    let RowInput { clicked, row_action } = if st.confirm.is_some() {
+        RowInput { clicked: None, row_action: None }
+    } else { input };
     let selecting = !st.selected.is_empty();
     if let Some((id, restore)) = row_action {
         if restore {
-            st.restore(lib, &[id], now, out);
+            st.start_batch(ui.ctx(), vec![id], Operation::Restore, now);
         } else {
-            st.confirm = Some(Confirm::Purge(vec![id]));
+            st.confirm_purge(HashSet::from([id]));
         }
     } else if let Some((id, mods, from_box)) = clicked {
         let ids: Vec<i64> = visible.iter().map(|e| e.id).collect();
@@ -455,7 +444,7 @@ fn apply_actions(
             st.selected.extend(visible.iter().map(|e| e.id));
         }
         if delete && !st.selected.is_empty() {
-            st.confirm = Some(Confirm::Purge(st.selected.iter().copied().collect()));
+            st.confirm_purge(st.selected.clone());
         }
     }
 
@@ -474,20 +463,19 @@ fn apply_actions(
             st.selected.clear();
         }
         if button(ui, p, &mut bx, bar.center().y, "bin_sel_delete", tr("Delete permanently"), Style::Danger, ok) {
-            st.confirm = Some(Confirm::Purge(st.selected.iter().copied().collect()));
+            st.confirm_purge(st.selected.clone());
         }
         if button(ui, p, &mut bx, bar.center().y, "bin_sel_restore", tr("Restore"), Style::Primary, ok) {
             let ids: Vec<i64> = st.selected.iter().copied().collect();
-            st.restore(lib, &ids, now, out);
+            st.start_batch(ui.ctx(), ids, Operation::Restore, now);
         }
     }
 
     draw_note(p, st, list, now, ui.ctx());
 
     // Confirmation over the whole page.
-    if let Some(Confirm::Purge(ids)) = &st.confirm {
-        let ids = ids.clone();
-        let size: i64 = st.entries.iter().filter(|e| ids.contains(&e.id)).map(|e| e.size).sum();
+    if let Some(Confirm::Purge(ids, size)) = &st.confirm {
+        let size = *size;
         let everything = ids.len() == st.entries.len() && ids.len() > 1;
         let title = if everything {
             tf("Empty the recycle bin ({} videos)?", &[&ids.len()])
@@ -497,8 +485,8 @@ fn apply_actions(
         let desc = tf("{} in all. The files are deleted from the disk, with their tags and favorites. This can't be undone.", &[&size_text(size)]);
         match confirm_dialog(ui, p, panel, &title, &desc) {
             Some(true) => {
-                st.confirm = None;
-                st.purge(lib, &ids, now, out);
+                let Some(Confirm::Purge(ids, _)) = st.confirm.take() else { return };
+                st.start_batch(ui.ctx(), ids, Operation::Purge, now);
             }
             Some(false) => st.confirm = None,
             None => {}
@@ -636,4 +624,30 @@ fn confirm_dialog(ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, title: &str
         return Some(false);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_clear_hidden_selections_and_confirm_only_visible_bytes() {
+        let mut state = BinState::default();
+        for id in 1..=3 {
+            state.entries.push(Entry {
+                id, original: format!("video{id}"), stored: String::new(), size: id * 100,
+                duration: 0.0, thumb: None, deleted_at: 0,
+            });
+            state.selected.insert(id);
+        }
+        state.anchor = Some(1);
+        state.query = "video2".into();
+        assert_eq!(state.visible().len(), 1);
+        assert_eq!(state.anchor, None);
+        assert_eq!(state.selected, HashSet::from([2]));
+        state.confirm_purge(state.selected.clone());
+        let Some(Confirm::Purge(ids, size)) = state.confirm else { panic!() };
+        assert_eq!(ids, [2]);
+        assert_eq!(size, 200);
+    }
 }
