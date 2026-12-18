@@ -404,7 +404,7 @@ impl Store {
     /// Most recently watched files that still exist, newest first.
     pub fn recent(&self, limit: usize) -> Vec<Entry> {
         let Ok(mut stmt) = self.db.prepare(
-            "SELECT path, title, position, duration FROM history ORDER BY updated_at DESC LIMIT ?1",
+            "SELECT path, title, position, duration FROM history WHERE path != '' ORDER BY updated_at DESC LIMIT ?1",
         ) else {
             return Vec::new();
         };

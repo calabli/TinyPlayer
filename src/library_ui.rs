@@ -26,7 +26,7 @@ mod nav;
 mod grid;
 mod cards;
 mod folders;
-mod thumbs;
+pub(crate) mod thumbs;
 mod popups;
 use top_bar::*;
 use grid::*;

@@ -17,7 +17,7 @@ use rusqlite::{OptionalExtension, params};
 use super::{BUSY_TIMEOUT, Library, display_path, now_secs};
 
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS trash (
-    id         INTEGER PRIMARY KEY,
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
     video_id   INTEGER,
     original   TEXT NOT NULL,
     stored     TEXT NOT NULL UNIQUE,
@@ -26,6 +26,26 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS trash (
     thumb      TEXT,
     deleted_at INTEGER NOT NULL
 )";
+
+pub(super) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let sql: String = db.query_row("SELECT sql FROM sqlite_master WHERE name='trash' AND type='table'", [], |r| r.get(0))?;
+    if !sql.to_ascii_uppercase().contains("AUTOINCREMENT") {
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        let sql: String = tx.query_row("SELECT sql FROM sqlite_master WHERE name='trash' AND type='table'", [], |r| r.get(0))?;
+        if !sql.to_ascii_uppercase().contains("AUTOINCREMENT") {
+            tx.execute_batch("ALTER TABLE trash RENAME TO trash_legacy")?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch("INSERT INTO trash SELECT * FROM trash_legacy; DROP TABLE trash_legacy")?;
+        }
+        tx.commit()?;
+    }
+    // Library can also be opened by itself, before the history store.
+    db.execute_batch("CREATE TABLE IF NOT EXISTS bookmarks (
+        id INTEGER PRIMARY KEY, key TEXT NOT NULL, path TEXT NOT NULL, time REAL NOT NULL,
+        label TEXT NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+}
 
 /// `videos.missing` for a video whose file is in the recycle bin. Every
 /// query that shows videos already skips rows that aren't 0.
@@ -72,6 +92,7 @@ impl Library {
     /// Moves `path` into the recycle bin. `duration` is used when the file
     /// isn't in the library, which would otherwise know it.
     pub fn move_to_bin(&self, path: &Path, duration: f64) -> io::Result<Entry> {
+        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
         let meta = std::fs::metadata(path)?;
         if !meta.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -93,11 +114,18 @@ impl Library {
                 first_err.get_or_insert(err);
                 continue;
             }
-            return match self.record_in_bin(&original, &stored, meta.len() as i64, duration) {
+            let result = self.record_in_bin(&original, &stored, meta.len() as i64, duration, &format!("{}|{}", canon.display(), meta.len()))
+                .and_then(|entry| tx.commit().map(|_| entry));
+            return match result {
                 Ok(entry) => Ok(entry),
                 Err(err) => {
                     // Without a record nobody could find it again.
-                    let _ = std::fs::rename(&stored, &canon);
+                    // A file created at the old path during the operation must survive.
+                    let parent = canon.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                    let back = crate::file_move::rename_into(&stored, parent, OsStr::new(&name))?;
+                    if back != canon {
+                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("Restored to {}", back.display())));
+                    }
                     Err(to_io(err))
                 }
             };
@@ -105,9 +133,9 @@ impl Library {
         Err(first_err.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
     }
 
-    fn record_in_bin(&self, original: &str, stored: &Path, size: i64, duration: f64) -> rusqlite::Result<Entry> {
+    fn record_in_bin(&self, original: &str, stored: &Path, size: i64, duration: f64, source: &str) -> rusqlite::Result<Entry> {
         let stored = display_path(stored);
-        let tx = self.write_transaction(BUSY_TIMEOUT)?;
+        let tx = &self.db;
         let video: Option<(i64, f64, Option<String>)> = tx.query_row(
             "SELECT id, duration, thumb FROM videos WHERE path = ?1 AND missing = 0",
             [original],
@@ -124,10 +152,13 @@ impl Library {
             params![video_id, original, stored, size, duration, thumb, deleted_at],
         )?;
         let id = tx.last_insert_rowid();
+        let bin_key = format!("bin:{stored}");
         if let Some(video) = video_id {
-            tx.execute("UPDATE videos SET path = ?2, missing = ?3 WHERE id = ?1", params![video, stored, IN_BIN])?;
+            tx.execute("UPDATE videos SET path = ?2, missing = ?3, key = ?4 WHERE id = ?1", params![video, stored, IN_BIN, bin_key])?;
         }
-        tx.commit()?;
+        // Isolate the history even when a replacement has exactly the same size.
+        let title = Path::new(original).file_stem().unwrap_or_default().to_string_lossy();
+        Self::transfer_history(tx, source, &bin_key, "", &title)?;
         Ok(Entry { id, original: original.to_owned(), stored, size, duration, thumb, deleted_at })
     }
 
@@ -166,36 +197,54 @@ impl Library {
     /// file that took its name meanwhile keeps it; this one becomes
     /// "name (2)". Returns where it went.
     pub fn restore_from_bin(&self, id: i64) -> io::Result<PathBuf> {
+        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
         let (entry, video_id) = self.bin_entry(id).ok_or(io::ErrorKind::NotFound)?;
         let original = Path::new(&entry.original);
         let dir = original.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let name = original.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(dir)?;
-        let restored = crate::file_move::rename_into(Path::new(&entry.stored), dir, name)?;
-        // The file is back either way; a failed write here only means a
-        // later scan finds it as a new video.
-        if let Err(err) = self.record_restore(id, video_id, &restored) {
-            eprintln!("Couldn't record a restored video: {err}");
-            let _ = self.db.execute("DELETE FROM trash WHERE id = ?1", [id]);
+        let stored = Path::new(&entry.stored);
+        let restored = crate::file_move::rename_into(stored, dir, name)?;
+        let result = self.record_restore(&entry, video_id, &restored).and_then(|()| tx.commit());
+        if let Err(err) = result {
+            crate::file_move::rename_exclusive(&restored, stored)?;
+            return Err(to_io(err));
         }
         Ok(restored)
     }
 
-    fn record_restore(&self, id: i64, video_id: Option<i64>, restored: &Path) -> rusqlite::Result<()> {
+    fn record_restore(&self, entry: &Entry, video_id: Option<i64>, restored: &Path) -> rusqlite::Result<()> {
         let path = display_path(restored);
-        let tx = self.write_transaction(BUSY_TIMEOUT)?;
+        let tx = &self.db;
+        let title = restored.file_stem().map_or_else(|| path.clone(), |s| s.to_string_lossy().into_owned());
+        let key = crate::history::file_key(&path).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if let Some(video) = video_id {
-            // A row left by a file that was once at this path.
-            tx.execute("DELETE FROM videos WHERE path = ?1 AND id != ?2 AND missing != 0", params![path, video])?;
-            let title = restored.file_stem().map_or_else(|| path.clone(), |s| s.to_string_lossy().into_owned());
-            let key = crate::history::file_key(&path).unwrap_or_else(|| path.clone());
-            tx.execute(
-                "UPDATE videos SET path = ?2, title = ?3, key = ?4, missing = 0 WHERE id = ?1 AND missing = ?5",
-                params![video, path, title, key, IN_BIN],
-            )?;
+            let source = tx.query_row(
+                "SELECT key FROM videos WHERE id = ?1 AND path = ?2 AND missing = ?3",
+                params![video, entry.stored, IN_BIN], |r| r.get::<_, String>(0),
+            ).optional()?;
+            if let Some(old) = source {
+                if let Some(stale) = tx.query_row(
+                    "SELECT id FROM videos WHERE path = ?1 AND id != ?2 AND missing = 1",
+                    params![path, video], |r| r.get::<_, i64>(0),
+                ).optional()? {
+                    tx.execute("DELETE FROM video_tags WHERE video_id = ?1", [stale])?;
+                    tx.execute("DELETE FROM collection_items WHERE video_id = ?1", [stale])?;
+                    tx.execute("DELETE FROM videos WHERE id = ?1", [stale])?;
+                }
+                tx.execute(
+                    "UPDATE videos SET path = ?2, title = ?3, key = ?4, missing = 0 WHERE id = ?1 AND path = ?5 AND missing = ?6",
+                    params![video, path, title, key, entry.stored, IN_BIN],
+                )?;
+                // Entries created before the bin had its own history keys.
+                if old != key && !old.starts_with("bin:") {
+                    Self::transfer_history(tx, &old, &key, &path, &title)?;
+                }
+            }
         }
-        tx.execute("DELETE FROM trash WHERE id = ?1", [id])?;
-        tx.commit()
+        Self::transfer_history(tx, &format!("bin:{}", entry.stored), &key, &path, &title)?;
+        tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
+        Ok(())
     }
 
     /// Deletes these videos for good, with their library rows. Returns how
@@ -205,6 +254,10 @@ impl Library {
         let mut deleted = 0;
         let mut failed = 0;
         for &id in ids {
+            let Ok(tx) = self.write_transaction(BUSY_TIMEOUT) else {
+                failed += 1;
+                continue;
+            };
             let Some((entry, video_id)) = self.bin_entry(id) else { continue };
             let stored = Path::new(&entry.stored);
             match std::fs::remove_file(stored) {
@@ -217,29 +270,36 @@ impl Library {
                     continue;
                 }
             }
-            deleted += 1;
-            if let Err(err) = self.forget_purged(id, video_id, entry.thumb.as_deref()) {
+            if let Err(err) = self.forget_purged(&entry, video_id).and_then(|()| tx.commit()) {
                 eprintln!("Couldn't forget a deleted video: {err}");
+                failed += 1;
+                continue;
             }
+            deleted += 1;
+            if let Some(thumb) = entry.thumb.as_deref()
+                && self.thumb_unused(thumb) {
+                    let _ = std::fs::remove_file(thumb);
+                }
         }
         (deleted, failed)
     }
 
-    fn forget_purged(&self, id: i64, video_id: Option<i64>, thumb: Option<&str>) -> rusqlite::Result<()> {
-        let tx = self.write_transaction(BUSY_TIMEOUT)?;
-        tx.execute("DELETE FROM trash WHERE id = ?1", [id])?;
+    fn forget_purged(&self, entry: &Entry, video_id: Option<i64>) -> rusqlite::Result<()> {
+        let tx = &self.db;
+        tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
         if let Some(video) = video_id {
-            let removed = tx.execute("DELETE FROM videos WHERE id = ?1 AND missing = ?2", params![video, IN_BIN])?;
+            let removed = tx.execute("DELETE FROM videos WHERE id = ?1 AND missing = ?2 AND path = ?3",
+                params![video, IN_BIN, entry.stored])?;
             if removed > 0 {
                 tx.execute("DELETE FROM video_tags WHERE video_id = ?1", [video])?;
                 tx.execute("DELETE FROM collection_items WHERE video_id = ?1", [video])?;
             }
         }
-        tx.commit()?;
-        if let Some(thumb) = thumb
-            && self.thumb_unused(thumb) {
-                let _ = std::fs::remove_file(thumb);
-            }
+        let key = format!("bin:{}", entry.stored);
+        for table in ["history", "bookmarks"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE key = ?1"), [&key])?;
+        }
+        tx.execute("DELETE FROM settings WHERE k = ?1", [format!("vr:{key}")])?;
         Ok(())
     }
 
@@ -446,4 +506,86 @@ mod tests {
     fn scans_never_walk_into_a_bin_folder() {
         assert!(BIN_ON_DISK.starts_with('.'));
     }
+    #[test]
+    fn legacy_ids_are_preserved_and_never_reused_across_windows() {
+        let (lib, dir) = setup("legacy-ids");
+        lib.db.execute_batch("DROP TABLE trash").unwrap();
+        lib.db.execute_batch(&SCHEMA.replace(" AUTOINCREMENT", "")).unwrap();
+        let a = dir.join("media/a.mp4");
+        let b = dir.join("media/b.mp4");
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, b"second").unwrap();
+        let old = lib.move_to_bin(&a, 0.0).unwrap();
+        let other = Library::open(&dir.join("t.db")).unwrap();
+        assert_eq!(other.bin_entries(), std::slice::from_ref(&old));
+        other.restore_from_bin(old.id).unwrap();
+        let new = other.move_to_bin(&b, 0.0).unwrap();
+        assert_ne!(old.id, new.id);
+        assert_eq!(lib.purge_from_bin(&[old.id]), (0, 0));
+        assert_eq!(std::fs::read(new.stored).unwrap(), b"second");
+    }
+
+    #[test]
+    fn clearing_the_library_cannot_reassign_a_binned_row() {
+        let (lib, dir) = setup("clear-identity");
+        let media = dir.join("media");
+        let add = |name: &str| {
+            let id = lib.add_folder(media.to_str().unwrap()).unwrap();
+            let file = media.join(name);
+            std::fs::write(&file, b"video").unwrap();
+            lib.upsert_file(id, &file, 5, 1).unwrap();
+            lib.add_tag(lib.videos()[0].id, name);
+            lib.move_to_bin(&file, 0.0).unwrap()
+        };
+        let old = add("a.mp4");
+        assert!(lib.clear());
+        let new = add("b.mp4");
+        lib.restore_from_bin(old.id).unwrap();
+        assert!(lib.videos().is_empty());
+        lib.restore_from_bin(new.id).unwrap();
+        assert_eq!(lib.videos()[0].tags, ["b.mp4"]);
+    }
+
+    #[test]
+    fn a_conflicting_restore_preserves_the_original_history_only() {
+        let (lib, dir) = setup("collision-history");
+        let store = crate::history::Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.join("media/a.mp4");
+        std::fs::write(&path, b"old").unwrap();
+        let path_str = path.to_str().unwrap();
+        let old = crate::history::file_key(path_str).unwrap();
+        store.save_position(&old, path_str, "a", 60.0, 600.0);
+        store.add_bookmark(&old, path_str, 30.0, "point");
+        store.record_play(&old, path_str, 100);
+        store.set_value(&format!("vr:{old}"), "180");
+        let entry = lib.move_to_bin(&path, 0.0).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        let restored = lib.restore_from_bin(entry.id).unwrap();
+        let new = crate::history::file_key(restored.to_str().unwrap()).unwrap();
+        assert!(store.position(&old).is_none());
+        assert_eq!(store.position(&new).unwrap().position, 60.0);
+        assert_eq!(store.bookmarks(&new).len(), 1);
+        assert_eq!(store.play_count(&new), 1);
+        assert_eq!(store.get_value(&format!("vr:{new}")).as_deref(), Some("180"));
+    }
+
+    #[test]
+    fn failed_writes_leave_the_file_in_its_previous_location() {
+        let (lib, dir) = setup("rollback");
+        let path = dir.join("media/a.mp4");
+        std::fs::write(&path, b"original").unwrap();
+        lib.db.execute_batch("CREATE TRIGGER fail_bin BEFORE INSERT ON trash BEGIN SELECT RAISE(ABORT, 'failed'); END").unwrap();
+        assert!(lib.move_to_bin(&path, 0.0).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        lib.db.execute_batch("DROP TRIGGER fail_bin").unwrap();
+        let entry = lib.move_to_bin(&path, 0.0).unwrap();
+        lib.db.execute_batch("CREATE TRIGGER fail_restore BEFORE DELETE ON trash BEGIN SELECT RAISE(ABORT, 'failed'); END").unwrap();
+        assert!(lib.restore_from_bin(entry.id).is_err());
+        assert_eq!(std::fs::read(&entry.stored).unwrap(), b"original");
+        assert!(!path.exists());
+        assert_eq!(lib.bin_count(), 1);
+        lib.db.execute_batch("DROP TRIGGER fail_restore").unwrap();
+        assert_eq!(lib.restore_from_bin(entry.id).unwrap(), path);
+    }
+
 }

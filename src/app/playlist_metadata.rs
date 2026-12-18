@@ -96,6 +96,10 @@ pub(super) struct PlaylistMetadata {
     hover_asked: HashSet<String>,
     reader: Option<SizeReader>,
     scan: Option<Scan>,
+    generation: Option<u64>,
+    occurrences: HashMap<String, usize>,
+    sums: Totals,
+    scheduled: bool,
 }
 
 impl PlaylistMetadata {
@@ -105,7 +109,7 @@ impl PlaylistMetadata {
 
     pub(super) fn set_playing_duration(&mut self, path: &str, secs: f64) {
         if secs.is_finite() && secs > 0.0 && self.duration(path) != Some(secs) {
-            self.durations.insert(path.to_owned(), Some(secs));
+            self.accept(path.to_owned(), Measured::Seconds(Some(secs)));
         }
     }
 
@@ -149,12 +153,13 @@ impl PlaylistMetadata {
     pub(super) fn cancel_sort(&mut self) {
         if self.sorting() {
             self.scan = None;
+            self.scheduled = false;
         }
     }
 
     /// Measures the rows in view first, then the rest of the list for its totals.
     pub(super) fn request_visible(&mut self, ctx: &egui::Context, visible: &[Item], all: &[Item]) {
-        if self.scan.is_some() {
+        if self.scan.is_some() || self.scheduled {
             return;
         }
         let paths = visible.iter().filter(|i| !self.durations.contains_key(&i.path))
@@ -168,27 +173,58 @@ impl PlaylistMetadata {
             .map(|i| i.path.clone()).collect::<Vec<_>>();
         if !paths.is_empty() {
             self.scan = start_scan(ctx, paths, Measure::BOTH, None);
+            self.scheduled = self.scan.is_some();
+        } else {
+            self.scheduled = true;
         }
     }
 
-    /// Sums what's known of `items`.
-    pub(super) fn totals(&self, items: &[Item]) -> Totals {
-        let mut t = Totals { measuring: self.scan.is_some(), ..Totals::default() };
-        for item in items {
-            let seconds = self.duration(&item.path);
-            let bytes = self.sizes.get(&item.path).copied().flatten();
-            t.seconds += seconds.unwrap_or(0.0);
-            t.bytes += bytes.unwrap_or(0);
-            if seconds.is_none() || bytes.is_none() {
-                t.unknown += 1;
+    /// Rebuild once per queue edit, then update only the path that changed.
+    pub(super) fn totals(&mut self, playlist: &Playlist) -> Totals {
+        if self.generation != Some(playlist.generation()) {
+            self.generation = Some(playlist.generation());
+            self.scheduled = false;
+            self.sums = Totals::default();
+            self.occurrences.clear();
+            for item in &playlist.items {
+                *self.occurrences.entry(item.path.clone()).or_default() += 1;
+                let (secs, bytes, unknown) = self.contribution(&item.path);
+                self.sums.seconds += secs;
+                self.sums.bytes += bytes;
+                self.sums.unknown += unknown;
             }
         }
-        t
+        Totals { measuring: self.scan.is_some(), ..self.sums }
+    }
+
+    fn contribution(&self, path: &str) -> (f64, u64, usize) {
+        let seconds = self.duration(path);
+        let bytes = self.sizes.get(path).copied().flatten();
+        (seconds.unwrap_or_default(), bytes.unwrap_or_default(), usize::from(seconds.is_none() || bytes.is_none()))
+    }
+
+    fn accept(&mut self, path: String, value: Measured) {
+        let old = self.contribution(&path);
+        match value {
+            Measured::Bytes(size) => { self.sizes.insert(path.clone(), size); }
+            Measured::Seconds(seconds) => {
+                if seconds.is_some() || !self.durations.contains_key(&path) {
+                    self.durations.insert(path.clone(), seconds);
+                }
+            }
+        }
+        if let Some(&n) = self.occurrences.get(&path) {
+            let new = self.contribution(&path);
+            self.sums.seconds += (new.0 - old.0) * n as f64;
+            self.sums.bytes = self.sums.bytes - old.1 * n as u64 + new.1 * n as u64;
+            self.sums.unknown = self.sums.unknown - old.2 * n + new.2 * n;
+        }
     }
 
     /// Returns true if the list was sorted immediately using known values.
     pub(super) fn sort(&mut self, ctx: &egui::Context, playlist: &mut Playlist, sort: Sort) -> bool {
         self.scan = None;
+        self.scheduled = false;
         let paths = playlist.items.iter().filter(|i| match sort.by {
             SortBy::Name => false,
             SortBy::Size => !self.sizes.contains_key(&i.path),
@@ -206,21 +242,18 @@ impl PlaylistMetadata {
     /// Returns true when a background sort has been applied.
     pub(super) fn poll(&mut self, ctx: &egui::Context, playlist: &mut Playlist) -> bool {
         self.take_sizes();
-        let Some(scan) = &self.scan else { return false };
+        let Some(scan) = self.scan.take() else { return false };
         if scan.sort.is_some_and(|(_, generation)| generation != playlist.generation()) {
             self.scan = None;
             return false;
         }
         for _ in 0..512 {
             match scan.rx.try_recv() {
-                Ok((path, Measured::Bytes(size))) => { self.sizes.insert(path, size); }
-                Ok((path, Measured::Seconds(secs))) => {
-                    // The foreground player may have reported it while the probe ran.
-                    if secs.is_some() || !self.durations.contains_key(&path) {
-                        self.durations.insert(path, secs);
-                    }
+                Ok((path, value)) => self.accept(path, value),
+                Err(TryRecvError::Empty) => {
+                    self.scan = Some(scan);
+                    return false;
                 }
-                Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => {
                     let sort = scan.sort.map(|(sort, _)| sort);
                     self.scan = None;
@@ -232,6 +265,7 @@ impl PlaylistMetadata {
                 }
             }
         }
+        self.scan = Some(scan);
         ctx.request_repaint();
         false
     }
@@ -342,13 +376,13 @@ mod tests {
         let paths: Vec<String> = ["a.mp4", "b.mp4", "c.mp4"].map(str::to_owned).to_vec();
         let mut playlist = Playlist::new(LoopMode::Off, false);
         playlist.set_files(&paths, false);
-        let metadata = PlaylistMetadata {
+        let mut metadata = PlaylistMetadata {
             durations: HashMap::from([(paths[0].clone(), Some(30.0)), (paths[1].clone(), Some(90.5)), (paths[2].clone(), None)]),
             sizes: HashMap::from([(paths[0].clone(), Some(500)), (paths[1].clone(), Some(100))]),
             ..PlaylistMetadata::default()
         };
-        assert_eq!(metadata.totals(&playlist.items), Totals { seconds: 120.5, bytes: 600, unknown: 1, measuring: false });
-        assert_eq!(PlaylistMetadata::default().totals(&playlist.items).unknown, 3);
+        assert_eq!(metadata.totals(&playlist), Totals { seconds: 120.5, bytes: 600, unknown: 1, measuring: false });
+        assert_eq!(PlaylistMetadata::default().totals(&playlist).unknown, 3);
     }
 
     #[test]
@@ -395,4 +429,23 @@ mod tests {
         assert!(metadata.sizes.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn totals_follow_measurements_and_edits_without_rescanning_completed_lists() {
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&["a".into(), "b".into()], false);
+        let mut m = PlaylistMetadata::default();
+        assert_eq!(m.totals(&p).unknown, 2);
+        m.accept("a".into(), Measured::Bytes(Some(42)));
+        m.accept("a".into(), Measured::Seconds(Some(12.0)));
+        m.accept("b".into(), Measured::Bytes(None));
+        m.accept("b".into(), Measured::Seconds(None));
+        m.request_visible(&egui::Context::default(), &p.items, &p.items);
+        m.set_playing_duration("a", 14.0);
+        assert_eq!(m.totals(&p), Totals { bytes: 42, seconds: 14.0, unknown: 1, measuring: false });
+        assert!(m.scheduled);
+        p.remove(0);
+        assert_eq!(m.totals(&p).bytes, 0);
+        assert!(!m.scheduled);
+    }
+
 }

@@ -4,6 +4,13 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.61
+
+- Fixed a risk of deleting the wrong video when using the recycle bin in multiple windows. Failed moves and restores now try to put the file back safely
+- Restoring a video under a numbered filename keeps its progress, bookmarks and play count. Restoring after a library reset also avoids mixing up videos
+- Fixed a crash when adding videos after opening an empty folder in shuffle mode. Repeat One resumes the original video after Play Next or Play Later
+- Playlist totals update incrementally. The recycle bin loads thumbnails in the background and limits the number it keeps in memory
+
 ## 0.1.60
 
 - The playlist no longer holds the same file twice: dropping in a video that's already there moves it to its new place

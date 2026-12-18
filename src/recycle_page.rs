@@ -2,9 +2,11 @@
 //! player, with restore and permanent delete for one, several or all, and
 //! how long things stay before they're emptied.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::rc::Rc;
+use crate::library_ui::thumbs::Thumbs;
 
-use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, TextureHandle, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use crate::history::Settings;
 use crate::i18n::{tf, tr};
@@ -21,8 +23,6 @@ const ORANGE: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x0A);
 const ROW_H: f32 = 52.0;
 const HEAD_H: f32 = 28.0;
 const THUMB: egui::Vec2 = vec2(64.0, 36.0);
-/// Thumbnails decoded per frame, so a long list doesn't stall one.
-const THUMBS_PER_FRAME: usize = 3;
 /// Choices for how long a video stays; 0 is never emptied by itself.
 const KEEP_DAYS: [u32; 3] = [7, 30, 0];
 
@@ -42,6 +42,7 @@ enum Confirm {
 #[derive(Default)]
 pub struct BinState {
     entries: Vec<Entry>,
+    filtered: Option<(String, Sort, Rc<Vec<Entry>>)>,
     loaded_at: Option<f64>,
     query: String,
     sort: Sort,
@@ -49,8 +50,7 @@ pub struct BinState {
     /// For Shift+click ranges.
     anchor: Option<i64>,
     confirm: Option<Confirm>,
-    /// Decoded thumbnails; None for one that couldn't be read.
-    thumbs: HashMap<i64, Option<TextureHandle>>,
+    thumbs: Thumbs,
     note: Option<(String, f64)>,
 }
 
@@ -92,13 +92,6 @@ fn duration_text(secs: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
 }
 
-fn decode_thumb(path: &str) -> Option<egui::ColorImage> {
-    let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
-}
-
 impl BinState {
     /// Closes the confirm dialog, if one is open. For Esc, which would
     /// otherwise close the whole settings window under it.
@@ -107,15 +100,28 @@ impl BinState {
     }
 
     fn reload(&mut self, lib: &Library, now: f64) {
-        self.entries = lib.bin_entries();
+        let entries = lib.bin_entries();
+        self.loaded_at = Some(now);
+        if self.entries == entries {
+            return;
+        }
+        self.entries = entries;
+        self.filtered = None;
         let ids: HashSet<i64> = self.entries.iter().map(|e| e.id).collect();
         self.selected.retain(|id| ids.contains(id));
-        self.thumbs.retain(|id, _| ids.contains(id));
-        self.loaded_at = Some(now);
+        if let Some(Confirm::Purge(pending)) = &self.confirm
+            && pending.iter().any(|id| !ids.contains(id)) {
+                self.confirm = None;
+            }
+        self.thumbs.retain(&ids);
     }
 
     /// The entries the search lets through, in the chosen order.
-    fn visible(&self) -> Vec<&Entry> {
+    fn visible(&mut self) -> Rc<Vec<Entry>> {
+        if let Some((query, sort, visible)) = &self.filtered
+            && *query == self.query && *sort == self.sort {
+                return Rc::clone(visible);
+            }
         let q = self.query.trim().to_lowercase();
         let mut v: Vec<&Entry> = self.entries.iter()
             .filter(|e| q.is_empty() || e.original.to_lowercase().contains(&q))
@@ -125,7 +131,9 @@ impl BinState {
             Sort::Size => v.sort_by_key(|e| std::cmp::Reverse(e.size)),
             Sort::Name => v.sort_by(|a, b| crate::playlist::natural_cmp(&a.name(), &b.name())),
         }
-        v
+        let visible = Rc::new(v.into_iter().cloned().collect());
+        self.filtered = Some((self.query.clone(), self.sort, Rc::clone(&visible)));
+        visible
     }
 
     fn say(&mut self, text: String, now: f64) {
@@ -189,6 +197,53 @@ pub fn show(
         st.reload(lib, now);
     }
     ui.ctx().request_repaint_after_secs(REFRESH_SECS as f32);
+    let (tools_y, foot_y) = draw_controls(ui, p, panel, nav_right, st, lib, settings, now, &mut out);
+    // The list.
+    let list = Rect::from_min_max(pos2(left, tools_y + 24.0), pos2(right, foot_y - 22.0));
+    p.rect_filled(list, 12.0, theme::panel());
+    if st.entries.is_empty() {
+        p.text(list.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, tr("The recycle bin is empty"), FontId::proportional(13.5), theme::text_2());
+        p.text(list.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, tr("Videos deleted in the player wait here first"), FontId::proportional(12.0), theme::text_3());
+        draw_note(p, st, list, now, ui.ctx());
+        return out;
+    }
+
+    let visible = st.visible();
+    let cols = Columns::new(list);
+    // Header row with select-all.
+    let head = Rect::from_min_size(list.min, vec2(list.width(), HEAD_H));
+    let vis_sel = visible.iter().filter(|e| st.selected.contains(&e.id)).count();
+    let all_state = if vis_sel == 0 { Check::Off } else if vis_sel == visible.len() { Check::On } else { Check::Mixed };
+    if checkbox(ui, p, cols.check(head), "bin_all", all_state) {
+        if all_state == Check::On {
+            for e in visible.iter() {
+                st.selected.remove(&e.id);
+            }
+        } else {
+            st.selected.extend(visible.iter().map(|e| e.id));
+        }
+    }
+    let hf = FontId::proportional(11.0);
+    p.text(pos2(cols.name_left, head.center().y), Align2::LEFT_CENTER, tr("Video · original folder"), hf.clone(), theme::text_3());
+    p.text(pos2(cols.size_right, head.center().y), Align2::RIGHT_CENTER, tr("Size"), hf.clone(), theme::text_3());
+    p.text(pos2(cols.when_right, head.center().y), Align2::RIGHT_CENTER, tr("Deleted"), hf.clone(), theme::text_3());
+    p.text(pos2(cols.left_right, head.center().y), Align2::RIGHT_CENTER, tr("Time left"), hf, theme::text_3());
+    p.line_segment([pos2(list.left(), head.bottom()), pos2(list.right(), head.bottom())], Stroke::new(0.5, theme::line()));
+
+    let body = Rect::from_min_max(pos2(list.left(), head.bottom()), list.max);
+    let input = draw_rows(ui, st, body, &visible, settings);
+
+    apply_actions(ui, p, panel, list, st, lib, now, &visible, input, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_controls(
+    ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, nav_right: f32,
+    st: &mut BinState, lib: &Library, settings: &mut Settings, now: f64, out: &mut BinActions,
+) -> (f32, f32) {
+    let left = nav_right + 20.0;
+    let right = panel.right() - 20.0;
     let total: i64 = st.entries.iter().map(|e| e.size).sum();
     let count = st.entries.len();
 
@@ -206,7 +261,7 @@ pub fn show(
     }
     if button(ui, p, &mut x, head_y, "bin_restore_all", tr("Restore all"), Style::Plain, enabled) {
         let ids: Vec<i64> = st.entries.iter().map(|e| e.id).collect();
-        st.restore(lib, &ids, now, &mut out);
+        st.restore(lib, &ids, now, out);
     }
 
     // Search and sort.
@@ -247,43 +302,55 @@ pub fn show(
     }
     p.text(pos2(right, foot_y), Align2::RIGHT_CENTER, tr("Space comes back once a video is emptied"), FontId::proportional(11.0), theme::text_3());
 
-    // The list.
-    let list = Rect::from_min_max(pos2(left, tools_y + 24.0), pos2(right, foot_y - 22.0));
-    p.rect_filled(list, 12.0, theme::panel());
-    if count == 0 {
-        p.text(list.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, tr("The recycle bin is empty"), FontId::proportional(13.5), theme::text_2());
-        p.text(list.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, tr("Videos deleted in the player wait here first"), FontId::proportional(12.0), theme::text_3());
-        draw_note(p, st, list, now, ui.ctx());
-        return out;
+    (tools_y, foot_y)
+}
+
+struct RowInput {
+    clicked: Option<(i64, egui::Modifiers, bool)>,
+    row_action: Option<(i64, bool)>,
+}
+
+fn draw_entry(ui: &egui::Ui, p: &egui::Painter, thumbs: &mut Thumbs, e: &Entry, r: Rect, rc: &Columns) {
+    // Thumbnail, with the length on it.
+    let t = Rect::from_min_size(pos2(rc.name_left, r.center().y - THUMB.y / 2.0), THUMB);
+    if let Some(path) = &e.thumb {
+        thumbs.request(ui.ctx(), e.id, path);
+    }
+    if let Some(texture) = thumbs.use_thumb(e.id) {
+        p.image(texture, t, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    } else {
+        p.rect_filled(t, 5.0, theme::surface());
+    }
+    if e.duration > 0.0 {
+        let d = duration_text(e.duration);
+        let g = p.layout_no_wrap(d, FontId::monospace(9.0), Color32::WHITE);
+        let b = Rect::from_min_size(pos2(t.right() - g.size().x - 6.0, t.bottom() - g.size().y - 3.0), g.size() + vec2(4.0, 1.0));
+        p.rect_filled(b, 3.0, Color32::from_black_alpha(160));
+        p.galley(b.min + vec2(2.0, 0.5), g, Color32::WHITE);
     }
 
-    let visible: Vec<Entry> = st.visible().into_iter().cloned().collect();
-    let cols = Columns::new(list);
-    // Header row with select-all.
-    let head = Rect::from_min_size(list.min, vec2(list.width(), HEAD_H));
-    let vis_sel = visible.iter().filter(|e| st.selected.contains(&e.id)).count();
-    let all_state = if vis_sel == 0 { Check::Off } else if vis_sel == visible.len() { Check::On } else { Check::Mixed };
-    if checkbox(ui, p, cols.check(head), "bin_all", all_state) {
-        if all_state == Check::On {
-            for e in &visible {
-                st.selected.remove(&e.id);
-            }
-        } else {
-            st.selected.extend(visible.iter().map(|e| e.id));
-        }
-    }
-    let hf = FontId::proportional(11.0);
-    p.text(pos2(cols.name_left, head.center().y), Align2::LEFT_CENTER, tr("Video · original folder"), hf.clone(), theme::text_3());
-    p.text(pos2(cols.size_right, head.center().y), Align2::RIGHT_CENTER, tr("Size"), hf.clone(), theme::text_3());
-    p.text(pos2(cols.when_right, head.center().y), Align2::RIGHT_CENTER, tr("Deleted"), hf.clone(), theme::text_3());
-    p.text(pos2(cols.left_right, head.center().y), Align2::RIGHT_CENTER, tr("Time left"), hf, theme::text_3());
-    p.line_segment([pos2(list.left(), head.bottom()), pos2(list.right(), head.bottom())], Stroke::new(0.5, theme::line()));
+    // Name and where it came from.
+    let text_left = t.right() + 10.0;
+    let text_w = (rc.size_right - 74.0 - text_left).max(40.0);
+    let name = crate::library_ui::elide(p, &e.name(), FontId::proportional(12.5), text_w);
+    p.text(pos2(text_left, r.center().y - 8.0), Align2::LEFT_CENTER, name, FontId::proportional(12.5), theme::text());
+    let (folder, color) = if e.folder_exists() {
+        (e.folder(), theme::text_3())
+    } else {
+        (tf("{} · folder is gone, restoring makes it again", &[&e.folder()]), ORANGE)
+    };
+    let folder = crate::library_ui::elide(p, &folder, FontId::proportional(10.5), text_w);
+    p.text(pos2(text_left, r.center().y + 9.0), Align2::LEFT_CENTER, folder, FontId::proportional(10.5), color);
 
+}
+
+fn draw_rows(ui: &mut egui::Ui, st: &mut BinState, body: Rect, visible: &[Entry], settings: &Settings) -> RowInput {
     let selecting = !st.selected.is_empty();
-    let body = Rect::from_min_max(pos2(list.left(), head.bottom()), list.max);
     let mut clicked: Option<(i64, egui::Modifiers, bool)> = None;
     let mut row_action: Option<(i64, bool)> = None;
-    let mut decoded = 0;
+    st.thumbs.receive(ui.ctx(), |id, path| {
+        st.entries.iter().any(|e| e.id == id && e.thumb.as_deref() == Some(path))
+    });
     let now_secs = crate::history::now_secs();
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         egui::ScrollArea::vertical()
@@ -294,7 +361,9 @@ pub fn show(
                 let (canvas, _) = ui.allocate_exact_size(vec2(body.width(), ROW_H * visible.len() as f32 + extra), Sense::hover());
                 let clip = ui.clip_rect();
                 let p = &ui.painter().clone();
-                for (i, e) in visible.iter().enumerate() {
+                let start = ((clip.top() - canvas.top()) / ROW_H).floor().max(0.0) as usize;
+                let end = ((clip.bottom() - canvas.top()) / ROW_H).ceil().max(0.0) as usize;
+                for (i, e) in visible.iter().enumerate().take(end).skip(start) {
                     let r = Rect::from_min_size(pos2(canvas.left(), canvas.top() + i as f32 * ROW_H), vec2(canvas.width(), ROW_H));
                     if !clip.intersects(r) {
                         continue;
@@ -312,43 +381,7 @@ pub fn show(
                     let rc = Columns::new(r);
                     let check_clicked = checkbox(ui, p, rc.check(r), &format!("bin_check_{}", e.id), if on { Check::On } else { Check::Off });
 
-                    // Thumbnail, with the length on it.
-                    let t = Rect::from_min_size(pos2(rc.name_left, r.center().y - THUMB.y / 2.0), THUMB);
-                    if !st.thumbs.contains_key(&e.id) && decoded < THUMBS_PER_FRAME {
-                        decoded += 1;
-                        let tex = e.thumb.as_deref().and_then(decode_thumb)
-                            .map(|img| ui.ctx().load_texture(format!("bin-thumb-{}", e.id), img, egui::TextureOptions::LINEAR));
-                        st.thumbs.insert(e.id, tex);
-                    }
-                    match st.thumbs.get(&e.id) {
-                        Some(Some(tex)) => {
-                            p.image(tex.id(), t, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                        }
-                        _ => {
-                            p.rect_filled(t, 5.0, theme::surface());
-                        }
-                    }
-                    if e.duration > 0.0 {
-                        let d = duration_text(e.duration);
-                        let g = p.layout_no_wrap(d, FontId::monospace(9.0), Color32::WHITE);
-                        let b = Rect::from_min_size(pos2(t.right() - g.size().x - 6.0, t.bottom() - g.size().y - 3.0), g.size() + vec2(4.0, 1.0));
-                        p.rect_filled(b, 3.0, Color32::from_black_alpha(160));
-                        p.galley(b.min + vec2(2.0, 0.5), g, Color32::WHITE);
-                    }
-
-                    // Name and where it came from.
-                    let text_left = t.right() + 10.0;
-                    let text_w = (rc.size_right - 74.0 - text_left).max(40.0);
-                    let name = crate::library_ui::elide(p, &e.name(), FontId::proportional(12.5), text_w);
-                    p.text(pos2(text_left, r.center().y - 8.0), Align2::LEFT_CENTER, name, FontId::proportional(12.5), theme::text());
-                    let (folder, color) = if e.folder_exists() {
-                        (e.folder(), theme::text_3())
-                    } else {
-                        (tf("{} · folder is gone, restoring makes it again", &[&e.folder()]), ORANGE)
-                    };
-                    let folder = crate::library_ui::elide(p, &folder, FontId::proportional(10.5), text_w);
-                    p.text(pos2(text_left, r.center().y + 9.0), Align2::LEFT_CENTER, folder, FontId::proportional(10.5), color);
-
+                    draw_entry(ui, p, &mut st.thumbs, e, r, &rc);
                     let hovered = resp.hovered() || ui.rect_contains_pointer(r);
                     if hovered && !selecting {
                         // Row actions replace the numbers while hovered.
@@ -381,13 +414,21 @@ pub fn show(
                 }
             });
     });
-    if decoded > 0 {
-        ui.ctx().request_repaint();
-    }
+    st.thumbs.evict_thumbs();
 
+    RowInput { clicked, row_action }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_actions(
+    ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, list: Rect, st: &mut BinState, lib: &Library,
+    now: f64, visible: &[Entry], input: RowInput, out: &mut BinActions,
+) {
+    let RowInput { clicked, row_action } = input;
+    let selecting = !st.selected.is_empty();
     if let Some((id, restore)) = row_action {
         if restore {
-            st.restore(lib, &[id], now, &mut out);
+            st.restore(lib, &[id], now, out);
         } else {
             st.confirm = Some(Confirm::Purge(vec![id]));
         }
@@ -437,7 +478,7 @@ pub fn show(
         }
         if button(ui, p, &mut bx, bar.center().y, "bin_sel_restore", tr("Restore"), Style::Primary, ok) {
             let ids: Vec<i64> = st.selected.iter().copied().collect();
-            st.restore(lib, &ids, now, &mut out);
+            st.restore(lib, &ids, now, out);
         }
     }
 
@@ -457,13 +498,12 @@ pub fn show(
         match confirm_dialog(ui, p, panel, &title, &desc) {
             Some(true) => {
                 st.confirm = None;
-                st.purge(lib, &ids, now, &mut out);
+                st.purge(lib, &ids, now, out);
             }
             Some(false) => st.confirm = None,
             None => {}
         }
     }
-    out
 }
 
 /// Where each column of a row (or the header) sits.

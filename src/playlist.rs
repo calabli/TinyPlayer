@@ -69,6 +69,7 @@ pub struct Playlist {
     next_up: Option<usize>,
     /// Repeat-one returns to this entry after the inserted item finishes.
     repeat_after_insert: Option<usize>,
+    repeat_queue: std::collections::VecDeque<usize>,
     pub loop_mode: LoopMode,
     shuffle: bool,
     /// Play order when shuffling: a permutation of item indices.
@@ -165,6 +166,7 @@ impl Playlist {
             current: None,
             next_up: None,
             repeat_after_insert: None,
+            repeat_queue: Default::default(),
             loop_mode,
             shuffle,
             order: Vec::new(),
@@ -205,11 +207,15 @@ impl Playlist {
     /// caller to run in the background and hand back to [`Self::merge_folder`].
     /// A folder path is expanded right away (there's nothing to play otherwise).
     pub fn set_files(&mut self, paths: &[String], fill_folder: bool) -> Option<usize> {
+        let items = expand(paths);
+        if items.is_empty() {
+            return None;
+        }
         self.generation += 1;
         self.pending_fill = None;
+        self.repeat_queue.clear();
         self.next_up = None;
         self.repeat_after_insert = None;
-        let items = expand(paths);
         if let [single] = paths {
             let p = Path::new(single);
             if fill_folder && !p.is_dir() && is_media(p)
@@ -219,10 +225,6 @@ impl Playlist {
                 }
         }
         self.items = dedup(items).into_iter().map(Item::new).collect();
-        if self.items.is_empty() {
-            self.current = None;
-            return None;
-        }
         self.current = Some(0);
         self.reshuffle();
         self.current
@@ -264,6 +266,7 @@ impl Playlist {
     pub fn select(&mut self, i: usize) -> Option<usize> {
         if i < self.items.len() {
             if self.current != Some(i) {
+                self.repeat_queue.clear();
                 self.repeat_after_insert = None;
             }
             self.current = Some(i);
@@ -278,13 +281,22 @@ impl Playlist {
     /// own (as opposed to the user pressing "next").
     pub fn next(&mut self, auto: bool) -> Option<usize> {
         let cur = self.current?;
+        if self.loop_mode != LoopMode::One {
+            self.repeat_queue.clear();
+        }
         if let Some(queued) = self.next_up.take() {
-            if auto && self.loop_mode == LoopMode::One {
+            self.repeat_queue.retain(|&i| i != queued);
+            if self.loop_mode == LoopMode::One {
                 self.repeat_after_insert = self.repeat_after_insert.or(Some(cur));
             } else {
                 self.repeat_after_insert = None;
             }
             return Some(self.insert_next(cur, queued));
+        }
+        if let Some(queued) = self.repeat_queue.pop_front() {
+            self.repeat_after_insert.get_or_insert(cur);
+            self.current = Some(queued);
+            return self.current;
         }
         let repeat = self.repeat_after_insert.take();
         if auto && self.loop_mode == LoopMode::One {
@@ -318,6 +330,7 @@ impl Playlist {
         } else {
             return None;
         };
+        self.repeat_queue.clear();
         self.current = Some(self.order_at(prev_pos));
         self.repeat_after_insert = None;
         self.current
@@ -332,7 +345,7 @@ impl Playlist {
     /// Whether a manual [`Self::next`] would move.
     pub fn has_next(&self) -> bool {
         let Some(cur) = self.current else { return false };
-        self.next_up.is_some()
+        self.next_up.is_some() || !self.repeat_queue.is_empty()
             || self.order_pos(cur) + 1 < self.items.len()
             || (self.loop_mode != LoopMode::Off && self.items.len() > 1)
     }
@@ -356,6 +369,7 @@ impl Playlist {
         };
         self.next_up = after_remove(self.next_up);
         self.repeat_after_insert = after_remove(self.repeat_after_insert);
+        self.repeat_queue = self.repeat_queue.iter().filter_map(|&i| after_remove(Some(i))).collect();
         let removed_current = self.current == Some(i);
         self.current = match self.current {
             Some(c) if c == i => {
@@ -402,6 +416,7 @@ impl Playlist {
         let shift = |entry: Option<usize>| entry.map(|e| if e >= i { e + 1 } else { e });
         self.next_up = shift(self.next_up);
         self.repeat_after_insert = shift(self.repeat_after_insert);
+        for index in &mut self.repeat_queue { *index += usize::from(*index >= i); }
         self.current = shift(self.current);
         self.reshuffle();
         i
@@ -432,6 +447,12 @@ impl Playlist {
         self.current = self.current.map(shift);
         self.next_up = self.next_up.map(shift);
         self.repeat_after_insert = self.repeat_after_insert.map(shift);
+        for index in &mut self.repeat_queue { *index = shift(*index); }
+        if self.current.is_some() && self.loop_mode == LoopMode::One {
+            for index in (at..at + n).rev() {
+                self.repeat_queue.push_front(index);
+            }
+        }
         if self.shuffle {
             for i in &mut self.order {
                 *i = shift(*i);
@@ -461,6 +482,7 @@ impl Playlist {
         self.current = map(self.current);
         self.next_up = map(self.next_up);
         self.repeat_after_insert = map(self.repeat_after_insert);
+        self.repeat_queue = self.repeat_queue.iter().filter_map(|&i| new_index[i]).collect();
         self.order = self.order.iter().filter_map(|&e| new_index[e]).collect();
     }
 
@@ -492,6 +514,7 @@ impl Playlist {
         self.current = self.current.map(remap);
         self.next_up = self.next_up.map(remap);
         self.repeat_after_insert = self.repeat_after_insert.map(remap);
+        for i in &mut self.repeat_queue { *i = remap(*i); }
     }
 
     /// Sort the displayed queue while retaining the current entry, queued
@@ -511,6 +534,7 @@ impl Playlist {
         self.current = self.current.map(|i| new_index[i]);
         self.next_up = self.next_up.map(|i| new_index[i]);
         self.repeat_after_insert = self.repeat_after_insert.map(|i| new_index[i]);
+        for i in &mut self.repeat_queue { *i = new_index[*i]; }
         for i in &mut self.order {
             *i = new_index[*i];
         }
@@ -862,6 +886,39 @@ mod tests {
         assert!(!p.remove(2));
         assert_eq!(p.next_up(), None);
         assert_eq!(p.items[p.current.unwrap()].title, "1.mp4");
+    }
+
+    #[test]
+    fn an_empty_folder_keeps_the_playing_queue_and_shuffle_indices() {
+        let dir = std::env::temp_dir().join(format!("tp-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = list(3, LoopMode::Off);
+        p.set_shuffle(true);
+        assert_eq!(p.set_files(&[dir.display().to_string()], false), None);
+        p.insert_after_current(&["extra.mp4".into()]);
+        let next = p.next(true).unwrap();
+        assert_eq!(p.items[next].path, "extra.mp4");
+        assert_eq!(p.len(), 4);
+    }
+
+    #[test]
+    fn repeat_one_returns_after_manual_or_automatic_insertions() {
+        for shuffle in [false, true] {
+            for auto in [false, true] {
+                let mut p = list(3, LoopMode::One);
+                p.set_shuffle(shuffle);
+                p.queue_next(2);
+                p.next(auto);
+                assert_eq!(p.current.map(|i| p.items[i].title.as_str()), Some("2.mp4"));
+                p.next(true);
+                assert_eq!(p.current, Some(0));
+                p.insert_after_current(&["x".into(), "y".into()]);
+                for name in ["x", "y", "0.mp4", "0.mp4"] {
+                    let i = p.next(true).unwrap();
+                    assert_eq!(p.items[i].title, name);
+                }
+            }
+        }
     }
 
 }

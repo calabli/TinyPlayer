@@ -97,6 +97,7 @@ impl App {
             self.library.lib(),
         );
         if act.library_changed {
+            self.recent_dirty = true;
             self.library.mark_dirty();
         }
         self.set_incognito(incognito);

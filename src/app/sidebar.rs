@@ -173,7 +173,7 @@ impl App {
         let galley = painter.layout_no_wrap(label.to_owned(), font.clone(), TEXT_2);
         let rect = Rect::from_min_size(pos2(side.left() + 12.0, y - 10.0), vec2(galley.size().x + 20.0, 20.0));
         let sortable = self.playlist.len() >= 2;
-        let totals = self.side.metadata.totals(&self.playlist.items);
+        let totals = self.side.metadata.totals(&self.playlist);
         let room = side.right() - 36.0 - if sortable { rect.right() + 8.0 } else { side.left() + 12.0 };
         self.playlist_totals(ui, &painter, pos2(side.right() - 36.0, y), room, totals, alpha);
         if !sortable {

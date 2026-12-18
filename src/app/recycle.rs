@@ -46,7 +46,13 @@ impl App {
         if player.state.idle || !crate::library_ui::is_local_file(&path) {
             return;
         }
+        // Opening a new file is asynchronous. Repeated Delete events must
+        // never remove a different row while mpv still reports the old file.
+        if self.playlist.current.and_then(|i| self.playlist.items.get(i)).is_some_and(|item| item.path != path) {
+            return;
+        }
         let duration = player.state.duration;
+        self.tracker.finish();
         let (index, next) = match self.playlist.remove_current() {
             Some((removed, next)) => (Some(removed), next),
             None => (None, None),
@@ -81,6 +87,7 @@ impl App {
                 Ok(entry) => {
                     let now = ctx.input(|i| i.time);
                     self.bin.undo = Some((entry, done.index, now));
+                    self.recent_dirty = true;
                     self.library.mark_dirty();
                 }
                 Err(err) => {
@@ -176,7 +183,7 @@ fn move_with_retries(db: &Path, path: &str, duration: f64) -> Result<Entry, Stri
     for _ in 0..MOVE_TRIES {
         match lib.move_to_bin(Path::new(path), duration) {
             Ok(entry) => return Ok(entry),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(err.to_string()),
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::Other) => return Err(err.to_string()),
             Err(err) => last = err.to_string(),
         }
         std::thread::sleep(std::time::Duration::from_millis(100));

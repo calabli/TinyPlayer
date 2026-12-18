@@ -221,7 +221,7 @@ impl Library {
                  path TEXT NOT NULL, started_at INTEGER NOT NULL, watched_secs REAL NOT NULL DEFAULT 0);",
         )?;
         db.execute_batch(SCHEMA)?;
-        db.execute_batch(trash::SCHEMA)?;
+        trash::initialize(&db)?;
         // Added in 0.1.54: the moment a video was favorited at. Fails, and is
         // ignored, once the column exists.
         let _ = db.execute("ALTER TABLE collection_items ADD COLUMN position REAL", []);
@@ -265,6 +265,7 @@ impl Library {
     pub fn clear(&self) -> bool {
         let clear = || -> rusqlite::Result<()> {
             let tx = self.write_transaction(BUSY_TIMEOUT)?;
+            tx.execute("UPDATE trash SET video_id = NULL", [])?;
             for table in ["video_tags", "tags", "collection_items", "collections", "folder_set_items", "folder_sets", "dup_ignored", "videos", "folders"] {
                 tx.execute(&format!("DELETE FROM {table}"), [])?;
             }
@@ -319,6 +320,7 @@ impl Library {
         for table in ["video_tags", "collection_items"] {
             tx.execute(&format!("DELETE FROM {table} WHERE video_id IN (SELECT id FROM videos WHERE folder_id = ?1)"), [id])?;
         }
+        tx.execute("UPDATE trash SET video_id = NULL WHERE video_id IN (SELECT id FROM videos WHERE folder_id = ?1)", [id])?;
         tx.execute("DELETE FROM videos WHERE folder_id = ?1", [id])?;
         tx.execute("DELETE FROM folder_set_items WHERE folder_id = ?1", [id])?;
         tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
@@ -433,21 +435,26 @@ impl Library {
             "UPDATE videos SET path = ?2, key = ?3, title = ?4, folder_id = ?5, missing = 0 WHERE id = ?1",
             params![moved.id, moved.to, moved.target_key, title, folder_id],
         )?;
+        Self::transfer_history(&tx, &moved.source_key, &moved.target_key, &moved.to, &title)?;
+        tx.commit()
+    }
+
+    fn transfer_history(tx: &Connection, source: &str, target: &str, path: &str, title: &str) -> rusqlite::Result<()> {
         tx.execute(
             "UPDATE OR REPLACE history SET key = ?1, path = ?2, title = ?3 WHERE key = ?4",
-            params![moved.target_key, moved.to, title, moved.source_key],
+            params![target, path, title, source],
         )?;
         for table in ["play_events", "bookmarks"] {
             tx.execute(
                 &format!("UPDATE {table} SET key = ?1, path = ?2 WHERE key = ?3"),
-                params![moved.target_key, moved.to, moved.source_key],
+                params![target, path, source],
             )?;
         }
         tx.execute(
             "UPDATE OR REPLACE settings SET k = ?1 WHERE k = ?2",
-            params![format!("vr:{}", moved.target_key), format!("vr:{}", moved.source_key)],
+            params![format!("vr:{}", target), format!("vr:{}", source)],
         )?;
-        tx.commit()
+        Ok(())
     }
 
     pub fn folders(&self) -> Vec<Folder> {
