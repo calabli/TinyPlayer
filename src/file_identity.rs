@@ -2,6 +2,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
 fn platform_id(_: &Path, meta: &fs::Metadata) -> io::Result<String> {
@@ -34,6 +35,10 @@ fn identity(path: &Path, meta: &fs::Metadata) -> io::Result<String> {
     Ok(format!("{}:{}:{}:{}", platform_id(path, meta)?, meta.is_dir(), meta.len(), modified))
 }
 
+pub fn same_except_mtime(saved: &str, current: &str) -> bool {
+    matches!((saved.rsplit_once(':'), current.rsplit_once(':')), (Some((a, _)), Some((b, _))) if a == b)
+}
+
 pub fn file(path: &Path) -> io::Result<String> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
@@ -43,27 +48,48 @@ pub fn file(path: &Path) -> io::Result<String> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Snapshot(std::collections::BTreeMap<PathBuf, String>);
+enum Node {
+    File(String),
+    // Never resolve the target. A dangling link is also a valid directory entry.
+    Link(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot(std::collections::BTreeMap<PathBuf, Node>);
+
+fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }
+}
 
 impl Snapshot {
-    pub fn capture(root: &Path) -> io::Result<Self> {
+    pub fn capture(root: &Path, cancel: &AtomicBool) -> io::Result<Self> {
         let mut entries = std::collections::BTreeMap::new();
         let mut pending = vec![PathBuf::new()];
         while let Some(relative) = pending.pop() {
+            check_cancelled(cancel)?;
             let path = if relative.as_os_str().is_empty() { root.to_owned() } else { root.join(&relative) };
             let meta = fs::symlink_metadata(&path)?;
+            if meta.is_symlink() {
+                if relative.as_os_str().is_empty() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                entries.insert(relative, Node::Link(fs::read_link(path)?));
+                continue;
+            }
             if meta.is_dir() {
                 for child in fs::read_dir(&path)? {
+                    check_cancelled(cancel)?;
                     pending.push(relative.join(child?.file_name()));
                 }
             }
-            entries.insert(relative, identity(&path, &meta)?);
+            entries.insert(relative, Node::File(identity(&path, &meta)?));
         }
+        check_cancelled(cancel)?;
         Ok(Self(entries))
     }
 
-    pub fn verify(&self, path: &Path) -> io::Result<()> {
-        if Self::capture(path)? != *self {
+    pub fn verify(&self, path: &Path, cancel: &AtomicBool) -> io::Result<()> {
+        if Self::capture(path, cancel)? != *self {
             return Err(io::Error::other("Move destination changed since the original operation"));
         }
         Ok(())

@@ -4,7 +4,7 @@
 mod edits;
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const MEDIA_EXTS: &[&str] = &[
@@ -75,8 +75,8 @@ pub struct Playlist {
     pub items: Vec<Item>,
     pub current: Option<usize>,
     next_up: Option<EntryId>,
-    // A delete can wrap into a new shuffle cycle. Undo needs the previous permutation.
-    removed_order: Option<(u64, usize, Vec<usize>)>,
+    positions: std::cell::OnceCell<HashMap<EntryId, usize>>,
+    removed: Option<edits::Removal>,
     /// Repeat-one returns to this entry after the inserted item finishes.
     repeat_after_insert: Option<EntryId>,
     repeat_queue: std::collections::VecDeque<EntryId>,
@@ -184,7 +184,8 @@ impl Playlist {
             items: Vec::new(),
             current: None,
             next_up: None,
-            removed_order: None,
+            positions: Default::default(),
+            removed: None,
             repeat_after_insert: None,
             repeat_queue: Default::default(),
             loop_mode,
@@ -209,7 +210,15 @@ impl Playlist {
     }
 
     pub fn index_of(&self, id: EntryId) -> Option<usize> {
-        self.items.iter().position(|item| item.id == id)
+        self.positions.get_or_init(|| {
+            self.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect()
+        }).get(&id).copied()
+    }
+
+    fn edited(&mut self) {
+        self.positions.take();
+        self.removed = None;
+        self.generation += 1;
     }
 
     pub fn next_up(&self) -> Option<usize> {
@@ -242,8 +251,7 @@ impl Playlist {
         if items.is_empty() {
             return None;
         }
-        self.generation += 1;
-        self.removed_order = None;
+        self.edited();
         self.pending_fill = None;
         self.repeat_queue.clear();
         self.next_up = None;
@@ -291,7 +299,7 @@ impl Playlist {
         self.items = siblings.into_iter().map(Item::new).collect();
         self.items[i] = Item::new(current_path);
         self.current = Some(i);
-        self.generation += 1;
+        self.edited();
         self.reshuffle();
         true
     }
@@ -384,7 +392,7 @@ impl Playlist {
     }
 
     pub fn set_shuffle(&mut self, on: bool) {
-        self.removed_order = None;
+        self.removed = None;
         self.shuffle = on;
         self.reshuffle();
     }
@@ -855,6 +863,46 @@ mod tests {
         assert_eq!(p.next_up(), Some(0));
         p.remove(0);
         assert_eq!(p.index_of(id), None);
+    }
+
+    #[test]
+    fn undo_restores_all_priority_positions_and_ids() {
+        for shuffle in [false, true] {
+            for cur in 0..5 {
+                for queued in 0..5 {
+                    if queued == cur { continue; }
+                    let mut p = list(5, LoopMode::Off);
+                    p.select(cur);
+                    p.set_shuffle(shuffle);
+                    p.queue_next(queued);
+                    let items = p.items.clone();
+                    let order = p.order.clone();
+                    let (i, _) = p.remove_current().unwrap();
+                    let restored = p.restore_item(p.generation(), i, items[cur].path.clone()).unwrap();
+                    p.select(restored);
+                    assert_eq!(p.items, items);
+                    assert_eq!(p.order, order);
+                    assert_eq!(p.current, Some(cur));
+                    assert_eq!(p.next_up(), Some(queued));
+                    for (i, item) in items.iter().enumerate() {
+                        assert_eq!(p.index_of(item.id), Some(i));
+                    }
+                    let next = p.next(true).unwrap();
+                    assert_eq!(p.items[next].id, items[queued].id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn undo_keeps_repeat_one_queue_and_return_target() {
+        let mut p = list(2, LoopMode::One);
+        p.insert_after_current(&["first".into(), "second".into()]);
+        assert_eq!(p.next(true), Some(1));
+        let (i, _) = p.remove_current().unwrap();
+        p.restore_item(p.generation(), i, "first".into()).unwrap();
+        assert_eq!(p.next(true), Some(2));
+        assert_eq!(p.next(true), Some(0));
     }
 
 }

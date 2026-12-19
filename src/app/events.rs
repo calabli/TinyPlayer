@@ -98,8 +98,9 @@ impl App {
         }
         while let Ok((generation, name, files)) = self.fill_rx.try_recv() {
             if self.playlist.generation() != generation { continue; }
+            let pause_due = self.sleep.pause_due(std::time::Instant::now());
             let resume = self.player.as_ref().is_some_and(|p| {
-                resume_after_scan(self.deferred_eof.take(), &self.playlist, &p.state, !self.pending_open.is_empty())
+                resume_after_scan(self.deferred_eof.take(), &self.playlist, &p.state, !self.pending_open.is_empty() || pause_due)
             });
             match files {
                 Ok(files) => {
@@ -128,7 +129,9 @@ impl App {
                         self.multi.pause_all(p);
                     }
                 }
+                self.deferred_eof = None;
                 self.show_osd(ctx, tr("Sleep timer: paused"));
+                return;
             }
             None => {}
         }
@@ -140,6 +143,7 @@ impl App {
         if eof_edge {
             if self.sleep.video_ended(clock) {
                 // Stays on the last frame instead of going on to the next video.
+                self.deferred_eof = None;
                 self.show_osd(ctx, tr("Sleep timer: stopped at the end of the video"));
             } else {
                 self.on_eof();
@@ -160,8 +164,8 @@ impl App {
     }
 }
 
-fn resume_after_scan(ended: Option<u64>, playlist: &Playlist, state: &crate::player::State, opening: bool) -> bool {
-    ended == Some(playlist.generation()) && !opening && state.eof && !state.idle
+fn resume_after_scan(ended: Option<u64>, playlist: &Playlist, state: &crate::player::State, blocked: bool) -> bool {
+    ended == Some(playlist.generation()) && !blocked && state.eof && !state.idle
         && playlist.items.first().is_some_and(|item| item.path == state.path)
 }
 
@@ -184,4 +188,19 @@ mod tests {
         p.set_files(&[state.path.clone()], true);
         assert!(!resume_after_scan(ended, &p, &state, false));
     }
+    #[test]
+    fn sleep_deadline_blocks_a_scan_even_before_the_timer_tick() {
+        use crate::sleep_timer::{Mode, SleepTimer, Due};
+        let mut timer = SleepTimer::default();
+        let now = std::time::Instant::now();
+        timer.set(Mode::Minutes(15), now);
+        let deadline = now + std::time::Duration::from_secs(900);
+        let mut p = Playlist::new(LoopMode::Off, false);
+        p.set_files(&["/dir/a.mp4".into()], true);
+        let state = crate::player::State { eof: true, paused: true, path: p.items[0].path.clone(), ..Default::default() };
+        assert!(!resume_after_scan(Some(p.generation()), &p, &state, timer.pause_due(deadline)));
+        assert_eq!(timer.tick(deadline), Some(Due::Pause));
+        assert!(!resume_after_scan(None, &p, &state, timer.pause_due(deadline)));
+    }
+
 }

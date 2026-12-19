@@ -49,6 +49,10 @@ impl SleepTimer {
         self.deadline.map(|d| d.saturating_duration_since(now).as_secs())
     }
 
+    pub fn pause_due(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
     /// Checks the clock. `Pause` turns the timer off.
     pub fn tick(&mut self, now: Instant) -> Option<Due> {
         let deadline = self.deadline?;

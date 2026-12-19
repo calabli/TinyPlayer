@@ -628,3 +628,10 @@ Open a video before adding subtitles	请先打开视频，再加载字幕
 Cancelled	已取消
 Recycle bin task failed	回收站操作失败
 Could not start download	无法启动下载任务
+{} unverified items will be kept.	将保留 {} 个无法验证身份的文件。
+The file changed. Check it before continuing.	文件发生变化，请核对后再操作。
+File identity unavailable. Restore and check the file first.	无法验证文件身份，请先还原并核对文件。
+Item missing or disk disconnected	记录或文件已不存在，或磁盘未连接
+Permission denied or file in use	没有权限或文件正在使用
+Library busy. Try again shortly.	媒体库正忙，请稍后重试。
+Could not save library changes	无法保存媒体库更改

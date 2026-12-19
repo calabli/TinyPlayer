@@ -18,36 +18,127 @@ pub(super) enum Operation {
 }
 
 pub(super) struct Batch {
-    worker: Option<JoinHandle<Result<(usize, usize), String>>>,
+    worker: Option<JoinHandle<Result<Outcome, String>>>,
     progress: Arc<Progress>,
     total: usize,
     op: Operation,
 }
 
-fn run_batch(lib: &Library, ids: Vec<i64>, op: Operation, status: &Progress) -> (usize, usize) {
-    let mut done = 0;
-    let mut failed = 0;
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Failure {
+    Changed,
+    Legacy,
+    Missing,
+    Denied,
+    Busy,
+    Database,
+    Other,
+}
+
+impl Failure {
+    fn classify(error: &std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        if let Some(sql) = error.get_ref().and_then(|e| e.downcast_ref::<rusqlite::Error>()) {
+            return match sql.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => Self::Busy,
+                _ => Self::Database,
+            };
+        }
+        match error.kind() {
+            ErrorKind::InvalidData | ErrorKind::InvalidInput => Self::Changed,
+            ErrorKind::Unsupported => Self::Legacy,
+            ErrorKind::NotFound => Self::Missing,
+            ErrorKind::PermissionDenied => Self::Denied,
+            _ => Self::Other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Changed => tr("The file changed. Check it before continuing."),
+            Self::Legacy => tr("File identity unavailable. Restore and check the file first."),
+            Self::Missing => tr("Item missing or disk disconnected"),
+            Self::Denied => tr("Permission denied or file in use"),
+            Self::Busy => tr("Library busy. Try again shortly."),
+            Self::Database => tr("Could not save library changes"),
+            Self::Other => tr("Recycle bin task failed"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Outcome {
+    done: usize,
+    failures: Vec<(i64, Failure)>,
+}
+
+pub(super) struct Report {
+    title: String,
+    rows: Vec<(i64, String, Failure)>,
+    op: Operation,
+}
+
+impl Report {
+    pub(super) fn legacy() -> Self {
+        Self { title: Failure::Legacy.label().into(), rows: Vec::new(), op: Operation::Purge }
+    }
+
+    pub(super) fn draw(self, state: &mut BinState, ui: &mut egui::Ui, panel: Rect, nav: f32, now: f64) {
+        let area = Rect::from_min_max(pos2(nav + 20.0, panel.top() + 54.0), panel.max - vec2(20.0, 20.0));
+        let mut retry = false;
+        let mut close = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.label(&self.title);
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height((area.height() - 100.0).max(40.0)).show_rows(
+                ui,
+                40.0,
+                self.rows.len(),
+                |ui, range| {
+                    for (_, name, reason) in &self.rows[range] {
+                        ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
+                        ui.small(reason.label());
+                    }
+                },
+            );
+            ui.horizontal(|ui| {
+                close = ui.button(tr("OK")).clicked();
+                retry = !self.rows.is_empty() && ui.button(tr("Retry")).clicked();
+            });
+        });
+        if retry {
+            let ids = self.rows.iter().map(|r| r.0).collect::<Vec<_>>();
+            match self.op {
+                Operation::Purge => state.confirm_purge(ids.into_iter().collect()),
+                Operation::Restore => state.start_batch(ui.ctx(), ids, self.op, now),
+            }
+        } else if !close {
+            state.report = Some(self);
+        }
+    }
+}
+
+fn run_batch(lib: &Library, ids: Vec<i64>, op: Operation, status: &Progress) -> Outcome {
+    let mut outcome = Outcome::default();
     for id in ids {
         if status.cancel.load(Ordering::Relaxed) {
             break;
         }
-        match op {
-            Operation::Restore => match lib.restore_from_bin(id) {
-                Ok(_) => done += 1,
-                Err(err) => {
-                    eprintln!("Cannot restore bin entry {id}: {err}");
-                    failed += 1;
-                }
-            },
-            Operation::Purge => {
-                let (deleted, errors) = lib.purge_from_bin(&[id]);
-                done += deleted;
-                failed += errors;
+        let result = match op {
+            Operation::Restore => lib.restore_from_bin(id).map(|_| true),
+            Operation::Purge => lib.purge_one(id),
+        };
+        match result {
+            Ok(true) => outcome.done += 1,
+            Ok(false) => outcome.failures.push((id, Failure::Missing)),
+            Err(error) => {
+                eprintln!("Recycle bin entry {id}: {error}");
+                outcome.failures.push((id, Failure::classify(&error)));
             }
         }
         status.completed.fetch_add(1, Ordering::Relaxed);
     }
-    (done, failed)
+    outcome
 }
 
 impl Batch {
@@ -123,18 +214,32 @@ impl BinState {
         let Some(mut batch) = self.batch.take() else { return false };
         let Some(worker) = batch.worker.take() else { return false };
         let text = match worker.join() {
-            Ok(Ok((done, failed))) => {
+            Ok(Ok(Outcome { done, failures })) => {
+                let failed = failures.len();
                 let result = match (batch.op, failed) {
                     (Operation::Restore, 0) => tf("Restored {} to where they were", &[&done]),
                     (Operation::Restore, _) => tf("Restored {}, {} couldn't be restored", &[&done, &failed]),
                     (Operation::Purge, 0) => tf("Deleted {} for good", &[&done]),
                     (Operation::Purge, _) => tf("Deleted {}, {} couldn't be deleted", &[&done, &failed]),
                 };
-                if batch.progress.completed.load(Ordering::Relaxed) < batch.total {
+                let title = if batch.progress.completed.load(Ordering::Relaxed) < batch.total {
                     format!("{} · {result}", tr("Cancelled"))
                 } else {
                     result
+                };
+                if failed > 0 {
+                    let names: std::collections::HashMap<_, _> =
+                        self.entries.iter().map(|e| (e.id, &e.original)).collect();
+                    let rows = failures
+                        .into_iter()
+                        .map(|(id, reason)| {
+                            let name = names.get(&id).copied().cloned().unwrap_or_else(|| format!("#{id}"));
+                            (id, name, reason)
+                        })
+                        .collect();
+                    self.report = Some(Report { title: title.clone(), rows, op: batch.op });
                 }
+                title
             }
             Ok(Err(err)) => err,
             Err(_) => tr("Recycle bin task failed").to_owned(),
@@ -159,12 +264,20 @@ mod tests {
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
         let status = Progress::default();
         status.cancel.store(true, Ordering::Relaxed);
-        assert_eq!(run_batch(&lib, vec![entry.id], Operation::Purge, &status), (0, 0));
+        assert_eq!(run_batch(&lib, vec![entry.id], Operation::Purge, &status).done, 0);
         assert_eq!(status.completed.load(Ordering::Relaxed), 0);
         status.cancel.store(false, Ordering::Relaxed);
-        assert_eq!(run_batch(&lib, vec![entry.id], Operation::Restore, &status), (1, 0));
+        assert_eq!(run_batch(&lib, vec![entry.id], Operation::Restore, &status).done, 1);
         assert_eq!(std::fs::read(file).unwrap(), b"test");
         drop(lib);
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn failure_reasons_distinguish_identity_and_disk_errors() {
+        use std::io::ErrorKind;
+        assert_eq!(Failure::classify(&ErrorKind::Unsupported.into()), Failure::Legacy);
+        assert_eq!(Failure::classify(&ErrorKind::InvalidData.into()), Failure::Changed);
+        assert_eq!(Failure::classify(&ErrorKind::NotFound.into()), Failure::Missing);
+        assert_eq!(Failure::classify(&ErrorKind::PermissionDenied.into()), Failure::Denied);
     }
 }

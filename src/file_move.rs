@@ -358,13 +358,20 @@ fn copy_tree(from: &Path, to: &Path, cancel: &AtomicBool, tx: &Sender<Msg>, copi
     Ok(())
 }
 
-fn move_folder(from: &Path, to_dir: &Path, to_name: Option<&OsStr>, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<(PathBuf, bool)> {
+fn move_folder(from: &Path, to_dir: &Path, to_name: Option<&OsStr>, expected: Option<&Snapshot>, cancel: &AtomicBool, tx: &Sender<Msg>) -> io::Result<(PathBuf, bool, Snapshot)> {
     let name = destination_name(from, to_name)?;
+    // Capture before publishing the rename. Once the source disappears,
+    // no recursive scan may delay delivery to the catalog or exit journal.
+    let snapshot = Snapshot::capture(from, cancel)?;
+    if expected.is_some_and(|previous| previous != &snapshot) {
+        return Err(io::Error::other("Directory changed after the original move"));
+    }
     match rename_into(from, to_dir, name) {
-        Ok(to) => return Ok((to, false)),
+        Ok(to) => return Ok((to, false, snapshot)),
         Err(e) if e.kind() != io::ErrorKind::CrossesDevices => return Err(e),
         Err(_) => {}
     }
+    drop(snapshot);
     let staging = Staging::new(to_dir)?;
     let part = staging.0.join("folder");
     let mut copied = CopiedTree::default();
@@ -372,8 +379,9 @@ fn move_folder(from: &Path, to_dir: &Path, to_name: Option<&OsStr>, cancel: &Ato
     if cancel.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
+    let snapshot = Snapshot::capture(&part, cancel)?;
     let to = rename_into(&part, to_dir, name)?;
-    Ok((to, copied.remove_originals()))
+    Ok((to, copied.remove_originals(), snapshot))
 }
 
 pub struct Mover {
@@ -382,9 +390,9 @@ pub struct Mover {
     worker: Option<JoinHandle<()>>,
 }
 
-fn undo_snapshot(to: &Path, source_left: bool) -> Option<Snapshot> {
+fn undo_snapshot(to: &Path, source_left: bool, cancel: &AtomicBool) -> Option<Snapshot> {
     if source_left { return None; }
-    Snapshot::capture(to).map_err(|err| eprintln!("Move cannot be undone: {err}")).ok()
+    Snapshot::capture(to, cancel).map_err(|err| eprintln!("Move cannot be undone: {err}")).ok()
 }
 
 impl Mover {
@@ -403,12 +411,12 @@ impl Mover {
                     }
                     let (from, expected) = match &task {
                         Task::File(job) => (&job.from, &job.expected),
-                        Task::Folder(job) => (&job.from, &job.expected),
+                        Task::Folder(job) => (&job.from, &None),
                     };
                     let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let _ = tx.send(Msg::Started { name });
                     wake();
-                    if let Some(snapshot) = expected && let Err(err) = snapshot.verify(from) {
+                    if let Some(snapshot) = expected && let Err(err) = snapshot.verify(from, &stop) {
                         eprintln!("Refusing move undo: {err}");
                         let _ = tx.send(Msg::Failed);
                         wake();
@@ -416,9 +424,9 @@ impl Mover {
                     }
                     let done = match task {
                         Task::File(job) => move_file(&job.from, &job.to_dir, job.to_name.as_deref(), &stop, &tx)
-                            .map(|(to, source_left)| Msg::Moved { job, snapshot: undo_snapshot(&to, source_left), to, source_left }),
-                        Task::Folder(job) => move_folder(&job.from, &job.to_dir, job.to_name.as_deref(), &stop, &tx)
-                            .map(|(to, source_left)| Msg::FolderMoved { job, snapshot: undo_snapshot(&to, source_left), to, source_left }),
+                            .map(|(to, source_left)| Msg::Moved { job, snapshot: undo_snapshot(&to, source_left, &stop), to, source_left }),
+                        Task::Folder(job) => move_folder(&job.from, &job.to_dir, job.to_name.as_deref(), job.expected.as_ref(), &stop, &tx)
+                            .map(|(to, source_left, snapshot)| Msg::FolderMoved { job, snapshot: Some(snapshot), to, source_left }),
                     };
                     match done {
                         Ok(msg) => {
@@ -563,7 +571,7 @@ mod tests {
         fs::create_dir(dir.join("t")).unwrap();
         fs::create_dir(dir.join("t/trip")).unwrap();
         let (tx, _rx) = mpsc::channel();
-        let (to, source_left) = move_folder(&from, &dir.join("t"), None, &AtomicBool::new(false), &tx).unwrap();
+        let (to, source_left, _) = move_folder(&from, &dir.join("t"), None, None, &AtomicBool::new(false), &tx).unwrap();
         assert!(!source_left);
         assert_eq!(to, dir.join("t/trip (2)"));
         assert!(to.join("a.mp4").exists());
@@ -618,10 +626,11 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let file = folder.join("a.mp4");
         fs::write(&file, b"real").unwrap();
-        let before = Snapshot::capture(&file).unwrap();
-        let tree = Snapshot::capture(&folder).unwrap();
+        let cancel = AtomicBool::new(false);
+        let before = Snapshot::capture(&file, &cancel).unwrap();
+        let tree = Snapshot::capture(&folder, &cancel).unwrap();
         fs::write(folder.join("new.mp4"), b"new").unwrap();
-        assert!(tree.verify(&folder).is_err());
+        assert!(tree.verify(&folder, &cancel).is_err());
         fs::rename(&file, dir.join("elsewhere")).unwrap();
         fs::write(&file, b"fake").unwrap();
         let mover = Mover::start(vec![Task::File(Job {
@@ -630,6 +639,39 @@ mod tests {
         assert!(mover.rx.iter().any(|msg| matches!(msg, Msg::Failed)));
         assert_eq!(fs::read(file).unwrap(), b"fake");
         assert!(!dir.join("a.mp4").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_snapshot_keeps_links_without_following_them() {
+        let dir = temp("link-undo");
+        let from = dir.join("src");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink("missing", from.join("link")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (tx, _) = mpsc::channel();
+        let (to, _, snapshot) = move_folder(&from, &dest, None, None, &cancel, &tx).unwrap();
+        snapshot.verify(&to, &cancel).unwrap();
+        fs::remove_file(to.join("link")).unwrap();
+        std::os::unix::fs::symlink("other", to.join("link")).unwrap();
+        assert!(move_folder(&to, &dir, None, Some(&snapshot), &cancel, &tx).is_err());
+        assert!(to.exists());
+    }
+
+    #[test]
+    fn cancelled_snapshot_does_not_publish_a_directory() {
+        let dir = temp("cancel-snapshot");
+        let from = dir.join("src");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let (tx, _) = mpsc::channel();
+        let err = move_folder(&from, &dest, None, None, &AtomicBool::new(true), &tx).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(from.exists());
+        assert!(!dest.join("src").exists());
     }
 
 }

@@ -37,7 +37,14 @@ struct Undo {
     at: f64,
 }
 
+struct Restored {
+    undo: Undo,
+    result: std::io::Result<std::path::PathBuf>,
+    current: Option<playlist::EntryId>,
+}
+
 pub(super) struct Bin {
+    restoring: Option<mpsc::Receiver<Restored>>,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
     /// The latest video moved in, its place in the playlist, and when.
@@ -47,7 +54,7 @@ pub(super) struct Bin {
 impl Default for Bin {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx, undo: None }
+        Self { tx, rx, undo: None, restoring: None }
     }
 }
 
@@ -110,6 +117,19 @@ impl App {
 
     /// Takes in finished moves: a prompt to undo, or the reason it failed.
     pub(super) fn poll_bin(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.bin.restoring {
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.bin.restoring = None;
+                    self.finish_undo(ctx, done);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.bin.restoring = None;
+                    self.show_osd(ctx, tr("Recycle bin task failed"));
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after_secs(0.1),
+            }
+        }
         while let Ok(done) = self.bin.rx.try_recv() {
             match done.result {
                 Ok(entry) => {
@@ -122,8 +142,8 @@ impl App {
                 }
                 Err(err) => {
                     // It's still there: back into the list, not playing.
-                    if let Some(i) = done.index {
-                        self.playlist.restore_item(done.generation, i, done.path);
+                    if let Some(i) = done.index && self.playlist.generation() == done.generation {
+                        self.playlist.insert(i, playlist::Item::new(done.path));
                     }
                     self.show_osd(ctx, tf("Couldn't move it to the recycle bin: {}", &[&err]));
                 }
@@ -132,15 +152,31 @@ impl App {
     }
 
     fn undo_bin(&mut self, ctx: &egui::Context) {
-        let Some(lib) = self.library.lib() else { return };
-        let Some(Undo { entry, index, generation, playback, .. }) = self.bin.undo.take() else { return };
-        // A consumed ID may have been restored under a different name or purged.
-        // Never substitute whatever happens to occupy the original path.
-        let restored = lib.restore_from_bin(entry.id);
+        if self.bin.restoring.is_some() { return; }
+        let Some(undo) = self.bin.undo.take() else { return };
+        let current = self.playlist.current.map(|i| self.playlist.items[i].id);
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        let spawned = std::thread::Builder::new().name("bin-undo".into()).spawn(move || {
+            let result = Library::open(&Library::db_path()).map_err(std::io::Error::other)
+                .and_then(|lib| lib.restore_from_bin(undo.entry.id));
+            let _ = tx.send(Restored { undo, result, current });
+            wake.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.bin.restoring = Some(rx),
+            Err(err) => self.show_osd(ctx, tf("Couldn't restore it: {}", &[&err.to_string()])),
+        }
+    }
+
+    fn finish_undo(&mut self, ctx: &egui::Context, done: Restored) {
+        let Undo { index, generation, playback, .. } = done.undo;
+        let restored = done.result;
         match restored {
             Ok(path) => {
                 self.library.mark_dirty();
                 self.recent_dirty = true;
+                if done.current != self.playlist.current.map(|i| self.playlist.items[i].id) { return; }
                 let path = path.to_string_lossy().into_owned();
                 let Some(i) = self.playlist.restore_item(generation, index.unwrap_or(usize::MAX), path) else {
                     return;
@@ -157,6 +193,7 @@ impl App {
     /// "Moved to the recycle bin · Undo", near the bottom of the window,
     /// over the player or the library.
     pub(super) fn draw_bin_undo(&mut self, ctx: &egui::Context, full: Rect) {
+        if self.bin.restoring.is_some() { return; }
         let Some(Undo { entry, at, .. }) = &self.bin.undo else { return };
         let now = ctx.input(|i| i.time);
         let age = now - at;

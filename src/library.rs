@@ -101,6 +101,15 @@ impl MoveSource {
         MoveRecord { id: self.id, from: self.path.clone(), source_key: self.key.clone(), to: path, target_key: key, folder_id }
     }
 
+    /// A completed directory rename preserves each member's size. Avoid
+    /// a stat and canonicalization per video while draining exit messages.
+    pub fn moved_with_folder(&self, to: &Path, canonical: &Path, folder_id: i64) -> MoveRecord {
+        MoveRecord {
+            id: self.id, from: self.path.clone(), source_key: self.key.clone(),
+            to: display_path(to), target_key: format!("{}|{}", canonical.display(), self.size), folder_id,
+        }
+    }
+
     /// Overlay a completed move that has not made it to the database yet.
     pub fn apply(&mut self, moved: &MoveRecord) {
         if self.id == moved.id && self.path == moved.from && self.key == moved.source_key {

@@ -44,6 +44,7 @@ pub(super) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     // Library can also be opened by itself, before the history store.
     db.execute_batch("CREATE TABLE IF NOT EXISTS trash_identity (
         id INTEGER PRIMARY KEY, identity TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS staged_purge (id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS pending_purge (
         id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS bookmarks (
@@ -72,6 +73,7 @@ pub struct Entry {
     pub duration: f64,
     pub thumb: Option<String>,
     pub deleted_at: i64,
+    pub verified: bool,
 }
 
 impl Entry {
@@ -192,17 +194,17 @@ impl Library {
         // Isolate the history even when a replacement has exactly the same size.
         let title = Path::new(original).file_stem().unwrap_or_default().to_string_lossy();
         Self::transfer_history(tx, source, &bin_key, "", &title)?;
-        Ok(Entry { id, original: original.to_owned(), stored, size, duration, thumb, deleted_at })
+        Ok(Entry { id, original: original.to_owned(), stored, size, duration, thumb, deleted_at, verified: true })
     }
 
     /// Everything in the bin, most recently deleted first.
     pub fn bin_entries(&self) -> rusqlite::Result<Vec<Entry>> {
         let mut stmt = self.db.prepare(
-            "SELECT id, original, stored, size, duration, thumb, deleted_at FROM trash ORDER BY deleted_at DESC, id DESC",
+            "SELECT id, original, stored, size, duration, thumb, deleted_at, EXISTS(SELECT 1 FROM trash_identity i WHERE i.id=trash.id) FROM trash ORDER BY deleted_at DESC, id DESC",
         )?;
         stmt.query_map([], |r| Ok(Entry {
             id: r.get(0)?, original: r.get(1)?, stored: r.get(2)?, size: r.get(3)?,
-            duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?,
+            duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?, verified: r.get(7)?,
         }))?.collect()
     }
 
@@ -213,23 +215,30 @@ impl Library {
 
     fn bin_entry(&self, id: i64) -> rusqlite::Result<Option<(Entry, Option<i64>)>> {
         self.db.query_row(
-            "SELECT id, original, stored, size, duration, thumb, deleted_at, video_id FROM trash WHERE id = ?1",
+            "SELECT id, original, stored, size, duration, thumb, deleted_at, video_id, EXISTS(SELECT 1 FROM trash_identity i WHERE i.id=trash.id) FROM trash WHERE id = ?1",
             [id],
             |r| Ok((Entry {
                 id: r.get(0)?, original: r.get(1)?, stored: r.get(2)?, size: r.get(3)?,
-                duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?,
+                duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?, verified: r.get(8)?,
             }, r.get(7)?)),
         ).optional()
     }
 
-    fn verify_stored(&self, entry: &Entry, path: &Path) -> io::Result<String> {
+    fn verify_stored(&self, entry: &Entry, path: &Path, deleting: bool) -> io::Result<String> {
         let saved: Option<String> = self.db.query_row(
             "SELECT identity FROM trash_identity WHERE id=?1", [entry.id], |r| r.get(0)
         ).optional().map_err(to_io)?;
+        if deleting && saved.is_none() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Unverified legacy entry"));
+        }
         let actual = crate::file_identity::file(path)?;
-        // Legacy entries have only size and path. Never auto-expire them.
-        if saved.is_some_and(|id| id != actual) || std::fs::symlink_metadata(path)?.len() as i64 != entry.size {
-            return Err(io::Error::other("File in recycle bin has changed"));
+        // v0.1.62 stored volume, file ID, kind, size and mtime. A timestamp
+        // change alone need not block a non-overwriting restore.
+        let matches = saved.is_none_or(|saved| {
+            saved == actual || (!deleting && crate::file_identity::same_except_mtime(&saved, &actual))
+        });
+        if !matches || std::fs::symlink_metadata(path)?.len() as i64 != entry.size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "File in recycle bin has changed"));
         }
         Ok(actual)
     }
@@ -245,14 +254,17 @@ impl Library {
         let name = original.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(dir)?;
         let stored = Path::new(&entry.stored);
-        self.verify_stored(&entry, stored)?;
+        let expected = self.verify_stored(&entry, stored, false)?;
         // A replacement can still own the catalog path after disappearing from disk.
         // Reserve its metadata and restore under a numbered name instead.
         let restored = crate::file_move::rename_available(stored, dir, name, |candidate| {
             self.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM videos WHERE path=?1)",
                 [display_path(candidate)], |r| r.get(0)).map_err(to_io)
         })?;
-        let result = self.verify_stored(&entry, &restored).and_then(|_| {
+        let result = self.verify_stored(&entry, &restored, false).and_then(|actual| {
+            if actual != expected {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             self.record_restore(&entry, video_id, &restored).and_then(|()| tx.commit()).map_err(to_io)
         });
         if let Err(err) = result {
@@ -285,6 +297,7 @@ impl Library {
         }
         Self::transfer_history(tx, &format!("bin:{}", entry.stored), &key, &path, &title)?;
         tx.execute("DELETE FROM trash_identity WHERE id = ?1", [entry.id])?;
+        tx.execute("DELETE FROM staged_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
         Ok(())
@@ -599,7 +612,8 @@ mod tests {
         std::fs::write(&file, b"second").unwrap();
         let second = lib.move_to_bin(&file, 0.0).unwrap();
         lib.db.execute("INSERT INTO pending_purge SELECT id FROM trash", []).unwrap();
-        std::fs::remove_file(first.stored).unwrap();
+        lib.stage_purge(first.id).unwrap();
+        std::fs::remove_file(Library::purge_stage(&first)).unwrap();
         drop(lib);
         let lib = Library::open(&dir.join("t.db")).unwrap();
         lib.recover_purges();
@@ -699,6 +713,49 @@ mod tests {
         assert_ne!(restored, file);
         assert_eq!(std::fs::read(restored).unwrap(), b"real");
         assert_eq!(lib.videos().len(), 2);
+    }
+
+    #[test]
+    fn failed_identity_check_cannot_authorize_cleanup_on_restart() {
+        let (lib, dir) = setup("failed-intent");
+        let file = dir.join("media/test.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        std::fs::rename(&entry.stored, dir.join("real")).unwrap();
+        std::fs::write(&entry.stored, b"fake").unwrap();
+        assert!(lib.purge_one(entry.id).is_err());
+        std::fs::remove_file(&entry.stored).unwrap();
+        // Also exercise an ambiguous intent left behind by v0.1.62.
+        lib.db.execute("INSERT INTO pending_purge VALUES (?1)", [entry.id]).unwrap();
+        let other = Library::open(&dir.join("t.db")).unwrap();
+        other.recover_purges();
+        assert_eq!(other.bin_count(), 1);
+    }
+
+    #[test]
+    fn legacy_replacement_survives_manual_purge() {
+        let (lib, dir) = setup("legacy-purge");
+        let file = dir.join("media/test.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        lib.db.execute("DELETE FROM trash_identity", []).unwrap();
+        std::fs::rename(&entry.stored, dir.join("real")).unwrap();
+        std::fs::write(&entry.stored, b"fake").unwrap();
+        assert_eq!(lib.purge_from_bin(&[entry.id]), (0, 1));
+        assert_eq!(std::fs::read(entry.stored).unwrap(), b"fake");
+    }
+
+    #[test]
+    fn timestamp_change_allows_restore_but_blocks_deletion() {
+        let (lib, dir) = setup("touch");
+        let file = dir.join("media/test.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        std::fs::File::options().write(true).open(&entry.stored).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000)).unwrap();
+        assert!(lib.purge_one(entry.id).is_err());
+        assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
+        assert_eq!(std::fs::read(file).unwrap(), b"real");
     }
 
 }

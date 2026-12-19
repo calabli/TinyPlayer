@@ -84,6 +84,7 @@ impl Moves {
 
     fn completed_folder(&mut self, job: FolderJob, to: PathBuf, source_left: bool, snapshot: Option<crate::file_identity::Snapshot>) {
         let mut origin = None;
+        let canonical = std::fs::canonicalize(&to).unwrap_or_else(|_| to.clone());
         for src in self.sources.values() {
             if let Ok(rest) = Path::new(&src.path).strip_prefix(&job.from) {
                 let dest = to.join(rest);
@@ -91,7 +92,7 @@ impl Moves {
                     continue;
                 }
                 origin.get_or_insert(src.folder_id);
-                self.pending.push_back(src.moved(&dest, job.folder_id));
+                self.pending.push_back(src.moved_with_folder(&dest, &canonical.join(rest), job.folder_id));
             }
         }
         if source_left {
@@ -139,20 +140,34 @@ impl Moves {
     }
 
     fn finish(&mut self, lib: Option<&Library>, journal: &Path) {
+        self.cancel();
+        self.drain();
+        // A subsequent job can be waiting for a slow disk. Protect earlier
+        // completions before waiting for its worker to acknowledge cancellation.
+        if self.mover.is_some() && !self.pending.is_empty() && move_journal::save(journal, &self.pending).is_ok() {
+            self.pending.clear();
+        }
         if let Some(mover) = &mut self.mover {
             mover.finish();
         }
         self.drain();
-        let deadline = Instant::now() + MOVE_WAIT;
-        while let (Some(lib), Some(record)) = (lib, self.pending.front()) {
-            if Instant::now() >= deadline || !lib.record_move(record, MOVE_WAIT) {
-                break;
-            }
-            self.pending.pop_front();
-        }
+        // Persist the complete queue before a busy catalog can consume the exit budget.
         match move_journal::save(journal, &self.pending) {
-            Ok(()) => self.pending.clear(),
-            Err(err) => eprintln!("Couldn't save pending library moves: {err}"),
+            Ok(()) => {
+                self.pending.clear();
+                if let Some(lib) = lib && let Err(err) = move_journal::recover(journal, lib) {
+                    eprintln!("Pending moves will be retried at startup: {err}");
+                }
+            }
+            Err(err) => {
+                eprintln!("Couldn't save pending library moves: {err}");
+                if let Some(lib) = lib {
+                    while let Some(record) = self.pending.front() {
+                        if !lib.record_move(record, MOVE_WAIT) { break; }
+                        self.pending.pop_front();
+                    }
+                }
+            }
         }
     }
 }

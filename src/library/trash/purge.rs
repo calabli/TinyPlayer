@@ -10,33 +10,16 @@ impl Library {
         let mut deleted = 0;
         let mut failed = 0;
         for &id in ids {
-            // Persist intent before unlinking. Recovery only reconciles missing
-            // files, never retries a destructive operation on a reused path.
-            match self.db.execute("INSERT OR REPLACE INTO pending_purge SELECT id FROM trash WHERE id = ?1", [id])
-            {
-                Ok(0) => continue,
-                Err(e) => {
-                    eprintln!("Cannot journal purge {id}: {e}");
-                    failed += 1;
-                    continue;
-                }
-                _ => {}
-            }
-            let entry = match self.finish_purge(id, true) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => continue,
+            match self.purge_one(id) {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(err) => {
                     eprintln!("Couldn't purge recycle bin item {id}: {err}");
                     failed += 1;
                     continue;
                 }
-            };
-            deleted += 1;
-            if let Some(thumb) = entry.thumb.as_deref()
-                && self.thumb_unused(thumb)
-            {
-                let _ = std::fs::remove_file(thumb);
             }
+            deleted += 1;
         }
         (deleted, failed)
     }
@@ -49,41 +32,92 @@ impl Library {
         Path::new(&entry.stored).with_file_name(format!(".purging-{}-{prefix}", entry.id))
     }
 
-    fn finish_purge(&self, id: i64, unlink: bool) -> io::Result<Option<Entry>> {
-        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
-        let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? else { return Ok(None) };
-        let stored = Path::new(&entry.stored);
-        let stage = Self::purge_stage(&entry);
-        if stage.try_exists()? {
-            self.verify_stored(&entry, &stage)?;
-            crate::file_move::rename_exclusive(&stage, stored)?;
-        }
-        let identity = match self.verify_stored(&entry, stored) {
-            Ok(_) if !unlink => return Ok(None),
-            Ok(identity) => Some(identity),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && stored.parent().is_some_and(Path::is_dir) => None,
-            Err(e) => return Err(e),
-        };
-        // SQL failures must leave the recoverable file untouched.
-        self.forget_purged(&entry, video_id).map_err(to_io)?;
-        if let Some(expected) = identity {
-            crate::file_move::rename_exclusive(stored, &stage)?;
-            let result = crate::file_identity::file(&stage).and_then(|actual| {
-                if actual != expected {
-                    return Err(io::Error::other("Recycle bin entry changed during purge"));
-                }
-                std::fs::remove_file(&stage)
-            });
-            if let Err(err) = result {
-                crate::file_move::rename_exclusive(&stage, stored)?;
-                return Err(err);
+    // pending_purge is intent only (including pre-upgrade rows). Only a
+    // committed staged_purge proves that a verified file entered staging.
+    pub(crate) fn purge_one(&self, id: i64) -> io::Result<bool> {
+        if self
+            .db
+            .execute("INSERT OR IGNORE INTO pending_purge SELECT id FROM trash WHERE id=?1", [id])
+            .map_err(to_io)?
+            == 0
+        {
+            if self.bin_entry(id).map_err(to_io)?.is_none() {
+                return Ok(false);
             }
+            self.reconcile_purge(id)?;
+            self.db.execute("INSERT INTO pending_purge SELECT id FROM trash WHERE id=?1", [id]).map_err(to_io)?;
         }
+        let result = self.stage_purge(id).and_then(|()| self.unlink_staged(id));
+        if result.is_err()
+            && let Err(err) = self.reconcile_purge(id)
+        {
+            eprintln!("Recovery deferred for purge {id}: {err}");
+        }
+        result
+    }
+
+    pub(super) fn stage_purge(&self, id: i64) -> io::Result<()> {
+        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
+        let (entry, _) = self.bin_entry(id).map_err(to_io)?.ok_or(io::ErrorKind::NotFound)?;
+        let stored = Path::new(&entry.stored);
+        let expected = self.verify_stored(&entry, stored, true)?;
+        let stage = Self::purge_stage(&entry);
+        tx.execute("INSERT INTO staged_purge VALUES (?1)", [id]).map_err(to_io)?;
+        tx.execute("INSERT OR IGNORE INTO pending_purge VALUES (?1)", [id]).map_err(to_io)?;
+        crate::file_move::rename_exclusive(stored, &stage)?;
+        let result = crate::file_identity::file(&stage).and_then(|actual| {
+            if actual != expected {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            tx.commit().map_err(to_io)
+        });
+        if let Err(err) = result {
+            crate::file_move::rename_exclusive(&stage, stored)?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn unlink_staged(&self, id: i64) -> io::Result<bool> {
+        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
+        let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? else { return Ok(false) };
+        let stage = Self::purge_stage(&entry);
+        self.verify_stored(&entry, &stage, true)?;
+        if tx.execute("DELETE FROM staged_purge WHERE id=?1", [id]).map_err(to_io)? != 1 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        // Execute all fallible catalog statements before the irreversible step.
+        self.forget_purged(&entry, video_id).map_err(to_io)?;
+        std::fs::remove_file(&stage)?;
         if let Err(err) = tx.commit() {
-            // The physical deletion succeeded. The durable marker survives rollback.
             eprintln!("Purge {id} needs database cleanup: {err}");
         }
-        Ok(Some(entry))
+        if let Some(thumb) = entry.thumb.as_deref()
+            && self.thumb_unused(thumb)
+        {
+            let _ = std::fs::remove_file(thumb);
+        }
+        Ok(true)
+    }
+
+    fn reconcile_purge(&self, id: i64) -> io::Result<()> {
+        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
+        let staged = tx.execute("DELETE FROM staged_purge WHERE id=?1", [id]).map_err(to_io)? == 1;
+        tx.execute("DELETE FROM pending_purge WHERE id=?1", [id]).map_err(to_io)?;
+        if let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? {
+            let stored = Path::new(&entry.stored);
+            let stage = Self::purge_stage(&entry);
+            if stage.try_exists()? {
+                self.verify_stored(&entry, &stage, false)?;
+                crate::file_move::rename_exclusive(&stage, stored)?;
+            } else if staged && !stored.try_exists()? {
+                if !stored.parent().is_some_and(Path::is_dir) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                self.forget_purged(&entry, video_id).map_err(to_io)?;
+            }
+        }
+        tx.commit().map_err(to_io)
     }
 
     pub(super) fn recover_purges(&self) {
@@ -96,7 +130,7 @@ impl Library {
                 Vec::new()
             });
         for id in ids {
-            if let Err(err) = self.finish_purge(id, false) {
+            if let Err(err) = self.reconcile_purge(id) {
                 eprintln!("Couldn't reconcile purge {id}: {err}");
             }
         }

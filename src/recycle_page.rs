@@ -38,12 +38,13 @@ enum Sort {
 
 enum Confirm {
     /// Delete these for good.
-    Purge(Vec<i64>, i64),
+    Purge(Vec<i64>, i64, usize),
 }
 
 #[derive(Default)]
 pub struct BinState {
     batch: Option<Batch>,
+    report: Option<worker::Report>,
     entries: Vec<Entry>,
     filtered: Option<(String, Sort, Rc<Vec<Entry>>)>,
     loaded_at: Option<f64>,
@@ -97,7 +98,7 @@ impl BinState {
     /// Closes the confirm dialog, if one is open. For Esc, which would
     /// otherwise close the whole settings window under it.
     pub fn cancel_dialog(&mut self) -> bool {
-        self.confirm.take().is_some()
+        self.confirm.take().is_some() || self.report.take().is_some()
     }
 
     fn reload(&mut self, lib: &Library, now: f64) {
@@ -117,7 +118,7 @@ impl BinState {
         self.filtered = None;
         let ids: HashSet<i64> = self.entries.iter().map(|e| e.id).collect();
         self.selected.retain(|id| ids.contains(id));
-        if let Some(Confirm::Purge(pending, _)) = &self.confirm
+        if let Some(Confirm::Purge(pending, _, _)) = &self.confirm
             && pending.iter().any(|id| !ids.contains(id)) {
                 self.confirm = None;
             }
@@ -148,8 +149,22 @@ impl BinState {
     }
 
     fn confirm_purge(&mut self, ids: HashSet<i64>) {
-        let size = self.entries.iter().filter(|e| ids.contains(&e.id)).map(|e| e.size).sum();
-        self.confirm = Some(Confirm::Purge(ids.into_iter().collect(), size));
+        let mut size = 0;
+        let mut skipped = 0;
+        let mut verified = Vec::new();
+        for entry in self.entries.iter().filter(|e| ids.contains(&e.id)) {
+            if entry.verified {
+                size += entry.size;
+                verified.push(entry.id);
+            } else {
+                skipped += 1;
+            }
+        }
+        if verified.is_empty() {
+            self.report = Some(worker::Report::legacy());
+        } else {
+            self.confirm = Some(Confirm::Purge(verified, size, skipped));
+        }
     }
 
     fn say(&mut self, text: String, now: f64) {
@@ -177,6 +192,10 @@ pub fn show(
     };
     if let Some(batch) = &st.batch {
         batch.draw(ui, p, panel);
+        return out;
+    }
+    if let Some(report) = st.report.take() {
+        report.draw(st, ui, panel, nav_right, now);
         return out;
     }
     if st.loaded_at.is_none_or(|at| now - at > REFRESH_SECS) {
@@ -474,7 +493,7 @@ fn apply_actions(
     draw_note(p, st, list, now, ui.ctx());
 
     // Confirmation over the whole page.
-    if let Some(Confirm::Purge(ids, size)) = &st.confirm {
+    if let Some(Confirm::Purge(ids, size, skipped)) = &st.confirm {
         let size = *size;
         let everything = ids.len() == st.entries.len() && ids.len() > 1;
         let title = if everything {
@@ -482,10 +501,14 @@ fn apply_actions(
         } else {
             tf("Delete {} videos for good?", &[&ids.len()])
         };
-        let desc = tf("{} in all. The files are deleted from the disk, with their tags and favorites. This can't be undone.", &[&size_text(size)]);
+        let mut desc = tf("{} in all. The files are deleted from the disk, with their tags and favorites. This can't be undone.", &[&size_text(size)]);
+        if *skipped > 0 {
+            desc.push(' ');
+            desc.push_str(&tf("{} unverified items will be kept.", &[skipped]));
+        }
         match confirm_dialog(ui, p, panel, &title, &desc) {
             Some(true) => {
-                let Some(Confirm::Purge(ids, _)) = st.confirm.take() else { return };
+                let Some(Confirm::Purge(ids, _, _)) = st.confirm.take() else { return };
                 st.start_batch(ui.ctx(), ids, Operation::Purge, now);
             }
             Some(false) => st.confirm = None,
@@ -636,7 +659,7 @@ mod tests {
         for id in 1..=3 {
             state.entries.push(Entry {
                 id, original: format!("video{id}"), stored: String::new(), size: id * 100,
-                duration: 0.0, thumb: None, deleted_at: 0,
+                duration: 0.0, thumb: None, deleted_at: 0, verified: true,
             });
             state.selected.insert(id);
         }
@@ -646,7 +669,7 @@ mod tests {
         assert_eq!(state.anchor, None);
         assert_eq!(state.selected, HashSet::from([2]));
         state.confirm_purge(state.selected.clone());
-        let Some(Confirm::Purge(ids, size)) = state.confirm else { panic!() };
+        let Some(Confirm::Purge(ids, size, 0)) = state.confirm else { panic!() };
         assert_eq!(ids, [2]);
         assert_eq!(size, 200);
     }
