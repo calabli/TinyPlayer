@@ -5,7 +5,6 @@ use super::*;
 /// wrap shuffle. Save IDs and permutations, without copying media paths.
 #[derive(Debug)]
 pub(super) struct Removal {
-    index: usize,
     id: EntryId,
     promoted: Option<(EntryId, usize)>,
     order: Vec<usize>,
@@ -16,6 +15,13 @@ pub(super) struct Removal {
 }
 
 impl Playlist {
+    // A later explicit request outranks the priority saved before deletion.
+    pub(super) fn remember_priority(&mut self) {
+        if let Some(before) = &mut self.removed {
+            before.next_up = self.next_up;
+        }
+    }
+
     /// Removes item `i`. Returns true if the playing item was removed.
     pub fn remove(&mut self, i: usize) -> bool {
         if i >= self.items.len() {
@@ -47,7 +53,6 @@ impl Playlist {
     pub fn remove_current(&mut self) -> Option<(usize, Option<usize>)> {
         let cur = self.current?;
         let before = Removal {
-            index: cur,
             id: self.items[cur].id,
             promoted: self.next_up().filter(|_| !self.shuffle).map(|i| (self.items[i].id, i)),
             order: self.order.clone(),
@@ -94,7 +99,7 @@ impl Playlist {
             self.relocate(now, original);
         }
         self.order = before.order;
-        self.current = Some(before.index);
+        self.current = self.index_of(before.id);
         self.next_up = before.next_up;
         if before.mode == self.loop_mode {
             self.repeat_queue = before.repeat_queue;

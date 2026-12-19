@@ -635,3 +635,6 @@ Item missing or disk disconnected	记录或文件已不存在，或磁盘未连�
 Permission denied or file in use	没有权限或文件正在使用
 Library busy. Try again shortly.	媒体库正忙，请稍后重试。
 Could not save library changes	无法保存媒体库更改
+File deleted. Library cleanup pending.	文件已删除，媒体库记录待清理。
+Undo unavailable for {} folders	{} 个文件夹无法撤销移动
+Deleted {} · cleanup pending {} · failed {}	已删除 {} 个 · 其中 {} 个待清理记录 · 失败 {} 个

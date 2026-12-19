@@ -134,6 +134,7 @@ struct Progress {
     moved: usize,
     failed: usize,
     partial: usize,
+    no_undo: usize,
     jobs: usize,
 }
 

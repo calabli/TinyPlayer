@@ -103,10 +103,10 @@ impl MoveSource {
 
     /// A completed directory rename preserves each member's size. Avoid
     /// a stat and canonicalization per video while draining exit messages.
-    pub fn moved_with_folder(&self, to: &Path, canonical: &Path, folder_id: i64) -> MoveRecord {
+    pub fn moved_with_folder(&self, to: &Path, canonical: &Path, size: u64, folder_id: i64) -> MoveRecord {
         MoveRecord {
             id: self.id, from: self.path.clone(), source_key: self.key.clone(),
-            to: display_path(to), target_key: format!("{}|{}", canonical.display(), self.size), folder_id,
+            to: display_path(to), target_key: format!("{}|{}", canonical.display(), size), folder_id,
         }
     }
 

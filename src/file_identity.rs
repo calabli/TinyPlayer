@@ -49,7 +49,7 @@ pub fn file(path: &Path) -> io::Result<String> {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Node {
-    File(String),
+    File(String, u64),
     // Never resolve the target. A dangling link is also a valid directory entry.
     Link(PathBuf),
 }
@@ -62,6 +62,13 @@ fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
 }
 
 impl Snapshot {
+    pub fn size(&self, relative: &Path) -> Option<u64> {
+        match self.0.get(relative)? {
+            Node::File(_, size) => Some(*size),
+            Node::Link(_) => None,
+        }
+    }
+
     pub fn capture(root: &Path, cancel: &AtomicBool) -> io::Result<Self> {
         let mut entries = std::collections::BTreeMap::new();
         let mut pending = vec![PathBuf::new()];
@@ -82,7 +89,7 @@ impl Snapshot {
                     pending.push(relative.join(child?.file_name()));
                 }
             }
-            entries.insert(relative, Node::File(identity(&path, &meta)?));
+            entries.insert(relative, Node::File(identity(&path, &meta)?, meta.len()));
         }
         check_cancelled(cancel)?;
         Ok(Self(entries))

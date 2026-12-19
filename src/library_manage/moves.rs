@@ -83,6 +83,7 @@ impl Moves {
     }
 
     fn completed_folder(&mut self, job: FolderJob, to: PathBuf, source_left: bool, snapshot: Option<crate::file_identity::Snapshot>) {
+        if snapshot.is_none() && !source_left { self.progress.no_undo += 1; }
         let mut origin = None;
         let canonical = std::fs::canonicalize(&to).unwrap_or_else(|_| to.clone());
         for src in self.sources.values() {
@@ -92,7 +93,11 @@ impl Moves {
                     continue;
                 }
                 origin.get_or_insert(src.folder_id);
-                self.pending.push_back(src.moved_with_folder(&dest, &canonical.join(rest), job.folder_id));
+                let record = match snapshot.as_ref().and_then(|s| s.size(rest)) {
+                    Some(size) => src.moved_with_folder(&dest, &canonical.join(rest), size, job.folder_id),
+                    None => src.moved(&dest, job.folder_id),
+                };
+                self.pending.push_back(record);
             }
         }
         if source_left {
@@ -180,7 +185,7 @@ impl Manager {
             self.selected.clear();
             self.selected_dirs.clear();
             let Progress { moved, failed, partial, .. } = self.moves.progress;
-            let text = if partial > 0 {
+            let mut text = if partial > 0 {
                 tf("Moved {}, {} failed, {} copied with originals left behind.", &[&moved, &failed, &partial])
             } else if failed > 0 {
                 tf("Moved {}, {} failed. Failed items stayed where they were.", &[&moved, &failed])
@@ -189,6 +194,10 @@ impl Manager {
             } else {
                 tr("Cancelled. The originals are unchanged.").to_string()
             };
+            if self.moves.progress.no_undo > 0 {
+                text.push_str(" · ");
+                text.push_str(&tf("Undo unavailable for {} folders", &[&self.moves.progress.no_undo]));
+            }
             let undo = (!self.moves.undo_tasks.is_empty()).then_some(Undo::Moves);
             self.say(ctx, text, undo);
         } else if self.moves.active() {

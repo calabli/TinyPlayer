@@ -19,6 +19,8 @@ pub struct PanelState {
 }
 
 impl PanelState {
+    pub fn finish_bin(&mut self) { self.bin.finish_batch(); }
+
     pub fn poll_bin(&mut self, ctx: &egui::Context) -> bool {
         self.bin.poll_batch(ctx)
     }

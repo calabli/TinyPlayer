@@ -236,6 +236,7 @@ impl Playlist {
         if i < self.items.len() && self.current != Some(i) {
             let id = self.items[i].id;
             self.next_up = (self.next_up != Some(id)).then_some(id);
+            self.remember_priority();
         }
     }
 
@@ -307,6 +308,7 @@ impl Playlist {
     pub fn select(&mut self, i: usize) -> Option<usize> {
         if i < self.items.len() {
             if self.current != Some(i) {
+                self.removed = None;
                 self.repeat_queue.clear();
                 self.repeat_after_insert = None;
             }
@@ -322,6 +324,7 @@ impl Playlist {
     /// own (as opposed to the user pressing "next").
     pub fn next(&mut self, auto: bool) -> Option<usize> {
         let cur = self.current?;
+        self.removed = None;
         if self.loop_mode != LoopMode::One {
             self.repeat_queue.clear();
         }
@@ -362,6 +365,7 @@ impl Playlist {
 
     pub fn prev(&mut self) -> Option<usize> {
         let cur = self.current?;
+        self.removed = None;
         let pos = self.order_pos(cur);
         let n = self.items.len();
         let prev_pos = if pos > 0 {
@@ -389,6 +393,13 @@ impl Playlist {
         self.next_up.is_some() || !self.repeat_queue.is_empty()
             || self.order_pos(cur) + 1 < self.items.len()
             || (self.loop_mode != LoopMode::Off && self.items.len() > 1)
+    }
+
+    pub fn set_loop_mode(&mut self, mode: LoopMode) {
+        if self.loop_mode != mode {
+            self.removed = None;
+            self.loop_mode = mode;
+        }
     }
 
     pub fn set_shuffle(&mut self, on: bool) {
@@ -903,6 +914,30 @@ mod tests {
         p.restore_item(p.generation(), i, "first".into()).unwrap();
         assert_eq!(p.next(true), Some(2));
         assert_eq!(p.next(true), Some(0));
+    }
+
+    #[test]
+    fn undo_after_another_promotion_returns_the_restored_file() {
+        let mut p = list(5, LoopMode::Off);
+        p.select(2);
+        p.queue_next(0);
+        let (index, _) = p.remove_current().unwrap();
+        let generation = p.generation();
+        p.queue_next(0);
+        let next = p.next(false).unwrap();
+        p.select(next);
+        let restored = p.restore_item(generation, index, "/v/2.mp4".into()).unwrap();
+        assert_eq!(p.items[restored].path, "/v/2.mp4");
+    }
+
+    #[test]
+    fn newer_priority_survives_undo() {
+        let mut p = list(4, LoopMode::Off);
+        let (index, _) = p.remove_current().unwrap();
+        p.queue_next(2);
+        let expected = p.items[2].id;
+        p.restore_item(p.generation(), index, "/v/0.mp4".into()).unwrap();
+        assert_eq!(p.next_up, Some(expected));
     }
 
 }

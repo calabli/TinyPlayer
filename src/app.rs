@@ -497,7 +497,7 @@ impl App {
     /// Keeps loop/shuffle on the queue in sync with saved settings.
     fn sync_playlist_settings(&mut self) {
         let s = &self.tracker.settings;
-        self.playlist.loop_mode = s.loop_mode;
+        self.playlist.set_loop_mode(s.loop_mode);
         if self.playlist.shuffle() != s.shuffle {
             self.playlist.set_shuffle(s.shuffle);
         }
@@ -728,6 +728,11 @@ impl eframe::App for App {
         // Finish every pane before the main tracker clears history on exit.
         self.multi.shut_down(gl);
         self.tracker.shutdown();
+        // Release mpv file handles and drain recycle workers under the same
+        // shutdown deadline. Interrupted renames are journaled for restart.
+        if let Some(player) = &self.player { player.stop(); }
+        self.settings_overlay.panel.finish_bin();
+        self.bin.finish();
         if let (Some(v), Some(gl)) = (self.video.take(), gl) {
             v.destroy(gl);
         }

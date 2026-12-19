@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use super::*;
+use crate::library::trash::PurgeOutcome;
 
 #[derive(Default)]
 struct Progress {
@@ -26,6 +27,7 @@ pub(super) struct Batch {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Failure {
+    Cleanup,
     Changed,
     Legacy,
     Missing,
@@ -47,6 +49,7 @@ impl Failure {
         match error.kind() {
             ErrorKind::InvalidData | ErrorKind::InvalidInput => Self::Changed,
             ErrorKind::Unsupported => Self::Legacy,
+            ErrorKind::WouldBlock => Self::Busy,
             ErrorKind::NotFound => Self::Missing,
             ErrorKind::PermissionDenied => Self::Denied,
             _ => Self::Other,
@@ -55,6 +58,7 @@ impl Failure {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Cleanup => tr("File deleted. Library cleanup pending."),
             Self::Changed => tr("The file changed. Check it before continuing."),
             Self::Legacy => tr("File identity unavailable. Restore and check the file first."),
             Self::Missing => tr("Item missing or disk disconnected"),
@@ -125,12 +129,13 @@ fn run_batch(lib: &Library, ids: Vec<i64>, op: Operation, status: &Progress) -> 
             break;
         }
         let result = match op {
-            Operation::Restore => lib.restore_from_bin(id).map(|_| true),
+            Operation::Restore => lib.restore_from_bin(id).map(|_| PurgeOutcome::Deleted),
             Operation::Purge => lib.purge_one(id),
         };
         match result {
-            Ok(true) => outcome.done += 1,
-            Ok(false) => outcome.failures.push((id, Failure::Missing)),
+            Ok(PurgeOutcome::CleanupPending) => outcome.failures.push((id, Failure::Cleanup)),
+            Ok(PurgeOutcome::Deleted) => outcome.done += 1,
+            Ok(PurgeOutcome::Missing) => outcome.failures.push((id, Failure::Missing)),
             Err(error) => {
                 eprintln!("Recycle bin entry {id}: {error}");
                 outcome.failures.push((id, Failure::classify(&error)));
@@ -194,6 +199,8 @@ impl Drop for Batch {
 }
 
 impl BinState {
+    pub(crate) fn finish_batch(&mut self) { self.batch.take(); }
+
     pub(super) fn start_batch(&mut self, ctx: &egui::Context, ids: Vec<i64>, op: Operation, now: f64) {
         if self.batch.is_some() || ids.is_empty() {
             return;
@@ -216,7 +223,9 @@ impl BinState {
         let text = match worker.join() {
             Ok(Ok(Outcome { done, failures })) => {
                 let failed = failures.len();
+                let pending = failures.iter().filter(|(_, reason)| *reason == Failure::Cleanup).count();
                 let result = match (batch.op, failed) {
+                    (Operation::Purge, _) if pending > 0 => tf("Deleted {} · cleanup pending {} · failed {}", &[&(done + pending), &pending, &(failed - pending)]),
                     (Operation::Restore, 0) => tf("Restored {} to where they were", &[&done]),
                     (Operation::Restore, _) => tf("Restored {}, {} couldn't be restored", &[&done, &failed]),
                     (Operation::Purge, 0) => tf("Deleted {} for good", &[&done]),
