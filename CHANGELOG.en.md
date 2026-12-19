@@ -4,6 +4,13 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.64
+
+- Added a final file identity check before permanent deletion and coordinated recycle bin operations across windows
+- Improved recovery after interrupted moves and restores. Library records are preserved when a file disappears unexpectedly, and pending cleanup is reported separately
+- Fixed undo playing the wrong video or overriding a newer Play Next request
+- Folder moves now use actual file sizes to match playback history. Some same-disk moves can proceed without an undo snapshot, with a warning
+
 ## 0.1.63
 
 - Fixed recycle bin records disappearing after a failed deletion and restart. Restore and check older files with unverified identities before deleting them
