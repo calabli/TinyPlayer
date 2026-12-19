@@ -4,6 +4,14 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.63
+
+- Fixed recycle bin records disappearing after a failed deletion and restart. Restore and check older files with unverified identities before deleting them
+- Videos can be restored if only their modification time changed. Review individual batch failures and retry them
+- Undo now runs in the background and restores playlist order, Play Next and the Repeat One queue
+- Fixed delayed folder scans restarting playback after the sleep timer expired
+- Folder scans during moves can be cancelled. Same-disk moves of folders containing symbolic links can now be undone
+
 ## 0.1.62
 
 - The recycle bin checks file identity to avoid deleting replacement files. Items added by earlier versions require manual cleanup
