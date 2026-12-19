@@ -148,6 +148,7 @@ pub struct LibraryView {
     index: HashMap<i64, usize>,
     cached: Cached,
     work: Work,
+    maintenance_warning: Option<&'static str>,
     lib: Option<Library>,
     videos: Vec<Video>,
     folders: Vec<Folder>,
@@ -202,7 +203,16 @@ impl LibraryView {
             index: HashMap::new(),
             cached: Cached::default(),
             work: Work::default(),
+            maintenance_warning: None,
         }
+    }
+
+    pub fn maintenance_status(&mut self, recovery: bool, cleanup: bool) {
+        self.maintenance_warning = match (recovery, cleanup) {
+            (true, _) => Some("Recycle bin recovery pending. Rescan to retry."),
+            (_, true) => Some("Recycle bin cleanup incomplete. Rescan to retry."),
+            _ => None,
+        };
     }
 
     pub fn scanned(&mut self, found: usize) {

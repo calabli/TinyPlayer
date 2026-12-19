@@ -1,0 +1,144 @@
+use super::tests::setup;
+use super::*;
+
+fn expired(name: &str) -> (Library, PathBuf, Entry) {
+    let (lib, dir) = setup(name);
+    let file = dir.join("media/a.mp4");
+    std::fs::write(&file, b"real").unwrap();
+    let entry = lib.move_to_bin(&file, 0.0).unwrap();
+    lib.db.execute("UPDATE trash SET deleted_at=0", []).unwrap();
+    (lib, dir, entry)
+}
+
+#[test]
+fn late_staging_is_excluded_even_after_the_startup_check() {
+    let (lib, _, entry) = expired("late-stage");
+    assert!(lib.recover_bin().unwrap());
+    lib.stage_purge(entry.id).unwrap();
+    assert_eq!(lib.purge_expired(7), 0);
+    assert!(lib.recover_bin().unwrap());
+    assert_eq!(lib.purge_expired(7), 0);
+    assert_eq!(lib.bin_entries().unwrap()[0].deleted_at, 0);
+    assert_eq!(std::fs::read(entry.stored).unwrap(), b"real");
+}
+
+#[test]
+fn unresolved_rename_does_not_change_history_or_block_other_expiry() {
+    let (lib, dir, entry) = expired("unrelated-expiry");
+    let file = dir.join("media/b.mp4");
+    std::fs::write(&file, b"other").unwrap();
+    let pending = lib.move_to_bin(&file, 0.0).unwrap();
+    lib.db.execute("UPDATE trash SET deleted_at=0", []).unwrap();
+    let stored = Path::new(&pending.stored);
+    RenameLog::open(&lib)
+        .unwrap()
+        .prepare(stored, &file, &crate::file_identity::file(stored).unwrap(), true)
+        .unwrap();
+    std::fs::write(stored, b"changed").unwrap();
+    assert!(!lib.recover_bin().unwrap());
+    assert_eq!(lib.purge_expired(7), 1);
+    assert!(!Path::new(&entry.stored).exists());
+    assert_eq!(lib.bin_entries().unwrap()[0].deleted_at, 0);
+    assert_eq!(std::fs::read(stored).unwrap(), b"changed");
+}
+
+#[test]
+fn mixed_version_logs_deduplicate_and_quarantine_conflicts() {
+    let (lib, dir, entry) = expired("mixed-versions");
+    let stored = Path::new(&entry.stored);
+    RenameLog::open(&lib).unwrap().prepare(stored, Path::new(&entry.original), "id", true).unwrap();
+    let db = rusqlite::Connection::open(dir.join("t.bin-renames.db")).unwrap();
+    for conflict in [false, true] {
+        db.execute_batch(
+            "CREATE TABLE renames(stored TEXT PRIMARY KEY, original TEXT, identity TEXT, restoring INTEGER);
+            INSERT INTO renames SELECT stored,original,identity,restoring FROM operations",
+        )
+        .unwrap();
+        if conflict {
+            db.execute("UPDATE renames SET original='different'", []).unwrap();
+        }
+        RenameLog::open(&lib).unwrap();
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, i64::from(conflict));
+    }
+    let b = dir.join("media/b.mp4");
+    std::fs::write(&b, b"unrelated").unwrap();
+    lib.move_to_bin(&b, 0.0).unwrap();
+    assert!(!lib.recover_bin().unwrap());
+    assert_eq!(lib.purge_expired(7), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_removes_only_a_registered_staging_directory() {
+    let (lib, _, entry) = expired("registered-dir");
+    lib.stage_purge(entry.id).unwrap();
+    lib.reserve_payload(entry.id).unwrap();
+    let stage = Library::purge_stage(&entry);
+    let private = stage.with_extension("private");
+    std::fs::rename(&stage, private.join("payload")).unwrap();
+    assert!(lib.recover_bin().unwrap());
+    assert!(!private.exists());
+    assert_eq!(std::fs::read(entry.stored).unwrap(), b"real");
+}
+
+#[test]
+fn scanner_honors_a_new_never_policy_while_waiting_for_recovery() {
+    // Isolate the real scanner and its default data directory from parallel tests.
+    const CHILD: &str = "TP_RETENTION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_, dir) = setup("scanner-child");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "library::trash::recovery_tests::scanner_honors_a_new_never_policy_while_waiting_for_recovery",
+            ])
+            .env(CHILD, "1")
+            .env("TINYPLAYER_DATA_DIR", &dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let db = Library::db_path();
+    let store = crate::history::Store::open(&db).unwrap();
+    let lib = Library::open(&db).unwrap();
+    let file = db.with_file_name("a.mp4");
+    std::fs::write(&file, b"test").unwrap();
+    let entry = lib.move_to_bin(&file, 0.0).unwrap();
+    lib.db.execute("UPDATE trash SET deleted_at=0", []).unwrap();
+    let mut settings = store.load_settings();
+    let mut scanner = crate::scanner::Scanner::spawn(eframe::egui::Context::default(), Some(settings.trash_days));
+    let guard = lib.purge_lock().unwrap();
+    scanner.scan();
+    settings.trash_days = 0;
+    assert!(store.save_settings(&settings, std::time::Duration::from_secs(1)));
+    drop(guard);
+    loop {
+        if let crate::scanner::Msg::Maintenance { recovery_pending, cleanup_failed } =
+            scanner.rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        {
+            assert!(!recovery_pending && !cleanup_failed);
+            break;
+        }
+    }
+    scanner.quit();
+    assert_eq!(std::fs::read(entry.stored).unwrap(), b"test");
+}
+
+#[test]
+fn interrupted_transaction_unwinds_before_recovery() {
+    let (lib, dir, entry) = expired("panic-stage");
+    let worker = std::thread::spawn(move || {
+        let lib = Library::open(&dir.join("t.db")).unwrap();
+        let _guard = lib.purge_lock().unwrap();
+        lib.stage_purge(entry.id).unwrap();
+        let tx = lib.write_transaction(BUSY_TIMEOUT).unwrap();
+        tx.execute("DELETE FROM trash", []).unwrap();
+        panic!("injected worker failure");
+    });
+    assert!(worker.join().is_err());
+    assert!(lib.recover_bin().unwrap());
+    assert_eq!(lib.bin_count(), 1);
+    assert_eq!(std::fs::read(entry.stored).unwrap(), b"real");
+}

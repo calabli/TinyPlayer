@@ -138,11 +138,11 @@ impl LibraryView {
     /// Shows what's running in the background. Returns the height it took.
     pub(super) fn status_bar(&self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) -> f32 {
         const H: f32 = 30.0;
-        if self.work.failed {
+        if self.work.failed || self.maintenance_warning.is_some() {
             let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - H), rect.max);
             p.rect_filled(bar, 0.0, theme::panel());
             p.text(pos2(bar.left() + 18.0, bar.center().y), Align2::LEFT_CENTER,
-                tr("Couldn't finish scanning the library"), FontId::proportional(12.0), theme::text_2());
+                self.maintenance_warning.map(tr).unwrap_or_else(|| tr("Couldn't finish scanning the library")), FontId::proportional(12.0), theme::text_2());
             return H;
         }
         let (text, fraction) = match (self.work.scanned, self.work.probing) {

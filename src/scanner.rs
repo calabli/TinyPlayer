@@ -2,10 +2,11 @@
 //! new files for duration/resolution/thumbnail. Never touches the UI thread
 //! except to send short status messages and ask for a repaint.
 
+mod maintenance;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -36,59 +37,69 @@ pub enum Msg {
     Scanning(usize),
     /// Thumbnail progress: (done, total).
     Probing(usize, usize),
+    Maintenance { recovery_pending: bool, cleanup_failed: bool },
     Failed,
     Idle,
 }
 
 pub struct Scanner {
     tx: Sender<Cmd>,
+    policy: Option<Arc<AtomicU32>>,
+    maintenance: Option<std::thread::JoinHandle<()>>,
     pub rx: Receiver<Msg>,
     quit: Arc<AtomicBool>,
 }
 
 impl Scanner {
     pub fn spawn(ctx: egui::Context, retention: Option<u32>) -> Self {
-        let (tx, cmd_rx) = mpsc::channel();
+        let (tx, requests) = mpsc::channel();
+        let (scans, cmd_rx) = mpsc::channel();
         let (msg_tx, rx) = mpsc::channel();
         let quit = Arc::new(AtomicBool::new(false));
+        let policy = retention.map(|days| Arc::new(AtomicU32::new(days)));
+        let maintenance = {
+            let (out, wake, stop, days) = (msg_tx.clone(), ctx.clone(), quit.clone(), policy.clone());
+            std::thread::Builder::new().name("bin-maintenance".into())
+                .spawn(move || maintenance::run(requests, scans, out, wake, stop, days))
+                .map_err(|err| {
+                    eprintln!("Cannot start recovery: {err}");
+                    let _ = msg_tx.send(Msg::Maintenance { recovery_pending: true, cleanup_failed: false });
+                }).ok()
+        };
         let stop = Arc::clone(&quit);
         std::thread::Builder::new()
             .name("library-scanner".into())
-            .spawn(move || worker(cmd_rx, msg_tx, ctx, stop, retention))
+            .spawn(move || worker(cmd_rx, msg_tx, ctx, stop))
             .expect("spawn scanner");
-        Self { tx, rx, quit }
+        Self { tx, rx, quit, policy, maintenance }
+    }
+
+    pub fn set_retention(&self, days: u32) {
+        if let Some(policy) = &self.policy { policy.store(days, Ordering::Release); }
     }
 
     pub fn scan(&self) {
         let _ = self.tx.send(Cmd::ScanAll);
     }
 
-    pub fn quit(&self) {
+    pub fn quit(&mut self) {
+        self.set_retention(0);
         self.quit.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Quit);
+        if let Some(worker) = self.maintenance.take() && worker.join().is_err() {
+            eprintln!("Recovery worker terminated unexpectedly");
+        }
     }
 }
 
-fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<AtomicBool>, mut retention: Option<u32>) {
+fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<AtomicBool>) {
     let send = |m: Msg| {
         let _ = out.send(m);
         ctx.request_repaint();
     };
     let mut library = None;
 
-    let mut retry = false;
-    'requests: loop {
-        let mut retry_only = false;
-        let cmd = if retry {
-            match cmds.recv_timeout(Duration::from_secs(15)) {
-                Ok(cmd) => cmd,
-                Err(RecvTimeoutError::Timeout) => { retry_only = true; Cmd::ScanAll },
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            let Ok(cmd) = cmds.recv() else { return };
-            cmd
-        };
+    'requests: while let Ok(cmd) = cmds.recv() {
         if matches!(cmd, Cmd::Quit) || quit.load(Ordering::Relaxed) {
             return;
         }
@@ -97,7 +108,6 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
                 Ok(Some(lib)) => library = Some(lib),
                 Ok(None) => return,
                 Err(err) => {
-                    retry = true;
                     eprintln!("Couldn't open the library for scanning: {err}");
                     send(Msg::Failed);
                     continue;
@@ -105,28 +115,17 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
             }
         }
         let Some(lib) = &library else { return };
-        // Recovery and scanning share one background queue. Never let a
-        // scanner catalog the intermediate path of a partially restored video.
-        retry = match lib.recover_bin() {
-            Ok(complete) => !complete,
-            Err(err) => {
-                eprintln!("Recycle bin recovery delayed: {err}");
-                retry = true;
-                send(Msg::Failed);
-                continue;
-            }
-        };
-        if retry && retry_only { continue; }
-        let protected = if retry {
-            send(Msg::Failed);
-            match lib.pending_bin_paths() {
-                Ok(paths) => paths,
-                Err(err) => { eprintln!("Cannot determine recovery paths: {err}"); continue; }
-            }
-        } else { HashSet::new() };
         let mut again = true;
         while again {
             again = false;
+            let protected = match lib.pending_bin_paths() {
+                Ok(paths) => paths,
+                Err(err) => {
+                    eprintln!("Cannot determine recovery paths: {err}");
+                    send(Msg::Failed);
+                    continue 'requests;
+                }
+            };
             match recover_moves(lib, &quit).and_then(|()| walk_all(lib, &send, &quit, &protected)) {
                 Ok(true) => return,
                 Ok(false) => {}
@@ -136,9 +135,6 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
                     send(Msg::Failed);
                     continue 'requests;
                 }
-            }
-            if !retry && let Some(days) = retention.take() {
-                lib.purge_expired(days);
             }
             send(Msg::Changed);
             let pending = lib.pending_probe();

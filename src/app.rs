@@ -642,6 +642,7 @@ impl eframe::App for App {
                 ScanMsg::Changed => self.library.mark_dirty(),
                 ScanMsg::Scanning(found) => self.library.scanned(found),
                 ScanMsg::Probing(done, total) => self.library.probed(done, total),
+                ScanMsg::Maintenance { recovery_pending, cleanup_failed } => self.library.maintenance_status(recovery_pending, cleanup_failed),
                 ScanMsg::Failed => self.library.scan_failed(),
                 ScanMsg::Idle => self.library.scan_finished(),
             }

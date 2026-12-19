@@ -402,10 +402,11 @@ fn draw_rows(ui: &mut egui::Ui, st: &mut BinState, body: Rect, visible: &[Entry]
                         let nf = FontId::proportional(11.5);
                         p.text(pos2(rc.size_right, r.center().y), Align2::RIGHT_CENTER, size_text(e.size), nf.clone(), theme::text_2());
                         p.text(pos2(rc.when_right, r.center().y), Align2::RIGHT_CENTER, ago_text(now_secs - e.deleted_at), nf.clone(), theme::text_2());
-                        let (left_text, left_color) = if settings.trash_days == 0 {
+                        let (left_text, left_color) = if settings.trash_days == 0 || !e.verified {
                             ("—".to_string(), theme::text_3())
                         } else {
-                            let left = (i64::from(settings.trash_days) * 86_400 - (now_secs - e.deleted_at)).max(0);
+                            let since = e.deleted_at.max(e.recovered_at.unwrap_or_default());
+                            let left = (i64::from(settings.trash_days) * 86_400 - (now_secs - since)).max(0);
                             let days = (left + 86_399) / 86_400;
                             let text = if days <= 1 { tr("Today").to_string() } else { tf("{} days", &[&days]) };
                             (text, if days <= 3 { ORANGE } else { theme::text_3() })
@@ -659,7 +660,7 @@ mod tests {
         for id in 1..=3 {
             state.entries.push(Entry {
                 id, original: format!("video{id}"), stored: String::new(), size: id * 100,
-                duration: 0.0, thumb: None, deleted_at: 0, verified: true,
+                duration: 0.0, thumb: None, deleted_at: 0, recovered_at: None, verified: true,
             });
             state.selected.insert(id);
         }

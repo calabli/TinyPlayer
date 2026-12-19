@@ -1,6 +1,40 @@
 //! Permanent deletion and reconciliation after an interrupted purge.
 use super::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+
+struct Expiry<'a> {
+    policy: &'a AtomicU32,
+    log: RenameLog,
+}
+
+impl Library {
+    fn retention_cutoff(&self, policy: &AtomicU32) -> io::Result<Option<i64>> {
+        let saved: Option<String> = self
+            .db
+            .query_row("SELECT v FROM settings WHERE k='trash_days'", [], |r| r.get(0))
+            .optional()
+            .map_err(to_io)?;
+        let local = policy.load(Ordering::Acquire);
+        let days = match saved {
+            Some(value) => value.parse::<u32>().unwrap_or(0),
+            None => local,
+        };
+        // During a settings write, prefer the more protective policy.
+        if days == 0 || local == 0 {
+            return Ok(None);
+        }
+        Ok(Some(now_secs() - i64::from(days.max(local)) * 86400))
+    }
+
+    fn eligible(&self, entry: &Entry, expiry: &Expiry<'_>) -> io::Result<bool> {
+        let Some(limit) = self.retention_cutoff(expiry.policy)? else { return Ok(false) };
+        if entry.deleted_at >= limit || expiry.log.pending(&entry.stored)? {
+            return Ok(false);
+        }
+        Ok(entry.recovered_at.is_none_or(|at| at < limit))
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum PurgeOutcome {
@@ -39,11 +73,14 @@ impl Library {
         self.purge_batch(ids, None)
     }
 
-    fn purge_batch(&self, ids: &[i64], cutoff: Option<i64>) -> (usize, usize) {
+    fn purge_batch(&self, ids: &[i64], expiry: Option<&Expiry<'_>>) -> (usize, usize) {
         let mut deleted = 0;
         let mut failed = 0;
         for &id in ids {
-            match self.purge_checked(id, cutoff) {
+            if expiry.is_some_and(|e| e.policy.load(Ordering::Acquire) == 0) {
+                break;
+            }
+            match self.purge_checked(id, expiry) {
                 Ok(PurgeOutcome::Deleted) => {}
                 Ok(PurgeOutcome::CleanupPending) => {
                     failed += 1;
@@ -75,11 +112,11 @@ impl Library {
         self.purge_checked(id, None)
     }
 
-    fn purge_checked(&self, id: i64, cutoff: Option<i64>) -> io::Result<PurgeOutcome> {
+    fn purge_checked(&self, id: i64, expiry: Option<&Expiry<'_>>) -> io::Result<PurgeOutcome> {
         let _guard = self.purge_lock()?;
-        if let Some(limit) = cutoff {
+        if let Some(policy) = expiry {
             let Some((entry, _)) = self.bin_entry(id).map_err(to_io)? else { return Ok(PurgeOutcome::Missing) };
-            if entry.deleted_at >= limit || RenameLog::open(self)?.pending(&entry.stored)? {
+            if !self.eligible(&entry, policy)? {
                 return Ok(PurgeOutcome::Missing);
             }
         }
@@ -92,13 +129,20 @@ impl Library {
             if self.bin_entry(id).map_err(to_io)?.is_none() {
                 return Ok(PurgeOutcome::Missing);
             }
+            if expiry.is_some() {
+                return Ok(PurgeOutcome::Missing);
+            }
             self.reconcile_purge(id)?;
             if self.bin_entry(id).map_err(to_io)?.is_none() {
                 return Ok(PurgeOutcome::Deleted);
             }
             self.db.execute("INSERT INTO pending_purge SELECT id FROM trash WHERE id=?1", [id]).map_err(to_io)?;
         }
-        let result = self.stage_purge(id).and_then(|()| self.unlink_staged(id));
+        let result = self.stage_purge(id).and_then(|()| {
+            #[cfg(unix)]
+            self.reserve_payload(id)?;
+            self.unlink_staged(id, expiry)
+        });
         if result.is_err()
             && let Err(err) = self.reconcile_purge(id)
         {
@@ -149,7 +193,40 @@ impl Library {
         Ok(stage.with_extension(extension).join("payload"))
     }
 
-    fn unlink_staged(&self, id: i64) -> io::Result<PurgeOutcome> {
+    #[cfg(unix)]
+    pub(super) fn reserve_payload(&self, id: i64) -> io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let (entry, _) = self.bin_entry(id).map_err(to_io)?.ok_or(io::ErrorKind::NotFound)?;
+        let payload = self.payload_path(&Self::purge_stage(&entry), id)?;
+        let dir = payload.parent().unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        let meta = dir.symlink_metadata()?;
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO bin_directories VALUES (?1,?2,?3)",
+                params![id, meta.dev() as i64, meta.ino() as i64],
+            )
+            .map_err(to_io)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn owns_directory(&self, id: i64, dir: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = dir.symlink_metadata() else { return Ok(false) };
+        if !meta.is_dir() {
+            return Ok(false);
+        }
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bin_directories WHERE id=?1 AND device=?2 AND inode=?3)",
+                params![id, meta.dev() as i64, meta.ino() as i64],
+                |r| r.get(0),
+            )
+            .map_err(to_io)
+    }
+
+    fn unlink_staged(&self, id: i64, expiry: Option<&Expiry<'_>>) -> io::Result<PurgeOutcome> {
         let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
         let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? else { return Ok(PurgeOutcome::Missing) };
         let stage = Self::purge_stage(&entry);
@@ -159,7 +236,22 @@ impl Library {
         }
         // Execute all fallible catalog statements before the irreversible step.
         let payload = self.payload_path(&stage, id)?;
+        #[cfg(unix)]
+        if !self.owns_directory(id, payload.parent().unwrap())? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // The write transaction excludes concurrent settings commits.
+        if let Some(policy) = expiry
+            && !self.eligible(&entry, policy)?
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.forget_purged(&entry, video_id).map_err(to_io)?;
+        if let Some(policy) = expiry
+            && !self.eligible(&entry, policy)?
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         unlink_checked(&stage, &expected, &payload)?;
         if let Err(err) = tx.commit() {
             eprintln!("Purge {id} needs database cleanup: {err}");
@@ -195,11 +287,19 @@ impl Library {
                 crate::file_move::rename_exclusive(&private, &stage)?;
             }
 
+            #[cfg(unix)]
+            if self.owns_directory(id, private.parent().unwrap())? {
+                std::fs::remove_dir(private.parent().unwrap())?;
+            }
+            tx.execute("DELETE FROM bin_directories WHERE id=?1", [id]).map_err(to_io)?;
             if stage.try_exists()? {
                 self.verify_stored(&entry, &stage, false)?;
                 crate::file_move::rename_exclusive(&stage, stored)?;
-                tx.execute("UPDATE trash SET deleted_at=?1 WHERE id=?2", params![now_secs(), id])
-                    .map_err(to_io)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO bin_protection(recovered_at,id) VALUES (?1,?2)",
+                    params![now_secs(), id],
+                )
+                .map_err(to_io)?;
             } else if staged && !stored.try_exists()? {
                 if !deleted {
                     // Absence alone cannot distinguish a crash from an external move.
@@ -214,10 +314,17 @@ impl Library {
         tx.commit().map_err(to_io)
     }
 
-    pub(crate) fn recover_bin(&self) -> io::Result<bool> {
+    pub(crate) fn recover_operations(&self) -> io::Result<Recovery> {
         let _guard = self.purge_lock()?;
-        let renames = self.recover_renames_locked()?;
-        Ok(self.recover_purges_locked()? && renames)
+        let mut report = Recovery::default();
+        self.recover_renames_locked(&mut report)?;
+        self.recover_purges_locked(&mut report)?;
+        Ok(report)
+    }
+
+    #[cfg(test)]
+    pub(super) fn recover_bin(&self) -> io::Result<bool> {
+        Ok(!self.recover_operations()?.pending)
     }
 
     #[cfg(test)]
@@ -225,24 +332,25 @@ impl Library {
         let _ = self.recover_bin();
     }
 
-    fn recover_purges_locked(&self) -> io::Result<bool> {
+    fn recover_purges_locked(&self, report: &mut Recovery) -> io::Result<()> {
         let ids: Vec<i64> = self
             .db
             .prepare("SELECT id FROM pending_purge")
             .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
             .map_err(to_io)?;
-        let mut complete = true;
         for id in ids {
             if let Err(err) = self.reconcile_purge(id) {
                 eprintln!("Couldn't reconcile purge {id}: {err}");
-                complete = false;
+                report.defer(&err);
             }
         }
-        Ok(complete)
+        Ok(())
     }
 
     fn forget_purged(&self, entry: &Entry, video_id: Option<i64>) -> rusqlite::Result<()> {
         let tx = &self.db;
+        tx.execute("DELETE FROM bin_directories WHERE id=?1", [entry.id])?;
+        tx.execute("DELETE FROM bin_protection WHERE id=?1", [entry.id])?;
         tx.execute("DELETE FROM purge_attempts WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM trash_identity WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
@@ -265,29 +373,32 @@ impl Library {
         Ok(())
     }
 
-    /// Empties what has been in the bin longer than `days` (0 keeps it all).
+    #[cfg(test)]
     pub fn purge_expired(&self, days: u32) -> usize {
-        if days == 0 {
-            return 0;
-        }
-        let cutoff = now_secs() - i64::from(days) * 86_400;
+        self.expire_bin(&AtomicU32::new(days)).unwrap().0
+    }
+
+    pub(crate) fn expire_bin(&self, policy: &AtomicU32) -> io::Result<(usize, usize)> {
+        let Some(cutoff) = self.retention_cutoff(policy)? else { return Ok((0, 0)) };
         let ids: Vec<i64> = self
             .db
-            .prepare("SELECT id FROM trash JOIN trash_identity USING(id) WHERE deleted_at < ?1")
+            .prepare(
+                "SELECT id FROM trash JOIN trash_identity USING(id)
+            WHERE deleted_at < ?1 AND id NOT IN (SELECT id FROM pending_purge)",
+            )
             .and_then(|mut q| q.query_map([cutoff], |r| r.get(0))?.collect())
-            .unwrap_or_else(|e| {
-                eprintln!("Cannot read expired entries: {e}");
-                Vec::new()
-            });
-        self.purge_batch(&ids, Some(cutoff)).0
+            .map_err(to_io)?;
+        if ids.is_empty() {
+            return Ok((0, 0));
+        }
+        let expiry = Expiry { policy, log: RenameLog::open(self)? };
+        Ok(self.purge_batch(&ids, Some(&expiry)))
     }
 }
 
 #[cfg(unix)]
 fn unlink_checked(stage: &Path, expected: &str, payload: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     let dir = payload.parent().unwrap();
-    std::fs::DirBuilder::new().mode(0o700).create(dir)?;
     let owned = same_file::Handle::from_path(dir)?;
     let result = (|| {
         crate::file_move::rename_exclusive(stage, payload)?;
@@ -346,6 +457,7 @@ mod tests {
         let identity = crate::file_identity::file(&stage).unwrap();
         std::fs::rename(&stage, dir.join("backup")).unwrap();
         std::fs::write(&stage, b"fake").unwrap();
+        std::fs::create_dir_all(dir.join("private")).unwrap();
         assert!(unlink_checked(&stage, &identity, &dir.join("private/payload")).is_err());
         assert_eq!(std::fs::read(stage).unwrap(), b"fake");
     }

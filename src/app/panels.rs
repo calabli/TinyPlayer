@@ -120,6 +120,7 @@ impl App {
             self.updates.checker.check(&ctx);
         }
         if act.settings_changed && self.tracker.settings != before {
+            self.scanner.set_retention(self.tracker.settings.trash_days);
             self.tracker.save_settings();
             crate::i18n::set_language(&self.tracker.settings.language);
             self.sync_playlist_settings();

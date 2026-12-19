@@ -15,6 +15,21 @@ mod rename_log;
 use rename_log::RenameLog;
 pub(crate) use purge::PurgeOutcome;
 
+#[derive(Default)]
+pub(crate) struct Recovery {
+    pub pending: bool,
+    pub retry: bool,
+}
+
+impl Recovery {
+    fn defer(&mut self, err: &std::io::Error) {
+        use std::io::ErrorKind;
+        self.pending = true;
+        self.retry |= !matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::InvalidInput
+            | ErrorKind::AlreadyExists | ErrorKind::PermissionDenied | ErrorKind::Unsupported);
+    }
+}
+
 use rusqlite::{OptionalExtension, params};
 
 use super::{BUSY_TIMEOUT, Library, display_path, now_secs};
@@ -46,6 +61,8 @@ pub(super) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     // Library can also be opened by itself, before the history store.
     db.execute_batch("CREATE TABLE IF NOT EXISTS trash_identity (
         id INTEGER PRIMARY KEY, identity TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS bin_directories(id INTEGER PRIMARY KEY, device INTEGER NOT NULL, inode INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS bin_protection (id INTEGER PRIMARY KEY, recovered_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS deleted_purge (id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS purge_attempts (id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS staged_purge (id INTEGER PRIMARY KEY);
@@ -77,6 +94,7 @@ pub struct Entry {
     pub duration: f64,
     pub thumb: Option<String>,
     pub deleted_at: i64,
+    pub recovered_at: Option<i64>,
     pub verified: bool,
 }
 
@@ -203,17 +221,17 @@ impl Library {
         // Isolate the history even when a replacement has exactly the same size.
         let title = Path::new(original).file_stem().unwrap_or_default().to_string_lossy();
         Self::transfer_history(tx, source, &bin_key, "", &title)?;
-        Ok(Entry { id, original: original.to_owned(), stored, size, duration, thumb, deleted_at, verified: true })
+        Ok(Entry { id, original: original.to_owned(), stored, size, duration, thumb, deleted_at, recovered_at: None, verified: true })
     }
 
     /// Everything in the bin, most recently deleted first.
     pub fn bin_entries(&self) -> rusqlite::Result<Vec<Entry>> {
         let mut stmt = self.db.prepare(
-            "SELECT id, original, stored, size, duration, thumb, deleted_at, EXISTS(SELECT 1 FROM trash_identity i WHERE i.id=trash.id) FROM trash ORDER BY deleted_at DESC, id DESC",
+            "SELECT id, original, stored, size, duration, thumb, deleted_at, EXISTS(SELECT 1 FROM trash_identity i WHERE i.id=trash.id), (SELECT recovered_at FROM bin_protection b WHERE b.id=trash.id) FROM trash ORDER BY deleted_at DESC, id DESC",
         )?;
         stmt.query_map([], |r| Ok(Entry {
             id: r.get(0)?, original: r.get(1)?, stored: r.get(2)?, size: r.get(3)?,
-            duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?, verified: r.get(7)?,
+            duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?, verified: r.get(7)?, recovered_at: r.get(8)?,
         }))?.collect()
     }
 
@@ -224,11 +242,11 @@ impl Library {
 
     fn bin_entry(&self, id: i64) -> rusqlite::Result<Option<(Entry, Option<i64>)>> {
         self.db.query_row(
-            "SELECT id, original, stored, size, duration, thumb, deleted_at, video_id, EXISTS(SELECT 1 FROM trash_identity i WHERE i.id=trash.id) FROM trash WHERE id = ?1",
+            "SELECT id, original, stored, size, duration, thumb, deleted_at, video_id, EXISTS(SELECT 1 FROM trash_identity i WHERE i.id=trash.id), (SELECT recovered_at FROM bin_protection b WHERE b.id=trash.id) FROM trash WHERE id = ?1",
             [id],
             |r| Ok((Entry {
                 id: r.get(0)?, original: r.get(1)?, stored: r.get(2)?, size: r.get(3)?,
-                duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?, verified: r.get(8)?,
+                duration: r.get(4)?, thumb: r.get(5)?, deleted_at: r.get(6)?, verified: r.get(8)?, recovered_at: r.get(9)?,
             }, r.get(7)?)),
         ).optional()
     }
@@ -325,6 +343,7 @@ impl Library {
         }
         Self::transfer_history(tx, &format!("bin:{}", entry.stored), &key, &path, &title)?;
         tx.execute("DELETE FROM trash_identity WHERE id = ?1", [entry.id])?;
+        tx.execute("DELETE FROM bin_protection WHERE id=?1", [entry.id])?;
         tx.execute("DELETE FROM purge_attempts WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM staged_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
@@ -397,7 +416,7 @@ fn disk_bin(_file: &Path, _data: Option<&Path>) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    fn setup(name: &str) -> (Library, PathBuf) {
+    pub(super) fn setup(name: &str) -> (Library, PathBuf) {
         let dir = std::env::temp_dir().join(format!("tp-bin-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("media")).unwrap();
@@ -956,5 +975,7 @@ mod tests {
         assert!(lib.recover_bin().unwrap());
         assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
     }
-
 }
+
+#[cfg(test)]
+mod recovery_tests;
