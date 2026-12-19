@@ -4,6 +4,13 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.66
+
+- The recycle bin rechecks retention before deleting videos so switching to Never stops queued cleanup
+- Videos recovered after an interruption keep their original deletion date and receive a full new retention period
+- Recovery and cleanup no longer wait for playback or library scans to finish. Errors appear separately and unrelated videos can still expire on schedule
+- Improved compatibility with older recovery logs so conflicting records no longer block unrelated file operations
+
 ## 0.1.65
 
 - Interrupted recycle bin operations are recovered before library scans. Videos returned to the bin after an interrupted restore get a fresh retention period to prevent immediate deletion
