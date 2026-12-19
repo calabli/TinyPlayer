@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.65
+
+- Interrupted recycle bin operations are recovered before library scans. Videos returned to the bin after an interrupted restore get a fresh retention period to prevent immediate deletion
+- Recycle bin operations retry when another window holds the lock. Deletion retries use separate temporary folders
+- Fixed undo losing playlist order or Play Next when pressing Previous at the start of the queue or Next at the end
+
 ## 0.1.64
 
 - Added a final file identity check before permanent deletion and coordinated recycle bin operations across windows
