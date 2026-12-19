@@ -687,7 +687,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn special_file_allows_rename_without_unsafe_undo() {
-        let dir = temp("socket");
+        // sockaddr_un limits the entire path, including TMPDIR.
+        let dir = PathBuf::from(format!("/tmp/tp-socket-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
         let from = dir.join("src");
         let dest = dir.join("to");
         fs::create_dir_all(&from).unwrap();
@@ -697,6 +700,8 @@ mod tests {
         let (to, _, snapshot) = move_folder(&from, &dest, None, None, &false.into(), &tx).unwrap();
         assert!(snapshot.is_none());
         assert!(to.join("sock").exists());
+        drop(_socket);
+        fs::remove_dir_all(dir).unwrap();
     }
 
 }

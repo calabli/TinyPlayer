@@ -112,7 +112,10 @@ impl App {
         let db = Library::db_path();
         let original = path.clone();
         let spawned = std::thread::Builder::new().name("move-to-bin".into()).spawn(move || {
-            let result = move_with_retries(&db, &path, duration, &source);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                move_with_retries(&db, &path, duration, &source)
+            }))
+            .unwrap_or_else(|_| Err(tr("Recycle bin task failed").to_owned()));
             // A failed move may mean a different file now occupies this path.
             let index =
                 index.filter(|_| result.is_ok() || bin_source(Path::new(&path)).is_ok_and(|s| s == source));
@@ -132,7 +135,16 @@ impl App {
 
     /// Takes in finished moves: a prompt to undo, or the reason it failed.
     pub(super) fn poll_bin(&mut self, ctx: &egui::Context) {
-        self.bin.workers.retain(|worker| !worker.is_finished());
+        let mut i = 0;
+        while i < self.bin.workers.len() {
+            if self.bin.workers[i].is_finished() {
+                if self.bin.workers.swap_remove(i).join().is_err() {
+                    self.show_osd(ctx, tr("Recycle bin task failed"));
+                }
+            } else {
+                i += 1;
+            }
+        }
         if let Some(rx) = &self.bin.restoring {
             match rx.try_recv() {
                 Ok(done) => {

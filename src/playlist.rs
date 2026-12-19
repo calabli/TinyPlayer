@@ -324,7 +324,6 @@ impl Playlist {
     /// own (as opposed to the user pressing "next").
     pub fn next(&mut self, auto: bool) -> Option<usize> {
         let cur = self.current?;
-        self.removed = None;
         if self.loop_mode != LoopMode::One {
             self.repeat_queue.clear();
         }
@@ -335,16 +334,20 @@ impl Playlist {
             } else {
                 self.repeat_after_insert = None;
             }
+            self.removed = None;
             return Some(self.insert_next(cur, queued));
         }
         if let Some(id) = self.repeat_queue.pop_front() && let Some(queued) = self.index_of(id) {
             self.repeat_after_insert.get_or_insert(self.items[cur].id);
+            self.removed = None;
             self.current = Some(queued);
             return self.current;
         }
         let repeat = self.repeat_after_insert.take();
         if auto && self.loop_mode == LoopMode::One {
-            self.current = Some(repeat.and_then(|id| self.index_of(id)).unwrap_or(cur));
+            let next = repeat.and_then(|id| self.index_of(id)).unwrap_or(cur);
+            if next != cur { self.removed = None; }
+            self.current = Some(next);
             return self.current;
         }
         let pos = self.order_pos(cur);
@@ -359,13 +362,13 @@ impl Playlist {
         } else {
             return None;
         };
+        self.removed = None;
         self.current = Some(self.order_at(next_pos));
         self.current
     }
 
     pub fn prev(&mut self) -> Option<usize> {
         let cur = self.current?;
-        self.removed = None;
         let pos = self.order_pos(cur);
         let n = self.items.len();
         let prev_pos = if pos > 0 {
@@ -376,6 +379,7 @@ impl Playlist {
             return None;
         };
         self.repeat_queue.clear();
+        self.removed = None;
         self.current = Some(self.order_at(prev_pos));
         self.repeat_after_insert = None;
         self.current
@@ -938,6 +942,31 @@ mod tests {
         let expected = p.items[2].id;
         p.restore_item(p.generation(), index, "/v/0.mp4".into()).unwrap();
         assert_eq!(p.next_up, Some(expected));
+    }
+
+    #[test]
+    fn failed_previous_does_not_discard_undo_order() {
+        let mut p = list(4, LoopMode::Off);
+        let initial = p.items.clone();
+        p.queue_next(3);
+        let (i, _) = p.remove_current().unwrap();
+        assert_eq!(p.prev(), None);
+        p.restore_item(p.generation(), i, "/v/0.mp4".into()).unwrap();
+        assert_eq!(p.items, initial);
+        assert_eq!(p.next_up(), Some(3));
+    }
+
+    #[test]
+    fn reaching_the_end_preserves_undo_priority() {
+        for auto in [false, true] {
+            let mut p = list(4, LoopMode::Off);
+            p.select(2);
+            p.queue_next(3);
+            let (i, _) = p.remove_current().unwrap();
+            assert_eq!(p.next(auto), None);
+            p.restore_item(p.generation(), i, "/v/2.mp4".into()).unwrap();
+            assert_eq!(p.next_up(), Some(3));
+        }
     }
 
 }

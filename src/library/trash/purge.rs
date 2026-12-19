@@ -20,6 +20,13 @@ impl Library {
             .create(true)
             .truncate(false)
             .open(Path::new(path).with_extension("bin.lock"))?;
+        for delay in [10, 20, 40, 80, 160] {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(delay)),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
         lock.try_lock().map_err(io::Error::from)?;
         Ok(lock)
     }
@@ -27,11 +34,16 @@ impl Library {
     /// Deletes these videos for good, with their library rows. Returns how
     /// many were deleted and how many couldn't be, such as on a disk that's
     /// unplugged. Ones no longer in the bin count as neither.
+    #[cfg(test)]
     pub fn purge_from_bin(&self, ids: &[i64]) -> (usize, usize) {
+        self.purge_batch(ids, None)
+    }
+
+    fn purge_batch(&self, ids: &[i64], cutoff: Option<i64>) -> (usize, usize) {
         let mut deleted = 0;
         let mut failed = 0;
         for &id in ids {
-            match self.purge_one(id) {
+            match self.purge_checked(id, cutoff) {
                 Ok(PurgeOutcome::Deleted) => {}
                 Ok(PurgeOutcome::CleanupPending) => {
                     failed += 1;
@@ -60,7 +72,17 @@ impl Library {
     // pending_purge is intent only (including pre-upgrade rows). Only a
     // committed staged_purge proves that a verified file entered staging.
     pub(crate) fn purge_one(&self, id: i64) -> io::Result<PurgeOutcome> {
+        self.purge_checked(id, None)
+    }
+
+    fn purge_checked(&self, id: i64, cutoff: Option<i64>) -> io::Result<PurgeOutcome> {
         let _guard = self.purge_lock()?;
+        if let Some(limit) = cutoff {
+            let Some((entry, _)) = self.bin_entry(id).map_err(to_io)? else { return Ok(PurgeOutcome::Missing) };
+            if entry.deleted_at >= limit || RenameLog::open(self)?.pending(&entry.stored)? {
+                return Ok(PurgeOutcome::Missing);
+            }
+        }
         if self
             .db
             .execute("INSERT OR IGNORE INTO pending_purge SELECT id FROM trash WHERE id=?1", [id])
@@ -92,6 +114,14 @@ impl Library {
         let expected = self.verify_stored(&entry, stored, true)?;
         let stage = Self::purge_stage(&entry);
         tx.execute("INSERT INTO staged_purge VALUES (?1)", [id]).map_err(to_io)?;
+        // Keep the attempt number across rollbacks of the unlink phase. A
+        // directory with unknown ownership must never block a subsequent retry.
+        tx.execute(
+            "INSERT INTO purge_attempts VALUES (?1, 1)
+            ON CONFLICT(id) DO UPDATE SET attempt=attempt+1",
+            [id],
+        )
+        .map_err(to_io)?;
         tx.execute("INSERT OR IGNORE INTO pending_purge VALUES (?1)", [id]).map_err(to_io)?;
         crate::file_move::rename_exclusive(stored, &stage)?;
         let result = crate::file_identity::file(&stage).and_then(|actual| {
@@ -107,6 +137,18 @@ impl Library {
         Ok(())
     }
 
+    fn payload_path(&self, stage: &Path, id: i64) -> io::Result<PathBuf> {
+        let attempt: i64 = self
+            .db
+            .query_row("SELECT attempt FROM purge_attempts WHERE id=?1", [id], |row| row.get(0))
+            .optional()
+            .map_err(to_io)?
+            .unwrap_or(1);
+        // Existing v0.1.64 journals used an unnumbered staging directory.
+        let extension = if attempt == 1 { "private".to_owned() } else { format!("private-{attempt}") };
+        Ok(stage.with_extension(extension).join("payload"))
+    }
+
     fn unlink_staged(&self, id: i64) -> io::Result<PurgeOutcome> {
         let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
         let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? else { return Ok(PurgeOutcome::Missing) };
@@ -116,8 +158,9 @@ impl Library {
             return Err(io::ErrorKind::Interrupted.into());
         }
         // Execute all fallible catalog statements before the irreversible step.
+        let payload = self.payload_path(&stage, id)?;
         self.forget_purged(&entry, video_id).map_err(to_io)?;
-        unlink_checked(&stage, &expected)?;
+        unlink_checked(&stage, &expected, &payload)?;
         if let Err(err) = tx.commit() {
             eprintln!("Purge {id} needs database cleanup: {err}");
             if let Err(e) = self.db.execute("INSERT OR IGNORE INTO deleted_purge VALUES (?1)", [id]) {
@@ -133,7 +176,7 @@ impl Library {
         Ok(PurgeOutcome::Deleted)
     }
 
-    fn reconcile_purge(&self, id: i64) -> io::Result<()> {
+    pub(super) fn reconcile_purge(&self, id: i64) -> io::Result<()> {
         let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
         let deleted = tx.execute("DELETE FROM deleted_purge WHERE id=?1", [id]).map_err(to_io)? == 1;
         let staged = tx.execute("DELETE FROM staged_purge WHERE id=?1", [id]).map_err(to_io)? == 1;
@@ -141,15 +184,22 @@ impl Library {
         if let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? {
             let stored = Path::new(&entry.stored);
             let stage = Self::purge_stage(&entry);
-            let private = private_path(&stage);
-            if private.try_exists()? {
+            let private = self.payload_path(&stage, id)?;
+            // Old releases left no proof of ownership of the containing
+            // directory. Recover only a verified payload and leave the directory alone.
+            if staged && !stage.try_exists()? && private.try_exists()? {
+                if !private.parent().unwrap().symlink_metadata()?.is_dir() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 self.verify_stored(&entry, &private, false)?;
                 crate::file_move::rename_exclusive(&private, &stage)?;
             }
-            let _ = std::fs::remove_dir(private.parent().unwrap());
+
             if stage.try_exists()? {
                 self.verify_stored(&entry, &stage, false)?;
                 crate::file_move::rename_exclusive(&stage, stored)?;
+                tx.execute("UPDATE trash SET deleted_at=?1 WHERE id=?2", params![now_secs(), id])
+                    .map_err(to_io)?;
             } else if staged && !stored.try_exists()? {
                 if !deleted {
                     // Absence alone cannot distinguish a crash from an external move.
@@ -164,25 +214,36 @@ impl Library {
         tx.commit().map_err(to_io)
     }
 
+    pub(crate) fn recover_bin(&self) -> io::Result<bool> {
+        let _guard = self.purge_lock()?;
+        let renames = self.recover_renames_locked()?;
+        Ok(self.recover_purges_locked()? && renames)
+    }
+
+    #[cfg(test)]
     pub(super) fn recover_purges(&self) {
-        let Ok(_guard) = self.purge_lock() else { return };
+        let _ = self.recover_bin();
+    }
+
+    fn recover_purges_locked(&self) -> io::Result<bool> {
         let ids: Vec<i64> = self
             .db
             .prepare("SELECT id FROM pending_purge")
             .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
-            .unwrap_or_else(|e| {
-                eprintln!("Cannot read pending purges: {e}");
-                Vec::new()
-            });
+            .map_err(to_io)?;
+        let mut complete = true;
         for id in ids {
             if let Err(err) = self.reconcile_purge(id) {
                 eprintln!("Couldn't reconcile purge {id}: {err}");
+                complete = false;
             }
         }
+        Ok(complete)
     }
 
     fn forget_purged(&self, entry: &Entry, video_id: Option<i64>) -> rusqlite::Result<()> {
         let tx = &self.db;
+        tx.execute("DELETE FROM purge_attempts WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM trash_identity WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
@@ -218,59 +279,37 @@ impl Library {
                 eprintln!("Cannot read expired entries: {e}");
                 Vec::new()
             });
-        self.purge_from_bin(&ids).0
+        self.purge_batch(&ids, Some(cutoff)).0
     }
-}
-
-/// Empties expired videos in the background, on a connection of its own.
-pub fn purge_expired_in_background(days: u32) {
-    if let Err(error) = std::thread::Builder::new().name("recycle-bin".into()).spawn(move || {
-        // Startup has enough to do first.
-        std::thread::sleep(Duration::from_secs(5));
-        match Library::open(&Library::db_path()) {
-            Ok(lib) => {
-                if let Err(err) = lib.recover_renames() {
-                    eprintln!("Bin rename recovery deferred: {err}");
-                }
-                lib.recover_purges();
-                lib.purge_expired(days);
-            }
-            Err(e) => eprintln!("Cannot open recycle bin: {e}"),
-        }
-    }) {
-        eprintln!("Cannot start recycle bin cleanup: {error}");
-    }
-}
-
-fn private_path(stage: &Path) -> PathBuf {
-    stage.with_extension("private").join("payload")
 }
 
 #[cfg(unix)]
-fn unlink_checked(stage: &Path, expected: &str) -> io::Result<()> {
+fn unlink_checked(stage: &Path, expected: &str, payload: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    let payload = private_path(stage);
     let dir = payload.parent().unwrap();
     std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+    let owned = same_file::Handle::from_path(dir)?;
     let result = (|| {
-        crate::file_move::rename_exclusive(stage, &payload)?;
-        let deleted = crate::file_identity::file(&payload).and_then(|actual| {
+        crate::file_move::rename_exclusive(stage, payload)?;
+        let deleted = crate::file_identity::file(payload).and_then(|actual| {
             if actual != expected {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            std::fs::remove_file(&payload)
+            std::fs::remove_file(payload)
         });
         if deleted.is_err() {
-            crate::file_move::rename_exclusive(&payload, stage)?;
+            crate::file_move::rename_exclusive(payload, stage)?;
         }
         deleted
     })();
-    let _ = std::fs::remove_dir(dir);
+    if same_file::Handle::from_path(dir).is_ok_and(|current| current == owned) {
+        let _ = std::fs::remove_dir(dir);
+    }
     result
 }
 
 #[cfg(windows)]
-fn unlink_checked(stage: &Path, expected: &str) -> io::Result<()> {
+fn unlink_checked(stage: &Path, expected: &str, _payload: &Path) -> io::Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
     let file = std::fs::OpenOptions::new()
@@ -307,7 +346,7 @@ mod tests {
         let identity = crate::file_identity::file(&stage).unwrap();
         std::fs::rename(&stage, dir.join("backup")).unwrap();
         std::fs::write(&stage, b"fake").unwrap();
-        assert!(unlink_checked(&stage, &identity).is_err());
+        assert!(unlink_checked(&stage, &identity, &dir.join("private/payload")).is_err());
         assert_eq!(std::fs::read(stage).unwrap(), b"fake");
     }
 }

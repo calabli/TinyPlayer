@@ -14,7 +14,6 @@ mod purge;
 mod rename_log;
 use rename_log::RenameLog;
 pub(crate) use purge::PurgeOutcome;
-pub use purge::purge_expired_in_background;
 
 use rusqlite::{OptionalExtension, params};
 
@@ -48,6 +47,7 @@ pub(super) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS trash_identity (
         id INTEGER PRIMARY KEY, identity TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS deleted_purge (id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS purge_attempts (id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS staged_purge (id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS pending_purge (
         id INTEGER PRIMARY KEY);
@@ -144,9 +144,9 @@ impl Library {
             }
             let stored = dir.join(format!("{tag:x}-{name}"));
             verify_source(&canon, expected)?;
-            log.prepare(&stored, &canon, &crate::file_identity::file(&canon)?, false)?;
+            let operation = log.prepare(&stored, &canon, &crate::file_identity::file(&canon)?, false)?;
             if let Err(err) = crate::file_move::rename_exclusive(&canon, &stored) {
-                log.forget(&stored);
+                log.forget(operation);
                 first_err.get_or_insert(err);
                 continue;
             }
@@ -160,13 +160,13 @@ impl Library {
                 Ok(entry)
             });
             return match result {
-                Ok(entry) => { log.forget(&stored); Ok(entry) },
+                Ok(entry) => { log.forget(operation); Ok(entry) },
                 Err(err) => {
                     // Without a record nobody could find it again.
                     // A file created at the old path during the operation must survive.
                     let parent = canon.parent().ok_or(io::ErrorKind::InvalidInput)?;
                     let back = crate::file_move::rename_into(&stored, parent, OsStr::new(&name))?;
-                    log.forget(&stored);
+                    log.forget(operation);
                     if back != canon {
                         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("Restored to {}", back.display())));
                     }
@@ -257,6 +257,10 @@ impl Library {
     /// "name (2)". Returns where it went.
     pub fn restore_from_bin(&self, id: i64) -> io::Result<PathBuf> {
         let _guard = self.purge_lock()?;
+        // A manual restore may arrive before a deferred startup retry.
+        if self.db.query_row("SELECT EXISTS(SELECT 1 FROM pending_purge WHERE id=?1)", [id], |r| r.get::<_,bool>(0)).map_err(to_io)? {
+            self.reconcile_purge(id)?;
+        }
         let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
         let (entry, video_id) = self.bin_entry(id).map_err(to_io)?.ok_or(io::ErrorKind::NotFound)?;
         let original = Path::new(&entry.original);
@@ -268,15 +272,21 @@ impl Library {
         // A replacement can still own the catalog path after disappearing from disk.
         // Reserve its metadata and restore under a numbered name instead.
         let log = RenameLog::open(self)?;
+        let operation = std::cell::Cell::new(None);
         let restored = crate::file_move::rename_available(stored, dir, name, |candidate| {
             let available: bool = self.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM videos WHERE path=?1)",
                 [display_path(candidate)], |r| r.get(0)).map_err(to_io)?;
             if available && !candidate.try_exists()? {
-                log.prepare(stored, candidate, &expected, true)?;
+                if let Some(id) = operation.take() { log.forget(id); }
+                operation.set(Some(log.prepare(stored, candidate, &expected, true)?));
                 return Ok(true);
             }
             Ok(false)
+        });
+        let restored = restored.inspect_err(|_| {
+            if let Some(id) = operation.take() { log.forget(id); }
         })?;
+        let operation = operation.get().ok_or(io::ErrorKind::InvalidData)?;
         let result = self.verify_stored(&entry, &restored, false).and_then(|actual| {
             if actual != expected {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -285,10 +295,10 @@ impl Library {
         });
         if let Err(err) = result {
             crate::file_move::rename_exclusive(&restored, stored)?;
-            log.forget(stored);
+            log.forget(operation);
             return Err(err);
         }
-        log.forget(stored);
+        log.forget(operation);
         Ok(restored)
     }
 
@@ -315,6 +325,7 @@ impl Library {
         }
         Self::transfer_history(tx, &format!("bin:{}", entry.stored), &key, &path, &title)?;
         tx.execute("DELETE FROM trash_identity WHERE id = ?1", [entry.id])?;
+        tx.execute("DELETE FROM purge_attempts WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM staged_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM pending_purge WHERE id = ?1", [entry.id])?;
         tx.execute("DELETE FROM trash WHERE id = ?1 AND stored = ?2", params![entry.id, entry.stored])?;
@@ -816,12 +827,12 @@ mod tests {
         let identity = crate::file_identity::file(&file).unwrap();
         log.prepare(&staged, &file, &identity, false).unwrap();
         std::fs::rename(&file, &staged).unwrap();
-        lib.recover_renames().unwrap();
+        lib.recover_bin().unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"real");
         let e = lib.move_to_bin(&file, 0.0).unwrap();
         log.prepare(Path::new(&e.stored), &file, &identity, true).unwrap();
         std::fs::rename(&e.stored, &file).unwrap();
-        lib.recover_renames().unwrap();
+        lib.recover_bin().unwrap();
         assert_eq!(std::fs::read(&e.stored).unwrap(), b"real");
         assert!(!file.exists());
     }
@@ -843,6 +854,107 @@ mod tests {
         let size = snapshot.size(Path::new("a.mp4")).unwrap();
         let canonical = std::fs::canonicalize(&to).unwrap();
         assert_eq!(src.moved_with_folder(&to, &canonical, size, folder).target_key, src.moved(&to, folder).target_key);
+    }
+
+    #[test]
+    fn interrupted_restore_survives_expiry_and_scan_without_a_duplicate() {
+        let (lib, dir) = setup("expired-restore");
+        let media = dir.join("media");
+        let file = media.join("a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+        lib.upsert_file(folder, &file, 4, 1).unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        lib.db.execute("UPDATE trash SET deleted_at=0", []).unwrap();
+        let stored = Path::new(&entry.stored);
+        RenameLog::open(&lib).unwrap().prepare(stored, &file, &crate::file_identity::file(stored).unwrap(), true).unwrap();
+        std::fs::rename(stored, &file).unwrap();
+        drop(lib);
+        let lib = Library::open(&dir.join("t.db")).unwrap();
+        assert!(lib.recover_bin().unwrap());
+        assert!(!file.exists());
+        crate::scanner::walk_after_recovery(&lib);
+        assert_eq!(lib.purge_expired(7), 0);
+        assert_eq!(std::fs::read(stored).unwrap(), b"real");
+        assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
+        assert_eq!(lib.videos().len(), 1);
+    }
+
+    #[test]
+    fn manual_restore_reconciles_after_lock_contention() {
+        let (lib, dir) = setup("busy-startup");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let e = lib.move_to_bin(&file, 0.0).unwrap();
+        lib.stage_purge(e.id).unwrap();
+        let other = Library::open(&dir.join("t.db")).unwrap();
+        let held = other.purge_lock().unwrap();
+        assert_eq!(lib.recover_bin().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        assert_eq!(lib.restore_from_bin(e.id).unwrap(), file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_never_removes_a_preexisting_directory() {
+        let (lib, dir) = setup("foreign-dir");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let e = lib.move_to_bin(&file, 0.0).unwrap();
+        let private = Library::purge_stage(&e).with_extension("private");
+        std::fs::create_dir(&private).unwrap();
+        assert!(lib.purge_one(e.id).is_err());
+        assert!(private.is_dir());
+        assert_eq!(std::fs::read(&e.stored).unwrap(), b"real");
+        assert_eq!(lib.purge_one(e.id).unwrap(), PurgeOutcome::Deleted);
+        assert!(private.is_dir());
+    }
+
+    #[test]
+    fn legacy_log_is_migrated_without_replacing_unresolved_operations() {
+        let (lib, dir) = setup("old-log");
+        let path = dir.join("t.bin-renames.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE renames(stored TEXT PRIMARY KEY, original TEXT, identity TEXT, restoring INTEGER);
+            INSERT INTO renames VALUES ('stored','original','identity',1)").unwrap();
+        let log = RenameLog::open(&lib).unwrap();
+        assert!(log.prepare(Path::new("stored"), Path::new("different"), "new", true).is_err());
+        assert!(lib.pending_bin_paths().unwrap().contains("original"));
+    }
+
+    #[test]
+    fn pending_rename_excludes_an_expired_entry_even_before_recovery() {
+        let (lib, dir) = setup("pending-expiry");
+        let file = dir.join("media/a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        lib.db.execute("UPDATE trash SET deleted_at=0", []).unwrap();
+        let stored = Path::new(&entry.stored);
+        RenameLog::open(&lib).unwrap().prepare(stored, &file, &crate::file_identity::file(stored).unwrap(), true).unwrap();
+        assert_eq!(lib.purge_expired(7), 0);
+        assert!(stored.exists());
+    }
+
+    #[test]
+    fn deferred_restore_is_excluded_from_scan_and_retried_when_disk_returns() {
+        let (lib, dir) = setup("deferred-scan");
+        let media = dir.join("media");
+        let file = media.join("a.mp4");
+        std::fs::write(&file, b"real").unwrap();
+        let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+        lib.upsert_file(folder, &file, 4, 1).unwrap();
+        let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        let stored = Path::new(&entry.stored);
+        RenameLog::open(&lib).unwrap().prepare(stored, &file, &crate::file_identity::file(stored).unwrap(), true).unwrap();
+        std::fs::rename(stored, &file).unwrap();
+        std::fs::write(stored, b"other").unwrap();
+        assert!(!lib.recover_bin().unwrap());
+        crate::scanner::walk_after_recovery(&lib);
+        assert!(lib.videos().is_empty());
+        assert_eq!(std::fs::read(stored).unwrap(), b"other");
+        std::fs::remove_file(stored).unwrap();
+        assert!(lib.recover_bin().unwrap());
+        assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
     }
 
 }

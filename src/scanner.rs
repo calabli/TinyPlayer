@@ -47,14 +47,14 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    pub fn spawn(ctx: egui::Context) -> Self {
+    pub fn spawn(ctx: egui::Context, retention: Option<u32>) -> Self {
         let (tx, cmd_rx) = mpsc::channel();
         let (msg_tx, rx) = mpsc::channel();
         let quit = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&quit);
         std::thread::Builder::new()
             .name("library-scanner".into())
-            .spawn(move || worker(cmd_rx, msg_tx, ctx, stop))
+            .spawn(move || worker(cmd_rx, msg_tx, ctx, stop, retention))
             .expect("spawn scanner");
         Self { tx, rx, quit }
     }
@@ -69,14 +69,26 @@ impl Scanner {
     }
 }
 
-fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<AtomicBool>) {
+fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<AtomicBool>, mut retention: Option<u32>) {
     let send = |m: Msg| {
         let _ = out.send(m);
         ctx.request_repaint();
     };
     let mut library = None;
 
-    'requests: while let Ok(cmd) = cmds.recv() {
+    let mut retry = false;
+    'requests: loop {
+        let mut retry_only = false;
+        let cmd = if retry {
+            match cmds.recv_timeout(Duration::from_secs(15)) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => { retry_only = true; Cmd::ScanAll },
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            let Ok(cmd) = cmds.recv() else { return };
+            cmd
+        };
         if matches!(cmd, Cmd::Quit) || quit.load(Ordering::Relaxed) {
             return;
         }
@@ -85,6 +97,7 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
                 Ok(Some(lib)) => library = Some(lib),
                 Ok(None) => return,
                 Err(err) => {
+                    retry = true;
                     eprintln!("Couldn't open the library for scanning: {err}");
                     send(Msg::Failed);
                     continue;
@@ -92,10 +105,29 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
             }
         }
         let Some(lib) = &library else { return };
+        // Recovery and scanning share one background queue. Never let a
+        // scanner catalog the intermediate path of a partially restored video.
+        retry = match lib.recover_bin() {
+            Ok(complete) => !complete,
+            Err(err) => {
+                eprintln!("Recycle bin recovery delayed: {err}");
+                retry = true;
+                send(Msg::Failed);
+                continue;
+            }
+        };
+        if retry && retry_only { continue; }
+        let protected = if retry {
+            send(Msg::Failed);
+            match lib.pending_bin_paths() {
+                Ok(paths) => paths,
+                Err(err) => { eprintln!("Cannot determine recovery paths: {err}"); continue; }
+            }
+        } else { HashSet::new() };
         let mut again = true;
         while again {
             again = false;
-            match recover_moves(lib, &quit).and_then(|()| walk_all(lib, &send, &quit)) {
+            match recover_moves(lib, &quit).and_then(|()| walk_all(lib, &send, &quit, &protected)) {
                 Ok(true) => return,
                 Ok(false) => {}
                 Err(err) => {
@@ -104,6 +136,9 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
                     send(Msg::Failed);
                     continue 'requests;
                 }
+            }
+            if !retry && let Some(days) = retention.take() {
+                lib.purge_expired(days);
             }
             send(Msg::Changed);
             let pending = lib.pending_probe();
@@ -262,7 +297,7 @@ fn save_probes(lib: &Library, results: &mut Vec<(ProbeJob, Option<Info>)>) {
     }
 }
 
-fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool) -> rusqlite::Result<bool> {
+fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool, protected: &HashSet<String>) -> rusqlite::Result<bool> {
     lib.remove_orphans();
     let mut count = 0;
     let mut last_report = Instant::now();
@@ -273,6 +308,10 @@ fn walk_all(lib: &Library, send: &dyn Fn(Msg), quit: &AtomicBool) -> rusqlite::R
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         walk(Path::new(&folder.path), 0, quit, &mut |path, meta| {
+            if !protected.is_empty() && protected.contains(&library::display_path(path)) {
+                seen.insert(library::display_path(path));
+                return Ok(());
+            }
             let mtime = meta
                 .modified()
                 .ok()
@@ -318,6 +357,12 @@ fn save_files(lib: &Library, folder: &Folder, found: &mut Vec<(PathBuf, u64, i64
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn walk_after_recovery(lib: &Library) {
+    let protected = lib.pending_bin_paths().unwrap();
+    walk_all(lib, &|_| {}, &AtomicBool::new(false), &protected).unwrap();
 }
 
 const MAX_DEPTH: usize = 12;

@@ -216,13 +216,12 @@ impl App {
         // A further window would delete an update the first one has downloaded.
         if !crate::single_instance::is_extra() {
             update::clean_up();
-            crate::library::trash::purge_expired_in_background(tracker.settings.trash_days);
         }
         let (fill_tx, fill_rx) = std::sync::mpsc::channel();
         // Pick up new/changed files in watched folders on every start. Nothing
         // starts before the first frame, which knows if a video is opening.
         background::set_playing(true);
-        let scanner = Scanner::spawn(cc.egui_ctx.clone());
+        let scanner = Scanner::spawn(cc.egui_ctx.clone(), (!crate::single_instance::is_extra()).then_some(tracker.settings.trash_days));
         // The first window does this; two scanning at once would only repeat it.
         if !crate::single_instance::is_extra() {
             scanner.scan();
