@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -48,6 +48,17 @@ struct Scan {
     rx: Receiver<(String, Measured)>,
     stop: Arc<AtomicBool>,
     sort: Option<(Sort, u64)>,
+    /// Rows in view, measured ahead of the rest; None when the scan reads
+    /// no durations.
+    urgent: Option<Arc<Mutex<Vec<String>>>>,
+}
+
+impl Scan {
+    fn hurry(&self, paths: Vec<String>) {
+        if let Some(urgent) = &self.urgent {
+            *urgent.lock().unwrap_or_else(|e| e.into_inner()) = paths;
+        }
+    }
 }
 
 impl Drop for Scan {
@@ -156,11 +167,15 @@ impl PlaylistMetadata {
 
     /// Measures the rows in view first, then the rest of the list for its totals.
     pub(super) fn request_visible(&mut self, ctx: &egui::Context, visible: &[Item], all: &[Item]) {
-        if self.scan.is_some() || self.scheduled {
+        if self.scan.is_none() && self.scheduled {
             return;
         }
         let paths = visible.iter().filter(|i| !self.durations.contains_key(&i.path))
             .map(|i| i.path.clone()).collect::<Vec<_>>();
+        if let Some(scan) = &self.scan {
+            scan.hurry(paths);
+            return;
+        }
         if !paths.is_empty() {
             self.scan = start_scan(ctx, paths, Measure::DURATIONS, None);
             return;
@@ -313,11 +328,15 @@ fn start_scan(ctx: &egui::Context, paths: Vec<String>, what: Measure, sort: Opti
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let cancelled = stop.clone();
+    let urgent = what.durations.then(|| Arc::new(Mutex::new(Vec::new())));
+    let first = urgent.clone();
     let ctx = ctx.clone();
     std::thread::Builder::new().name("playlist-metadata".into()).spawn(move || {
         let mut prober = what.durations.then(DurationProbe::new).and_then(Result::ok);
         let mut last_repaint = Instant::now();
-        for path in paths {
+        let mut paths = paths.into_iter();
+        let mut done = HashSet::new();
+        while let Some(path) = next_path(first.as_deref(), &mut paths, &mut done) {
             if cancelled.load(AtomicOrdering::Relaxed) {
                 break;
             }
@@ -339,7 +358,19 @@ fn start_scan(ctx: &egui::Context, paths: Vec<String>, what: Measure, sort: Opti
         drop(tx);
         ctx.request_repaint();
     }).map_err(|e| eprintln!("Cannot start playlist metadata reader: {e}")).ok()?;
-    Some(Scan { rx, stop, sort })
+    Some(Scan { rx, stop, sort, urgent })
+}
+
+/// The next path to measure, each once: a row in view, else the next in line.
+fn next_path(
+    urgent: Option<&Mutex<Vec<String>>>, rest: &mut impl Iterator<Item = String>, done: &mut HashSet<String>,
+) -> Option<String> {
+    let seen = urgent.and_then(|u| {
+        u.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| !done.contains(*p)).cloned()
+    });
+    let path = seen.or_else(|| rest.find(|p| !done.contains(p)))?;
+    done.insert(path.clone());
+    Some(path)
 }
 
 #[cfg(test)]
@@ -381,6 +412,22 @@ mod tests {
         };
         assert_eq!(metadata.totals(&playlist), Totals { seconds: 120.5, bytes: 600, unknown: 1, measuring: false });
         assert_eq!(PlaylistMetadata::default().totals(&playlist).unknown, 3);
+    }
+
+    #[test]
+    fn rows_in_view_go_ahead_of_the_rest_and_nothing_is_read_twice() {
+        let names = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let urgent = Mutex::new(Vec::new());
+        let mut rest = names("a b c d e").into_iter();
+        let mut done = HashSet::new();
+        let mut next = |view: Option<&str>| {
+            if let Some(view) = view {
+                *urgent.lock().unwrap() = names(view);
+            }
+            next_path(Some(&urgent), &mut rest, &mut done)
+        };
+        let order = [next(None), next(Some("d e")), next(None), next(Some("c")), next(None), next(None)];
+        assert_eq!(order.map(Option::unwrap_or_default), ["a", "d", "e", "c", "b", ""]);
     }
 
     #[test]

@@ -138,12 +138,15 @@ impl LibraryView {
     /// Shows what's running in the background. Returns the height it took.
     pub(super) fn status_bar(&self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) -> f32 {
         const H: f32 = 30.0;
-        if self.work.failed || self.maintenance_warning.is_some() {
+        let note = |text: &str| {
             let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - H), rect.max);
             p.rect_filled(bar, 0.0, theme::panel());
             p.text(pos2(bar.left() + 18.0, bar.center().y), Align2::LEFT_CENTER,
-                self.maintenance_warning.map(tr).unwrap_or_else(|| tr("Couldn't finish scanning the library")), FontId::proportional(12.0), theme::text_2());
-            return H;
+                text, FontId::proportional(12.0), theme::text_2());
+            H
+        };
+        if self.work.failed {
+            return note(self.maintenance_warning.map_or_else(|| tr("Couldn't finish scanning the library"), tr));
         }
         let (text, fraction) = match (self.work.scanned, self.work.probing) {
             (_, Some((done, total))) if done < total => {
@@ -157,7 +160,7 @@ impl LibraryView {
                 (text, Some(done as f32 / total.max(1) as f32))
             }
             (Some(found), _) => (tf("Scanning folders, found {} videos", &[&found]), None),
-            _ => return 0.0,
+            _ => return self.maintenance_warning.map_or(0.0, |text| note(tr(text))),
         };
         let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - H), rect.max);
         p.rect_filled(bar, 0.0, theme::panel());

@@ -142,3 +142,99 @@ fn interrupted_transaction_unwinds_before_recovery() {
     assert_eq!(lib.bin_count(), 1);
     assert_eq!(std::fs::read(entry.stored).unwrap(), b"real");
 }
+
+#[test]
+fn an_entry_survives_its_disk_getting_another_device_number() {
+    for restore in [true, false] {
+        let (lib, dir, entry) = expired(&format!("remount-{restore}"));
+        let saved: String = lib.db.query_row("SELECT identity FROM trash_identity", [], |r| r.get(0)).unwrap();
+        let moved = format!("999999:{}", saved.split_once(':').unwrap().1);
+        lib.db.execute("UPDATE trash_identity SET identity=?1", [&moved]).unwrap();
+        if restore {
+            // Interrupted first: the journal has the old number too.
+            let (stored, file) = (Path::new(&entry.stored), dir.join("media/a.mp4"));
+            RenameLog::open(&lib).unwrap().prepare(stored, &file, &moved, true).unwrap();
+            std::fs::rename(stored, &file).unwrap();
+            assert!(lib.recover_bin().unwrap());
+            assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
+        } else {
+            assert_eq!(lib.purge_one(entry.id).unwrap(), PurgeOutcome::Deleted);
+        }
+        assert_eq!(lib.bin_count(), 0);
+    }
+}
+
+#[test]
+fn an_entry_whose_file_is_gone_can_be_purged_or_expire() {
+    for expire in [true, false] {
+        let (lib, _, entry) = expired(&format!("gone-{expire}"));
+        std::fs::remove_file(&entry.stored).unwrap();
+        assert!(entry.gone());
+        if expire {
+            assert_eq!(lib.expire_bin(&7.into()).unwrap(), (1, 0));
+        } else {
+            lib.db.execute("DELETE FROM trash_identity", []).unwrap();
+            assert_eq!(lib.purge_one(entry.id).unwrap(), PurgeOutcome::Deleted);
+        }
+        assert_eq!(lib.bin_count(), 0);
+    }
+}
+
+#[test]
+fn a_missing_file_is_kept_while_an_interrupted_restore_may_have_it() {
+    let (lib, dir, entry) = expired("gone-pending");
+    let stored = Path::new(&entry.stored);
+    let identity = crate::file_identity::file(stored).unwrap();
+    RenameLog::open(&lib).unwrap().prepare(stored, &dir.join("media/a.mp4"), &identity, true).unwrap();
+    std::fs::remove_file(stored).unwrap();
+    assert!(lib.purge_one(entry.id).is_err());
+    assert_eq!(lib.bin_count(), 1);
+}
+
+#[test]
+fn expiry_waits_without_failing_while_the_disk_is_away() {
+    let (lib, _, entry) = expired("unplugged");
+    let bin = Path::new(&entry.stored).parent().unwrap();
+    let away = bin.with_file_name("away");
+    std::fs::rename(bin, &away).unwrap();
+    assert!(!entry.gone());
+    assert_eq!(lib.expire_bin(&7.into()).unwrap(), (0, 0));
+    assert!(lib.purge_one(entry.id).is_err());
+    assert_eq!(lib.bin_count(), 1);
+    std::fs::rename(&away, bin).unwrap();
+    assert_eq!(lib.expire_bin(&7.into()).unwrap(), (1, 0));
+}
+
+#[test]
+fn a_video_marked_missing_comes_back_under_its_name_with_its_row() {
+    let (lib, dir) = setup("marked-missing");
+    let media = dir.join("media");
+    let file = media.join("a.mp4");
+    std::fs::write(&file, b"real").unwrap();
+    let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+    lib.upsert_file(folder, &file, 4, 1).unwrap();
+    let id = lib.videos()[0].id;
+    lib.db.execute("UPDATE videos SET missing=1", []).unwrap();
+    let entry = lib.move_to_bin(&file, 0.0).unwrap();
+    assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
+    assert_eq!(lib.videos()[0].id, id);
+}
+
+#[test]
+fn a_path_typed_in_another_case_still_finds_its_row() {
+    let (lib, dir) = setup("letter-case");
+    let media = dir.join("media");
+    let file = media.join("Movie.mp4");
+    std::fs::write(&file, b"real").unwrap();
+    let typed = media.join("movie.mp4");
+    if !typed.exists() {
+        return; // The disk tells them apart.
+    }
+    let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+    lib.upsert_file(folder, &file, 4, 1).unwrap();
+    let entry = lib.move_to_bin(&typed, 0.0).unwrap();
+    assert_eq!(entry.original, display_path(&file));
+    assert!(lib.videos().is_empty());
+    assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
+    assert_eq!(lib.videos().len(), 1);
+}

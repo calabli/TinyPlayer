@@ -6,7 +6,7 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::library::Library;
-use crate::library::trash::{Entry, bin_source};
+use crate::library::trash::{Entry, bin_source, verify_source};
 
 /// How long "Undo" stays on screen.
 const UNDO_SECS: f64 = 5.0;
@@ -22,6 +22,8 @@ struct Done {
     /// it was taken out: a failed move puts it back only into that list.
     index: Option<usize>,
     generation: u64,
+    /// Which queue it was in, however that was edited since.
+    queue: u64,
 }
 
 struct Playback {
@@ -33,6 +35,8 @@ struct Undo {
     entry: Entry,
     index: Option<usize>,
     generation: u64,
+    /// Which queue it was in, however that was edited since.
+    queue: u64,
     playback: Playback,
     at: f64,
 }
@@ -107,6 +111,7 @@ impl App {
                 self.open_library();
             }
         }
+        let queue = self.playlist.queue();
         let tx = self.bin.tx.clone();
         let wake = ctx.clone();
         let db = Library::db_path();
@@ -118,8 +123,8 @@ impl App {
             .unwrap_or_else(|_| Err(tr("Recycle bin task failed").to_owned()));
             // A failed move may mean a different file now occupies this path.
             let index =
-                index.filter(|_| result.is_ok() || bin_source(Path::new(&path)).is_ok_and(|s| s == source));
-            let _ = tx.send(Done { result, path, index, generation, playback });
+                index.filter(|_| result.is_ok() || verify_source(Path::new(&path), &source).is_ok());
+            let _ = tx.send(Done { result, path, index, generation, queue, playback });
             wake.request_repaint();
         });
         match spawned {
@@ -166,6 +171,7 @@ impl App {
                         entry,
                         index: done.index,
                         generation: done.generation,
+                        queue: done.queue,
                         playback: done.playback,
                         at: now,
                     });
@@ -210,17 +216,25 @@ impl App {
     }
 
     fn finish_undo(&mut self, ctx: &egui::Context, done: Restored) {
-        let Undo { index, generation, playback, .. } = done.undo;
+        let Undo { index, generation, queue, playback, .. } = done.undo;
         let restored = done.result;
         match restored {
             Ok(path) => {
                 self.library.mark_dirty();
                 self.recent_dirty = true;
-                if done.current != self.playlist.current.map(|i| self.playlist.items[i].id) {
-                    return;
-                }
                 let path = path.to_string_lossy().into_owned();
-                let Some(i) = self.playlist.restore_item(generation, index.unwrap_or(usize::MAX), path) else {
+                let index = index.unwrap_or(usize::MAX);
+                let same_current = done.current == self.playlist.current.map(|i| self.playlist.items[i].id);
+                let restored =
+                    if same_current { self.playlist.restore_item(generation, index, path.clone()) } else { None };
+                let Some(i) = restored else {
+                    // The viewer has moved on: say so, and leave playback alone.
+                    if self.playlist.queue() == queue {
+                        self.playlist.insert(index, playlist::Item::new(path));
+                        self.show_osd(ctx, tr("Restored to the playlist"));
+                    } else {
+                        self.show_osd(ctx, tr("Restored to its folder"));
+                    }
                     return;
                 };
                 let Playback { position, paused } = playback;

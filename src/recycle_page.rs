@@ -153,7 +153,8 @@ impl BinState {
         let mut skipped = 0;
         let mut verified = Vec::new();
         for entry in self.entries.iter().filter(|e| ids.contains(&e.id)) {
-            if entry.verified {
+            // With no file left there is nothing to verify.
+            if entry.verified || entry.gone() {
                 size += entry.size;
                 verified.push(entry.id);
             } else {

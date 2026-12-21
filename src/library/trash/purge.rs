@@ -116,7 +116,8 @@ impl Library {
         let _guard = self.purge_lock()?;
         if let Some(policy) = expiry {
             let Some((entry, _)) = self.bin_entry(id).map_err(to_io)? else { return Ok(PurgeOutcome::Missing) };
-            if !self.eligible(&entry, policy)? {
+            // Nothing failed when its disk isn't connected: it waits.
+            if !self.eligible(&entry, policy)? || !Path::new(&entry.stored).parent().is_some_and(Path::is_dir) {
                 return Ok(PurgeOutcome::Missing);
             }
         }
@@ -138,6 +139,9 @@ impl Library {
             }
             self.db.execute("INSERT INTO pending_purge SELECT id FROM trash WHERE id=?1", [id]).map_err(to_io)?;
         }
+        if self.forget_gone(id)? {
+            return Ok(PurgeOutcome::Deleted);
+        }
         let result = self.stage_purge(id).and_then(|()| {
             #[cfg(unix)]
             self.reserve_payload(id)?;
@@ -149,6 +153,33 @@ impl Library {
             eprintln!("Recovery deferred for purge {id}: {err}");
         }
         result
+    }
+
+    /// Drops an entry whose file is no longer in the bin, unless an
+    /// interrupted operation may have left it somewhere else.
+    fn forget_gone(&self, id: i64) -> io::Result<bool> {
+        let tx = self.write_transaction(BUSY_TIMEOUT).map_err(to_io)?;
+        let Some((entry, video_id)) = self.bin_entry(id).map_err(to_io)? else { return Ok(false) };
+        let stage = Self::purge_stage(&entry);
+        if !entry.gone()
+            || stage.try_exists()?
+            || self.payload_path(&stage, id)?.try_exists()?
+            || RenameLog::open(self)?.pending(&entry.stored)?
+        {
+            return Ok(false);
+        }
+        self.forget_purged(&entry, video_id).map_err(to_io)?;
+        tx.commit().map_err(to_io)?;
+        self.remove_unused_thumb(&entry);
+        Ok(true)
+    }
+
+    fn remove_unused_thumb(&self, entry: &Entry) {
+        if let Some(thumb) = entry.thumb.as_deref()
+            && self.thumb_unused(thumb)
+        {
+            let _ = std::fs::remove_file(thumb);
+        }
     }
 
     pub(super) fn stage_purge(&self, id: i64) -> io::Result<()> {
@@ -260,11 +291,7 @@ impl Library {
             }
             return Ok(PurgeOutcome::CleanupPending);
         }
-        if let Some(thumb) = entry.thumb.as_deref()
-            && self.thumb_unused(thumb)
-        {
-            let _ = std::fs::remove_file(thumb);
-        }
+        self.remove_unused_thumb(&entry);
         Ok(PurgeOutcome::Deleted)
     }
 

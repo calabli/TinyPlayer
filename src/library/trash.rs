@@ -107,6 +107,13 @@ impl Entry {
         Path::new(&self.original).parent().map(display_path).unwrap_or_default()
     }
 
+    /// The file was removed from the bin by something else, on a disk that's here.
+    pub fn gone(&self) -> bool {
+        let stored = Path::new(&self.stored);
+        stored.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && stored.parent().is_some_and(Path::is_dir)
+    }
+
     /// False when the original folder is gone; a restore makes it again.
     pub fn folder_exists(&self) -> bool {
         Path::new(&self.original).parent().is_some_and(Path::is_dir)
@@ -126,8 +133,9 @@ pub(crate) fn bin_source(path: &Path) -> io::Result<same_file::Handle> {
     same_file::Handle::from_path(path)
 }
 
-fn verify_source(path: &Path, expected: &same_file::Handle) -> io::Result<()> {
-    if &bin_source(path)? != expected {
+pub(crate) fn verify_source(path: &Path, expected: &same_file::Handle) -> io::Result<()> {
+    bin_source(path)?;
+    if !crate::file_identity::is_open_file(path, expected)? {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "File changed before deletion"));
     }
     Ok(())
@@ -148,7 +156,11 @@ impl Library {
         let meta = expected.as_file().metadata()?;
         let absolute = std::path::absolute(path)?;
         let parent = absolute.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let canon = std::fs::canonicalize(parent)?.join(absolute.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        // Not a link, so resolving all of it gives the name as it is on the
+        // disk, in the letter case the library knows it by.
+        verify_source(&absolute, expected)?;
+        let resolved = std::fs::canonicalize(&absolute)?;
+        let canon = std::fs::canonicalize(parent)?.join(resolved.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         let original = display_path(&canon);
         let name = canon.file_name().unwrap_or(OsStr::new("video")).to_string_lossy().into_owned();
         let tag = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -198,9 +210,10 @@ impl Library {
     fn record_in_bin(&self, original: &str, stored: &Path, size: i64, duration: f64, source: &str) -> rusqlite::Result<Entry> {
         let stored = display_path(stored);
         let tx = &self.db;
+        // The row may still be marked missing from when its disk was away.
         let video: Option<(i64, f64, Option<String>)> = tx.query_row(
-            "SELECT id, duration, thumb FROM videos WHERE path = ?1 AND missing = 0",
-            [original],
+            "SELECT id, duration, thumb FROM videos WHERE path = ?1 AND missing != ?2",
+            params![original, IN_BIN],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?;
         let (video_id, duration, thumb) = match video {
@@ -262,7 +275,7 @@ impl Library {
         // v0.1.62 stored volume, file ID, kind, size and mtime. A timestamp
         // change alone need not block a non-overwriting restore.
         let matches = saved.is_none_or(|saved| {
-            saved == actual || (!deleting && crate::file_identity::same_except_mtime(&saved, &actual))
+            crate::file_identity::same(&saved, &actual) || (!deleting && crate::file_identity::same_except_mtime(&saved, &actual))
         });
         if !matches || std::fs::symlink_metadata(path)?.len() as i64 != entry.size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "File in recycle bin has changed"));

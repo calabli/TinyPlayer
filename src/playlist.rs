@@ -88,6 +88,8 @@ pub struct Playlist {
     /// Bumped whenever the queue is replaced or edited, so a background
     /// folder scan that finishes late can tell its result is stale.
     generation: u64,
+    /// Bumped only when another queue is opened, not by edits.
+    queue: u64,
     /// Folder scan requested by the last `set_files`: (generation, dir, file name).
     pending_fill: Option<(u64, PathBuf, String)>,
 }
@@ -155,9 +157,9 @@ pub fn scan_dir(dir: &Path) -> Vec<String> {
 
 pub fn try_scan_dir(dir: &Path) -> std::io::Result<Vec<String>> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() && is_media(&entry.path()) {
+    // An entry that can't be read is left out; the rest still plays.
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) && is_media(&entry.path()) {
             files.push(entry.path().to_string_lossy().into_owned());
         }
     }
@@ -193,6 +195,7 @@ impl Playlist {
             order: Vec::new(),
             rng: seed,
             generation: 0,
+            queue: 0,
             pending_fill: None,
         }
     }
@@ -207,6 +210,10 @@ impl Playlist {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn queue(&self) -> u64 {
+        self.queue
     }
 
     pub fn index_of(&self, id: EntryId) -> Option<usize> {
@@ -253,6 +260,7 @@ impl Playlist {
             return None;
         }
         self.edited();
+        self.queue += 1;
         self.pending_fill = None;
         self.repeat_queue.clear();
         self.next_up = None;

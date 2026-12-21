@@ -104,9 +104,9 @@ impl Library {
             let (stored, original) = (Path::new(&stored), Path::new(&original));
             if in_bin == restoring {
                 let (from, to) = if restoring { (original, stored) } else { (stored, original) };
-                if !crate::file_identity::file(to).is_ok_and(|actual| actual == identity) {
+                if !crate::file_identity::file(to).is_ok_and(|actual| crate::file_identity::same(&identity, &actual)) {
                     let result = crate::file_identity::file(from).and_then(|actual| {
-                        if actual != identity {
+                        if !crate::file_identity::same(&identity, &actual) {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
                         crate::file_move::rename_exclusive(from, to)

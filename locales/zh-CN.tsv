@@ -640,3 +640,5 @@ Undo unavailable for {} folders	{} 个文件夹无法撤销移动
 Deleted {} · cleanup pending {} · failed {}	已删除 {} 个 · 其中 {} 个待清理记录 · 失败 {} 个
 Recycle bin recovery pending. Rescan to retry.	回收站有待恢复的操作，重新扫描可重试。
 Recycle bin cleanup incomplete. Rescan to retry.	回收站清理未完成，重新扫描可重试。
+Restored to the playlist	已还原，并放回播放列表
+Restored to its folder	已还原到原文件夹

@@ -32,6 +32,14 @@ impl App {
         self.player.as_ref().is_some_and(|p| !p.state.idle)
     }
 
+    /// The current video stopped on its last frame, and that was dealt with:
+    /// an end seen only this frame still moves on by itself.
+    fn ended(&self) -> bool {
+        let current = self.playlist.current.and_then(|i| self.playlist.items.get(i));
+        self.was_eof
+            && self.player.as_ref().is_some_and(|p| p.state.eof && current.is_some_and(|item| item.path == p.state.path))
+    }
+
     /// Files dropped on the window.
     pub(super) fn on_drop(&mut self, ctx: &egui::Context, dropped: Vec<String>) {
         if self.multi.on {
@@ -49,6 +57,9 @@ impl App {
             self.side.scroll_to_current = true;
             if n == 0 {
                 self.show_osd(ctx, tr("This video is already playing"));
+            } else if self.ended() {
+                // Its end has been and gone, so nothing else would start them.
+                self.on_eof();
             } else {
                 self.show_osd(ctx, tf("{} added · plays after this video", &[&n]));
             }
