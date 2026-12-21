@@ -4,6 +4,16 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.67
+
+- Fixed videos in the recycle bin that could not be restored, deleted or expired after an external disk was reconnected
+- Fixed videos on FAT32 / exFAT disks that might not move to the recycle bin on Windows
+- Recycle bin entries whose file was removed by hand can now be deleted. While a disk isn't connected, expired videos wait until the next start with it connected, without a lasting warning or hiding scan progress
+- Fixed some videos losing their tags or being renamed to "name (2)" when restored
+- If you switched videos or reordered the list before undoing a delete, the video goes back into the list with a message and playback isn't interrupted
+- Videos dropped on "Play later" start right away when the current one has already ended
+- In long playlists, rows you scroll to get their duration first. One unreadable file no longer keeps the rest of a folder out of the list
+
 ## 0.1.66
 
 - The recycle bin rechecks retention before deleting videos so switching to Never stops queued cleanup

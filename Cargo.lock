@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "tinyplayer"
-version = "0.1.66"
+version = "0.1.67"
 dependencies = [
  "eframe",
  "embed-resource",
