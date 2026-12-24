@@ -126,15 +126,18 @@ impl PlaylistMetadata {
         self.durations.get(path).copied().flatten()
     }
 
-    /// The file's size for the hover card, as last read; None for streams,
+    /// The file's size for the top bar and hover card, as last read; None for streams,
     /// missing files and sizes not read yet. Reads it in the background when
     /// unknown or a few seconds old, and repaints when it's in.
     pub(super) fn size(&mut self, ctx: &egui::Context, path: &str) -> Option<u64> {
-        if path.contains("://") {
+        if !crate::library_ui::is_local_file(path) {
             return None;
         }
         let known = self.sizes.get(path).copied();
         let fresh = known.is_some_and(|(_, at)| at.elapsed() < HOVER_SIZE_FRESH);
+        if let Some((_, at)) = known && fresh {
+            ctx.request_repaint_after(HOVER_SIZE_FRESH.saturating_sub(at.elapsed()));
+        }
         if !fresh && !self.hover_asked.contains(path) {
             if self.reader.is_none() {
                 self.reader = SizeReader::spawn(ctx);

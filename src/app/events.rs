@@ -17,9 +17,6 @@ impl App {
         };
         self.now = NowPlaying {
             fav: self.library.is_favorite_path(path),
-            size: crate::library_ui::is_local_file(path)
-                .then(|| std::fs::metadata(path).ok().map(|m| m.len()))
-                .flatten(),
             // Chapters are read once its first frame is up (see settle_opening).
             marks: Marks { key, chapters: Vec::new(), bookmarks },
             opening_at_frame: Some((self.video.as_ref().map_or(0, |v| v.rendered), std::time::Instant::now())),

@@ -11,8 +11,7 @@ use crate::view::View;
 pub(super) struct NowPlaying {
     /// Whether it's favorited; None if it isn't in the library.
     pub fav: Option<bool>,
-    /// Its size, for the top bar; None for a stream.
-    pub size: Option<u64>,
+    pub top_bar: super::top_bar::Info,
     pub ab: AbLoop,
     pub view: View,
     pub marks: Marks,

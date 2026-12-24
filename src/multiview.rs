@@ -36,7 +36,7 @@ use pane::*;
 use slot_chrome::*;
 use drag::*;
 pub use top_bar::MENU_ITEMS;
-pub use top_bar::switch;
+pub use top_bar::{switch, switch_width};
 
 /// Height of the multi-view bar at the top of the window.
 const TOP_H: f32 = 40.0;

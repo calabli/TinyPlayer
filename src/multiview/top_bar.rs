@@ -8,12 +8,16 @@ pub const MENU_ITEMS: usize = 10;
 /// Width of the add-video menu.
 pub(super) const MENU_W: f32 = 220.0;
 
+pub fn switch_width(p: &egui::Painter, label: &str) -> f32 {
+    34.0 + 8.0 + p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::WHITE).size().x
+}
+
 /// A labeled switch ending at `right_center`. Returns (left edge, clicked).
 pub fn switch(ui: &mut egui::Ui, right_center: Pos2, id: &str, on: bool, label: &str, alpha: f32, text_color: Color32) -> (f32, bool) {
     let p = ui.painter();
     let track = Rect::from_min_size(pos2(right_center.x - 34.0, right_center.y - 9.0), vec2(34.0, 18.0));
-    let lw = p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), text_color).size().x;
-    let all = Rect::from_min_max(pos2(track.left() - lw - 8.0, track.top() - 4.0), pos2(track.right(), track.bottom() + 4.0));
+    let width = switch_width(p, label);
+    let all = Rect::from_min_max(pos2(track.right() - width, track.top() - 4.0), pos2(track.right(), track.bottom() + 4.0));
     let resp = ui.interact(all, ui.scope_id().with(id), Sense::click());
     let a = |c: Color32| c.gamma_multiply(alpha);
     p.rect_filled(track, 9.0, a(if on { theme::switch_on() } else { Color32::from_gray(0x55) }));

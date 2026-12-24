@@ -42,6 +42,7 @@ mod lock;
 mod input;
 mod controls;
 mod chrome;
+mod top_bar;
 mod sidebar;
 mod playlist_metadata;
 mod multi;

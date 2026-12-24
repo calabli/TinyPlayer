@@ -2,168 +2,6 @@
 
 use super::*;
 
-/// Average over the whole file, using the same MB as the file-size badge.
-fn mb_per_minute(bytes: u64, seconds: f64) -> Option<f64> {
-    if bytes == 0 || !seconds.is_finite() || seconds <= 0.0 {
-        return None;
-    }
-    let rate = bytes as f64 / (1024.0 * 1024.0) * 60.0 / seconds;
-    rate.is_finite().then_some(rate)
-}
-
-/// Room each button after the title takes.
-pub(super) const TITLE_BUTTON_W: f32 = 26.0;
-
-/// Folder button after the title: shows the playing file in Finder or
-/// Explorer (local files only).
-pub(super) fn folder_button(ui: &mut egui::Ui, stage: Rect, left: f32, alpha: f32) -> bool {
-    let r = Rect::from_center_size(pos2(left + 16.0, stage.top() + TOP_BAR_Y), vec2(26.0, 26.0));
-    let resp = ui.interact(r, ui.scope_id().with("player_reveal"), Sense::click());
-    let c = if resp.hovered() { ACCENT } else { TEXT_2 };
-    icons::draw(ui.painter(), Icon::Folder, r.center(), 10.0, c.gamma_multiply(alpha));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(tf("Show in folder ({}E)", &[&theme::CMD])).clicked()
-}
-
-/// Moves the playing file into the recycle bin (local files only).
-pub(super) fn bin_button(ui: &mut egui::Ui, stage: Rect, left: f32, alpha: f32) -> bool {
-    let r = Rect::from_center_size(pos2(left + 16.0, stage.top() + TOP_BAR_Y), vec2(26.0, 26.0));
-    let resp = ui.interact(r, ui.scope_id().with("player_bin"), Sense::click());
-    let red = Color32::from_rgb(0xFF, 0x45, 0x3A);
-    if resp.hovered() {
-        ui.painter().circle_filled(r.center(), 13.0, red.gamma_multiply(0.16 * alpha));
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let c = if resp.hovered() { red } else { TEXT_2 };
-    icons::draw(ui.painter(), Icon::Trash, r.center(), 13.0, c.gamma_multiply(alpha));
-    let key = if cfg!(target_os = "macos") { "⌘⌫" } else { "Delete" };
-    resp.on_hover_text(tf("Move to the recycle bin ({})", &[&key])).clicked()
-}
-
-/// Star right after the title (only for files in the library).
-pub(super) fn fav_button(ui: &mut egui::Ui, stage: Rect, title_right: f32, fav: bool, alpha: f32) -> bool {
-    let r = Rect::from_center_size(pos2(title_right + 16.0, stage.top() + TOP_BAR_Y), vec2(26.0, 26.0));
-    let resp = ui.interact(r, ui.scope_id().with("player_fav"), Sense::click());
-    let gold = Color32::from_rgb(0xFF, 0xD6, 0x0A);
-    let c = if fav { gold } else if resp.hovered() { Color32::WHITE } else { TEXT_2 };
-    icons::draw(ui.painter(), if fav { Icon::StarFilled } else { Icon::Star }, r.center(), 15.0, c.gamma_multiply(alpha));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(if fav { tr("Unfavorite (Ctrl+D)") } else { tr("Favorite (Ctrl+D)") }).clicked()
-}
-
-    /// "‹ Library" floating glass pill at the top-left of the player.
-pub(super) fn back_button(ui: &mut egui::Ui, stage: Rect, alpha: f32) -> bool {
-    let r = Rect::from_center_size(pos2(stage.left() + 12.0 + 39.0, stage.top() + TOP_BAR_Y), vec2(78.0, 28.0));
-    let resp = ui.interact(r, ui.scope_id().with("back_to_library"), Sense::click());
-    let p = ui.painter();
-    let hovered = resp.hovered();
-    let c = Color32::WHITE;
-    p.rect_filled(r, 14.0, if hovered { Color32::from_white_alpha((44.0 * alpha) as u8) } else { theme::glass((165.0 * alpha) as u8) });
-    p.rect_stroke(
-        r,
-        14.0,
-        Stroke::new(0.5, Color32::from_white_alpha(((if hovered { 64.0 } else { 40.0 }) * alpha) as u8)),
-        StrokeKind::Inside,
-    );
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let cy = r.center().y;
-    let x = r.left() + 15.0;
-    let st = Stroke::new(1.6, c.gamma_multiply(alpha));
-    p.line_segment([pos2(x + 3.5, cy - 5.0), pos2(x - 1.5, cy)], st);
-    p.line_segment([pos2(x - 1.5, cy), pos2(x + 3.5, cy + 5.0)], st);
-    p.text(pos2(x + 11.0, cy), Align2::LEFT_CENTER, tr("Library"), FontId::proportional(12.5), c.gamma_multiply(alpha));
-    resp.clicked()
-}
-
-/// Everything in the player's top bar (back button, title, tags, the
-/// multi-view switch) is centered on this line below the stage's top.
-pub(super) const TOP_BAR_Y: f32 = 24.0;
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_top_bar(
-    p: &egui::Painter,
-    full: Rect,
-    s: &crate::player::State,
-    plays: i64,
-    private: bool,
-    alpha: f32,
-    right_gap: f32,
-    buttons: usize,
-    show_title: bool,
-    size: Option<u64>,
-) -> f32 {
-    let a = |c: Color32| c.gamma_multiply(alpha);
-    let band = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 64.0));
-    theme::vertical_gradient(p, band, theme::scrim((140.0 * alpha) as u8), Color32::TRANSPARENT);
-    let y = full.top() + TOP_BAR_Y;
-
-    let mut tags: Vec<(String, bool)> = Vec::new();
-    let rate = size.and_then(|bytes| mb_per_minute(bytes, s.duration));
-    if let Some(value) = rate {
-        let amount = if value < 0.1 { "<0.1".to_owned() } else { format!("{value:.1}") };
-        tags.push((format!("{amount} {}", tr("MB/min")), false));
-    }
-    if let Some(bytes) = size {
-        tags.push((crate::recycle_page::size_text(bytes as i64), false));
-    }
-    if private {
-        tags.push(("PRIVATE".into(), false));
-    }
-    if plays > 0 {
-        tags.push((format!("PLAYED {plays}×"), false));
-    }
-    if !s.codec.is_empty() {
-        tags.push((s.codec.clone(), false));
-    }
-    if s.height > 0 {
-        tags.push((format!("{}P", s.height), false));
-    }
-    let is_hw = !s.hwdec.is_empty();
-    tags.push((
-        if is_hw { format!("HW · {}", s.hwdec.to_uppercase()) } else { "SW".into() },
-        is_hw,
-    ));
-
-    let mut x = full.right() - right_gap;
-    let font = FontId::proportional(10.5);
-    for (index, (t, green_dot)) in tags.iter().enumerate().rev() {
-        let g = p.layout_no_wrap(t.clone(), font.clone(), a(Color32::from_white_alpha(205)));
-        let dot_w = if *green_dot { 10.0 } else { 0.0 };
-        let pw = g.size().x + 16.0 + dot_w;
-        let pill = Rect::from_min_size(pos2(x - pw, y - 10.5), vec2(pw, 21.0));
-        // The optional rate is drawn last. Keep existing controls accessible on narrow windows.
-        if index == 0 && rate.is_some() {
-            let reserved = if show_title { 140.0 } else { 108.0 };
-            if pill.left() < full.left() + reserved + TITLE_BUTTON_W * buttons as f32 {
-                break;
-            }
-        }
-        p.rect_filled(pill, 10.5, theme::glass((152.0 * alpha) as u8));
-        p.rect_stroke(pill, 10.5, Stroke::new(0.5, Color32::from_white_alpha((38.0 * alpha) as u8)), StrokeKind::Inside);
-        if *green_dot {
-            p.circle_filled(pos2(pill.left() + 10.0, y), 2.8, Color32::from_rgb(0x30, 0xD1, 0x58).gamma_multiply(alpha));
-        }
-        p.galley(pos2(pill.left() + 8.0 + dot_w, y - g.size().y / 2.0), g, TEXT);
-        x = pill.left() - 6.0;
-    }
-
-    if !show_title {
-        return full.left() + 94.0;
-    }
-    let title_left = full.left() + 100.0;
-    let reserve = 14.0 + TITLE_BUTTON_W * buttons as f32;
-    let max_title_w = (x - reserve - title_left).max(20.0);
-    let title = elide(p, &s.title, FontId::proportional(13.0), max_title_w);
-    let r = p.text(pos2(title_left, y), Align2::LEFT_CENTER, title, FontId::proportional(13.0), a(Color32::WHITE));
-    r.right()
-}
-
 pub(super) fn draw_osd(p: &egui::Painter, full: Rect, text: &str, alpha: f32) {
     let font = FontId::proportional(12.5);
     let galley = p.layout_no_wrap(text.to_string(), font, Color32::WHITE.gamma_multiply(alpha));
@@ -400,61 +238,6 @@ impl App {
         }
     }
 
-    /// Back button, title, tags, the multi-view switch, and the buttons after the title.
-    pub(super) fn draw_player_top_bar(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, s: &crate::player::State, stage: Rect, alpha: f32, frameless: bool) {
-        let ctx = ui.ctx().clone();
-        let right_gap = if frameless { WINDOW_CONTROLS_W } else { 16.0 };
-        let private = self.tracker.incognito;
-        let plays = if private { 0 } else { self.tracker.current_play_count() };
-        // The multi-view switch sits at the right end; the tags move left.
-        let sw_right = pos2(stage.right() - right_gap, stage.top() + TOP_BAR_Y);
-        let (sw_left, flip) = multiview::switch(ui, sw_right, "multi_toggle", false, tr("Multi-view"), alpha, TEXT);
-        if flip {
-            self.multi.enable();
-            self.show_osd(&ctx, tr("Multi-view on: click an empty slot to add a video"));
-        }
-        // The same setting as in Settings → Interface, kept at hand.
-        let several = self.tracker.settings.multi_window;
-        let (sw_left, flip) = multiview::switch(ui, pos2(sw_left - 16.0, sw_right.y), "multi_window_toggle", several, tr("Several windows"), alpha, TEXT);
-        if flip {
-            self.tracker.settings.multi_window = !several;
-            self.tracker.save_settings();
-            self.show_osd(&ctx, if several {
-                tr("Several windows off: videos open in this window")
-            } else {
-                tr("Several windows on: opening a video starts another window (Ctrl/⌘+N for an empty one)")
-            });
-        }
-        let right_gap = stage.right() - sw_left + 18.0;
-        let local = crate::library_ui::is_local_file(&s.path);
-        let buttons = usize::from(self.now.fav.is_some()) + 2 * usize::from(local);
-        let show_title = frameless || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let title_right = draw_top_bar(painter, stage, s, plays, private, alpha, right_gap, buttons, show_title, self.now.size);
-        let mut button_x = title_right;
-        if let Some(fav) = self.now.fav {
-            if fav_button(ui, stage, button_x, fav, alpha) {
-                let ctx = ui.ctx().clone();
-                self.toggle_favorite(&ctx);
-            }
-            button_x += TITLE_BUTTON_W;
-        }
-        if local && folder_button(ui, stage, button_x, alpha) {
-            let ctx = ui.ctx().clone();
-            self.show_osd(&ctx, crate::library_ui::reveal_playing(&s.path));
-        }
-        if local && bin_button(ui, stage, button_x + TITLE_BUTTON_W, alpha) {
-            let ctx = ui.ctx().clone();
-            self.bin_playing(&ctx);
-        }
-        if back_button(ui, stage, alpha) {
-            // Stopping returns to the library; progress is saved on EndFile.
-            if let Some(p) = &self.player {
-                p.stop();
-            }
-            self.open_library();
-        }
-    }
-
     /// Everything over a playing video: top bar, control bar, prompts, quick
     /// settings and the edge handle. Returns how visible the window controls are.
     pub(super) fn draw_playback(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, lay: &FrameLayout, s: &crate::player::State, surface_hovered: bool) -> f32 {
@@ -468,11 +251,12 @@ impl App {
             || self.quick.open
             || (frameless && ctx.is_being_dragged(ui.scope_id().with("vol")));
         let idle_in = HIDE_AFTER - (now - self.last_activity);
+        let top_open = self.now.top_bar.menu_open(&ctx);
         let (top, bottom) = if frameless {
-            (at_top, at_bottom || bottom_engaged)
+            (at_top || top_open, at_bottom || bottom_engaged)
         } else {
             let visible = s.paused || idle_in > 0.0 || at_top || at_bottom || bottom_engaged;
-            (visible, visible)
+            (visible || top_open, visible)
         };
         let top_alpha = ctx.animate_bool_with_time(ui.scope_id().with("top_chrome"), top, 0.15);
         let bottom_alpha = ctx.animate_bool_with_time(ui.scope_id().with("bottom_chrome"), bottom, 0.15);
@@ -543,20 +327,6 @@ impl App {
             } else {
                 self.osd = None;
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::mb_per_minute;
-
-    #[test]
-    fn average_size_uses_minutes_and_binary_megabytes() {
-        assert_eq!(mb_per_minute(75 * 1024 * 1024, 90.0), Some(50.0));
-        assert_eq!(mb_per_minute(0, 60.0), None);
-        for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(mb_per_minute(1024, seconds), None);
         }
     }
 }
