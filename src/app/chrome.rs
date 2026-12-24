@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Average over the whole file, using the same MB as the file-size badge.
+fn mb_per_minute(bytes: u64, seconds: f64) -> Option<f64> {
+    if bytes == 0 || !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    let rate = bytes as f64 / (1024.0 * 1024.0) * 60.0 / seconds;
+    rate.is_finite().then_some(rate)
+}
+
 /// Room each button after the title takes.
 pub(super) const TITLE_BUTTON_W: f32 = 26.0;
 
@@ -95,6 +104,11 @@ pub(super) fn draw_top_bar(
     let y = full.top() + TOP_BAR_Y;
 
     let mut tags: Vec<(String, bool)> = Vec::new();
+    let rate = size.and_then(|bytes| mb_per_minute(bytes, s.duration));
+    if let Some(value) = rate {
+        let amount = if value < 0.1 { "<0.1".to_owned() } else { format!("{value:.1}") };
+        tags.push((format!("{amount} {}", tr("MB/min")), false));
+    }
     if let Some(bytes) = size {
         tags.push((crate::recycle_page::size_text(bytes as i64), false));
     }
@@ -118,11 +132,18 @@ pub(super) fn draw_top_bar(
 
     let mut x = full.right() - right_gap;
     let font = FontId::proportional(10.5);
-    for (t, green_dot) in tags.iter().rev() {
+    for (index, (t, green_dot)) in tags.iter().enumerate().rev() {
         let g = p.layout_no_wrap(t.clone(), font.clone(), a(Color32::from_white_alpha(205)));
         let dot_w = if *green_dot { 10.0 } else { 0.0 };
         let pw = g.size().x + 16.0 + dot_w;
         let pill = Rect::from_min_size(pos2(x - pw, y - 10.5), vec2(pw, 21.0));
+        // The optional rate is drawn last. Keep existing controls accessible on narrow windows.
+        if index == 0 && rate.is_some() {
+            let reserved = if show_title { 140.0 } else { 108.0 };
+            if pill.left() < full.left() + reserved + TITLE_BUTTON_W * buttons as f32 {
+                break;
+            }
+        }
         p.rect_filled(pill, 10.5, theme::glass((152.0 * alpha) as u8));
         p.rect_stroke(pill, 10.5, Stroke::new(0.5, Color32::from_white_alpha((38.0 * alpha) as u8)), StrokeKind::Inside);
         if *green_dot {
@@ -522,6 +543,20 @@ impl App {
             } else {
                 self.osd = None;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mb_per_minute;
+
+    #[test]
+    fn average_size_uses_minutes_and_binary_megabytes() {
+        assert_eq!(mb_per_minute(75 * 1024 * 1024, 90.0), Some(50.0));
+        assert_eq!(mb_per_minute(0, 60.0), None);
+        for seconds in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(mb_per_minute(1024, seconds), None);
         }
     }
 }
