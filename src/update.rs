@@ -723,6 +723,7 @@ pub fn clean_up() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     const REDIRECT: &str = "HTTP/2 302 \r\nserver: GitHub.com\r\nLocation: https://github.com/calabli/TinyPlayer/releases/tag/v0.2.0\r\ncontent-length: 0\r\n\r\n";
 
@@ -826,13 +827,13 @@ mod tests {
 
     #[test]
     fn hashes_a_file_like_sha256sum() {
-        let path = std::env::temp_dir().join(format!("tinyplayer-hash-{}", std::process::id()));
+        let dir = TestDir::new("hash");
+        let path = dir.join("abc");
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(
             sha256_file(&path).as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -854,9 +855,7 @@ mod tests {
         let Ok(version) = std::env::var("TP_UPDATE_TEST_RELEASE") else { return };
         let name = asset_name(&version).expect("platform package");
         let base = format!("{RELEASES_URL}/download/v{version}");
-        let dir = std::env::temp_dir().join(format!("tinyplayer-update-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = TestDir::new("update-test");
         let path = dir.join("package.part");
         let started = std::time::Instant::now();
         download_verified(
@@ -864,7 +863,6 @@ mod tests {
             |_| {}, || {},
         ).unwrap();
         eprintln!("{} bytes verified in {:.2}s", std::fs::metadata(path).unwrap().len(), started.elapsed().as_secs_f64());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
 }

@@ -801,14 +801,13 @@ pub fn display_path(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     /// Each per-video lookup in the library's main query has to use an
     /// index: a scan there repeats for every video, and took seconds.
     #[test]
     fn the_video_list_never_scans_a_table_per_video() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-lib-plan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("lib-plan");
         let db = dir.join("t.db");
         // history.rs owns the play tables and their index.
         let _store = crate::history::Store::open(&db).unwrap();
@@ -823,13 +822,11 @@ mod tests {
         let nested = plan.iter().skip_while(|step| !step.contains("SUBQUERY")).filter(|step| step.contains("SCAN")).collect::<Vec<_>>();
         assert!(nested.is_empty(), "{plan:#?}");
         assert!(plan.iter().any(|step| step.contains("collection_items_video")), "{plan:#?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn moving_a_file_keeps_its_records() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-lib-move-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("lib-move");
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::create_dir_all(dir.join("b")).unwrap();
         let db = dir.join("t.db");
@@ -865,14 +862,11 @@ mod tests {
         assert_eq!(store.bookmarks(&new).len(), 1);
         assert_eq!(store.get_value(&format!("vr:{new}")).as_deref(), Some("360"));
         assert_eq!(store.get_value(&format!("vr:{old}")), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn clearing_forgets_the_library_but_not_the_files() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-lib-clear-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("lib-clear");
         let lib = Library::open(&dir.join("t.db")).unwrap();
         let file = dir.join("a.mp4");
         std::fs::write(&file, b"x").unwrap();
@@ -897,14 +891,11 @@ mod tests {
         lib.upsert_file(99, &file, 1, 1).unwrap();
         lib.remove_orphans();
         assert!(lib.pending_probe().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn move_onto_a_stale_row_keeps_history() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-lib-clash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("lib-clash");
         let db = dir.join("t.db");
         let store = crate::history::Store::open(&db).unwrap();
         let lib = Library::open(&db).unwrap();
@@ -936,14 +927,11 @@ mod tests {
         let videos = lib.videos();
         assert_eq!(videos.len(), 1);
         assert_eq!(videos[0].id, id_a);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn move_waits_for_a_busy_database_without_half_writing() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-lib-busy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("lib-busy");
         let db = dir.join("t.db");
         let store = crate::history::Store::open(&db).unwrap();
         let lib = Library::open(&db).unwrap();
@@ -970,7 +958,6 @@ mod tests {
         assert!(lib.record_move(&moved, MOVE_WAIT));
         assert_eq!(lib.videos()[0].path, display_path(&b));
         assert!(store.position(&old).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -982,9 +969,7 @@ mod tests {
 
     #[test]
     fn folder_sets_and_ignored_groups_are_kept() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-lib-sets-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("lib-sets");
         let lib = Library::open(&dir.join("t.db")).unwrap();
         let folder = lib.add_folder(dir.to_str().unwrap()).unwrap();
         let set = lib.create_folder_set("Films", &[folder]).unwrap();
@@ -998,12 +983,11 @@ mod tests {
         assert!(lib.ignored_duplicates().contains("1-2"));
         lib.ignore_duplicate("1-2", false);
         assert!(lib.ignored_duplicates().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_clear_that_cannot_get_the_lock_reports_it_and_keeps_everything() {
-        let (lib, dir) = temp_lib("busy-clear");
+        let (dir, lib) = temp_lib("busy-clear");
         let media = dir.join("media");
         lib.add_folder(media.to_str().unwrap()).unwrap();
         let other = Connection::open(dir.join("t.db")).unwrap();
@@ -1013,12 +997,11 @@ mod tests {
         assert_eq!(lib.folders().len(), 1);
         assert!(lib.clear());
         assert!(lib.folders().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn replaced_and_rejected_thumbnails_are_handed_back_for_deletion() {
-        let (lib, dir) = temp_lib("thumbs");
+        let (dir, lib) = temp_lib("thumbs");
         let media = dir.join("media");
         let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
         let file = media.join("clip.mp4");
@@ -1036,20 +1019,18 @@ mod tests {
         let outside = crate::probe::Info { thumb: Some(dir.join("elsewhere.jpg")), ..Default::default() };
         assert!(lib.set_probe_result(&first, Some(&outside)).is_empty());
         assert_eq!(lib.videos()[0].thumb.as_deref(), Some(Library::thumbs_dir().join("b.jpg").to_str().unwrap()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn temp_lib(name: &str) -> (Library, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("tp-lib-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("media")).unwrap();
+    fn temp_lib(name: &str) -> (TestDir, Library) {
+        let dir = TestDir::new(name);
+        std::fs::create_dir(dir.join("media")).unwrap();
         let lib = Library::open(&dir.join("t.db")).unwrap();
-        (lib, dir)
+        (dir, lib)
     }
 
     #[test]
     fn scan_tag_and_remove() {
-        let (lib, dir) = temp_lib("scan");
+        let (dir, lib) = temp_lib("scan");
         let media = dir.join("media");
         let file = media.join("\u{7B2C}1\u{8BB2}.mp4");
         std::fs::write(&file, b"x").unwrap();
@@ -1097,12 +1078,11 @@ mod tests {
 
         lib.remove_folder(fid).unwrap();
         assert!(lib.folders().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn removing_overlapping_roots_keeps_the_video_and_then_clears_its_favorite() {
-        let (lib, dir) = temp_lib("overlap");
+        let (dir, lib) = temp_lib("overlap");
         let parent = dir.join("media");
         let child = parent.join("child");
         std::fs::create_dir(&child).unwrap();
@@ -1127,7 +1107,7 @@ mod tests {
 
     #[test]
     fn a_late_probe_cannot_change_a_reused_video_id() {
-        let (lib, dir) = temp_lib("late-probe");
+        let (dir, lib) = temp_lib("late-probe");
         let media = dir.join("media");
         let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
         lib.upsert_file(folder, &media.join("old.mp4"), 1, 1).unwrap();
@@ -1147,7 +1127,7 @@ mod tests {
 
     #[test]
     fn a_late_move_cannot_take_an_unrelated_videos_reused_id() {
-        let (lib, dir) = temp_lib("late-move");
+        let (dir, lib) = temp_lib("late-move");
         let store = crate::history::Store::open(&dir.join("t.db")).unwrap();
         let old_root = dir.join("media");
         let new_root = dir.join("replacement");
@@ -1180,8 +1160,7 @@ mod tests {
 
     #[test]
     fn a_library_from_before_favorite_moments_gains_the_column() {
-        let dir = std::env::temp_dir().join(format!("tp-fav-moment-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("fav-moment");
         let path = dir.join("old.db");
         let old = Connection::open(&path).unwrap();
         old.execute_batch("CREATE TABLE collection_items (collection_id INTEGER NOT NULL, video_id INTEGER NOT NULL,
@@ -1196,6 +1175,5 @@ mod tests {
         // Opening again doesn't fail on the column that's there now.
         drop(lib);
         assert!(Library::open(&path).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

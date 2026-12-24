@@ -379,6 +379,7 @@ fn next_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use crate::playlist::LoopMode;
 
     #[test]
@@ -435,8 +436,7 @@ mod tests {
 
     #[test]
     fn hover_sizes_are_read_in_the_background_and_refreshed() {
-        let dir = std::env::temp_dir().join(format!("tp-size-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("size");
         let file = dir.join("a.mp4");
         std::fs::write(&file, [0u8; 1234]).unwrap();
         let path = file.to_string_lossy().into_owned();
@@ -486,7 +486,6 @@ mod tests {
         }
         assert_eq!(playlist.items[0].path, missing);
         assert_eq!(metadata.totals(&playlist).bytes, 11);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn totals_follow_measurements_and_edits_without_rescanning_completed_lists() {

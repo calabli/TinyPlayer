@@ -491,6 +491,7 @@ impl Playlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn removing_the_current_item_moves_on_like_next() {
@@ -672,9 +673,7 @@ mod tests {
 
     #[test]
     fn folder_fill_is_deferred_and_merged() {
-        let dir = std::env::temp_dir().join(format!("tp-fill-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("fill");
         for n in ["\u{7B2C}1\u{8BB2}.mp4", "\u{7B2C}2\u{8BB2}.mp4", "\u{7B2C}10\u{8BB2}.mp4", "notes.txt"] {
             std::fs::write(dir.join(n), b"x").unwrap();
         }
@@ -697,7 +696,6 @@ mod tests {
         let (g2, ..) = p.take_pending_fill().unwrap();
         p.set_files(std::slice::from_ref(&file), true);
         assert!(!p.merge_folder(g2, &name, scan_dir(&folder)));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -770,8 +768,7 @@ mod tests {
 
     #[test]
     fn an_empty_folder_keeps_the_playing_queue_and_shuffle_indices() {
-        let dir = std::env::temp_dir().join(format!("tp-empty-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("empty");
         let mut p = list(3, LoopMode::Off);
         p.set_shuffle(true);
         assert_eq!(p.set_files(&[dir.display().to_string()], false), None);

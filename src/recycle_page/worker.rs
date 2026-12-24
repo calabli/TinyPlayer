@@ -262,11 +262,11 @@ impl BinState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn cancellation_leaves_unprocessed_items_in_the_bin() {
-        let root = std::env::temp_dir().join(format!("tiny-batch-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = TestDir::new("batch");
         let lib = Library::open(&root.join("batch.db")).unwrap();
         let file = root.join("batch.mp4");
         std::fs::write(&file, b"test").unwrap();
@@ -278,8 +278,6 @@ mod tests {
         status.cancel.store(false, Ordering::Relaxed);
         assert_eq!(run_batch(&lib, vec![entry.id], Operation::Restore, &status).done, 1);
         assert_eq!(std::fs::read(file).unwrap(), b"test");
-        drop(lib);
-        let _ = std::fs::remove_dir_all(root);
     }
     #[test]
     fn failure_reasons_distinguish_identity_and_disk_errors() {

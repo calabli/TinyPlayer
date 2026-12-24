@@ -315,11 +315,11 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn the_file_playing_at_an_update_restart_reopens_where_it_was() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-reopen-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("reopen");
         let file = dir.join("video.mp4");
         std::fs::write(&file, b"sample").unwrap();
         let path = file.to_string_lossy().into_owned();
@@ -373,13 +373,11 @@ mod tests {
         tracker.settings.clear_on_exit = true;
         tracker.reopen_after_update(&path);
         assert_eq!(reopen(&tracker), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn leaving_private_mode_does_not_save_private_progress() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-private-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("private");
         let file = dir.join("video.mp4");
         std::fs::write(&file, b"sample").unwrap();
         let path = file.to_string_lossy().into_owned();

@@ -428,19 +428,18 @@ fn disk_bin(_file: &Path, _data: Option<&Path>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
-    pub(super) fn setup(name: &str) -> (Library, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("tp-bin-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("media")).unwrap();
-        // Without Windows' `\\?\` prefix, like the paths the library stores.
-        let dir = PathBuf::from(display_path(&std::fs::canonicalize(&dir).unwrap()));
-        (Library::open(&dir.join("t.db")).unwrap(), dir)
+    pub(super) fn setup(name: &str) -> (TestDir, Library) {
+        let dir = TestDir::new(name).resolved();
+        std::fs::create_dir(dir.join("media")).unwrap();
+        let lib = Library::open(&dir.join("t.db")).unwrap();
+        (dir, lib)
     }
 
     #[test]
     fn a_library_video_comes_back_with_its_row() {
-        let (lib, dir) = setup("library");
+        let (dir, lib) = setup("library");
         let media = dir.join("media");
         let file = media.join("clip.mp4");
         std::fs::write(&file, b"video").unwrap();
@@ -465,12 +464,11 @@ mod tests {
         assert_eq!((back.len(), back[0].id), (1, id));
         assert_eq!(back[0].tags, ["keep"]);
         assert_eq!(lib.bin_count(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_name_taken_meanwhile_is_kept_and_the_restored_file_renamed() {
-        let (lib, dir) = setup("clash");
+        let (dir, lib) = setup("clash");
         let file = dir.join("media").join("a.mp4");
         std::fs::write(&file, b"old").unwrap();
         let entry = lib.move_to_bin(&file, 12.0).unwrap();
@@ -480,12 +478,11 @@ mod tests {
         assert_eq!(restored, dir.join("media").join("a (2).mp4"));
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(std::fs::read(&restored).unwrap(), b"old");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_missing_folder_is_made_again_on_restore() {
-        let (lib, dir) = setup("folder");
+        let (dir, lib) = setup("folder");
         let sub = dir.join("media").join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         let file = sub.join("b.mp4");
@@ -495,12 +492,11 @@ mod tests {
         assert!(!lib.bin_entries().unwrap()[0].folder_exists());
         assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
         assert!(file.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn purging_deletes_the_file_and_the_library_row() {
-        let (lib, dir) = setup("purge");
+        let (dir, lib) = setup("purge");
         let media = dir.join("media");
         let file = media.join("c.mp4");
         std::fs::write(&file, b"c").unwrap();
@@ -516,12 +512,11 @@ mod tests {
         let rows: i64 = lib.db.query_row("SELECT COUNT(*) FROM videos", [], |r| r.get(0)).unwrap();
         let tags: i64 = lib.db.query_row("SELECT COUNT(*) FROM video_tags", [], |r| r.get(0)).unwrap();
         assert_eq!((rows, tags), (0, 0));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn only_entries_older_than_the_limit_expire() {
-        let (lib, dir) = setup("expire");
+        let (dir, lib) = setup("expire");
         let media = dir.join("media");
         for name in ["old.mp4", "new.mp4"] {
             std::fs::write(media.join(name), name).unwrap();
@@ -534,7 +529,6 @@ mod tests {
         lib.purge_expired(30);
         let left = lib.bin_entries().unwrap();
         assert_eq!((left.len(), left[0].name().as_str()), (1, "new.mp4"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -543,7 +537,7 @@ mod tests {
     }
     #[test]
     fn legacy_ids_are_preserved_and_never_reused_across_windows() {
-        let (lib, dir) = setup("legacy-ids");
+        let (dir, lib) = setup("legacy-ids");
         lib.db.execute_batch("DROP TABLE trash").unwrap();
         lib.db.execute_batch(&SCHEMA.replace(" AUTOINCREMENT", "")).unwrap();
         let a = dir.join("media/a.mp4");
@@ -562,7 +556,7 @@ mod tests {
 
     #[test]
     fn clearing_the_library_cannot_reassign_a_binned_row() {
-        let (lib, dir) = setup("clear-identity");
+        let (dir, lib) = setup("clear-identity");
         let media = dir.join("media");
         let add = |name: &str| {
             let id = lib.add_folder(media.to_str().unwrap()).unwrap();
@@ -583,7 +577,7 @@ mod tests {
 
     #[test]
     fn a_conflicting_restore_preserves_the_original_history_only() {
-        let (lib, dir) = setup("collision-history");
+        let (dir, lib) = setup("collision-history");
         let store = crate::history::Store::open(&dir.join("t.db")).unwrap();
         let path = dir.join("media/a.mp4");
         std::fs::write(&path, b"old").unwrap();
@@ -606,7 +600,7 @@ mod tests {
 
     #[test]
     fn failed_writes_leave_the_file_in_its_previous_location() {
-        let (lib, dir) = setup("rollback");
+        let (dir, lib) = setup("rollback");
         let path = dir.join("media/a.mp4");
         std::fs::write(&path, b"original").unwrap();
         lib.db.execute_batch("CREATE TRIGGER fail_bin BEFORE INSERT ON trash BEGIN SELECT RAISE(ABORT, 'failed'); END").unwrap();
@@ -626,7 +620,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn recycling_a_symlink_leaves_its_target_in_place() {
-        let (lib, dir) = setup("symlink");
+        let (dir, lib) = setup("symlink");
         let file = dir.join("media/real.mp4");
         let link = dir.join("media/link.mp4");
         std::fs::write(&file, b"real").unwrap();
@@ -638,7 +632,7 @@ mod tests {
 
     #[test]
     fn a_retry_cannot_move_a_replacement_with_the_same_size() {
-        let (lib, dir) = setup("replaced");
+        let (dir, lib) = setup("replaced");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let source = bin_source(&file).unwrap();
@@ -651,7 +645,7 @@ mod tests {
 
     #[test]
     fn a_failed_purge_statement_keeps_the_file_restorable() {
-        let (lib, dir) = setup("purge-failed");
+        let (dir, lib) = setup("purge-failed");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
@@ -666,7 +660,7 @@ mod tests {
 
     #[test]
     fn recovery_finishes_only_the_purges_that_already_unlinked() {
-        let (lib, dir) = setup("purge-restart");
+        let (dir, lib) = setup("purge-restart");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"first").unwrap();
         let first = lib.move_to_bin(&file, 0.0).unwrap();
@@ -685,7 +679,7 @@ mod tests {
 
     #[test]
     fn a_consumed_bin_id_never_returns_the_replacement_file() {
-        let (lib, dir) = setup("consumed");
+        let (dir, lib) = setup("consumed");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
@@ -699,7 +693,7 @@ mod tests {
 
     #[test]
     fn failed_commit_after_unlink_is_reconciled_on_restart() {
-        let (lib, dir) = setup("commit-failed");
+        let (dir, lib) = setup("commit-failed");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
@@ -719,7 +713,7 @@ mod tests {
 
     #[test]
     fn replacing_the_stored_file_blocks_restore_purge_and_expiry() {
-        let (lib, dir) = setup("bin-replaced");
+        let (dir, lib) = setup("bin-replaced");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let e = lib.move_to_bin(&file, 0.0).unwrap();
@@ -737,7 +731,7 @@ mod tests {
 
     #[test]
     fn legacy_entries_require_manual_cleanup() {
-        let (lib, dir) = setup("legacy-identity");
+        let (dir, lib) = setup("legacy-identity");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let e = lib.move_to_bin(&file, 0.0).unwrap();
@@ -748,7 +742,7 @@ mod tests {
 
     #[test]
     fn interrupted_staging_recovers_without_unlinking() {
-        let (lib, dir) = setup("stage-recovery");
+        let (dir, lib) = setup("stage-recovery");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let e = lib.move_to_bin(&file, 0.0).unwrap();
@@ -761,7 +755,7 @@ mod tests {
 
     #[test]
     fn stale_catalog_path_preserves_both_video_records() {
-        let (lib, dir) = setup("stale-restore");
+        let (dir, lib) = setup("stale-restore");
         let media = dir.join("media");
         let file = media.join("a.mp4");
         let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
@@ -779,7 +773,7 @@ mod tests {
 
     #[test]
     fn failed_identity_check_cannot_authorize_cleanup_on_restart() {
-        let (lib, dir) = setup("failed-intent");
+        let (dir, lib) = setup("failed-intent");
         let file = dir.join("media/test.mp4");
         std::fs::write(&file, b"real").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
@@ -796,7 +790,7 @@ mod tests {
 
     #[test]
     fn legacy_replacement_survives_manual_purge() {
-        let (lib, dir) = setup("legacy-purge");
+        let (dir, lib) = setup("legacy-purge");
         let file = dir.join("media/test.mp4");
         std::fs::write(&file, b"real").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
@@ -809,7 +803,7 @@ mod tests {
 
     #[test]
     fn timestamp_change_allows_restore_but_blocks_deletion() {
-        let (lib, dir) = setup("touch");
+        let (dir, lib) = setup("touch");
         let file = dir.join("media/test.mp4");
         std::fs::write(&file, b"real").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
@@ -822,7 +816,7 @@ mod tests {
 
     #[test]
     fn unconfirmed_disappearance_preserves_staged_metadata() {
-        let (lib, dir) = setup("lost-stage");
+        let (dir, lib) = setup("lost-stage");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let e = lib.move_to_bin(&file, 0.0).unwrap();
@@ -834,7 +828,7 @@ mod tests {
 
     #[test]
     fn another_window_cannot_take_over_active_purge() {
-        let (lib, dir) = setup("active-stage");
+        let (dir, lib) = setup("active-stage");
         let other = Library::open(&dir.join("t.db")).unwrap();
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
@@ -851,7 +845,7 @@ mod tests {
 
     #[test]
     fn interrupted_renames_follow_committed_catalog_state() {
-        let (lib, dir) = setup("rename-recovery");
+        let (dir, lib) = setup("rename-recovery");
         let file = dir.join("media/a.mp4");
         let staged = dir.join("target");
         std::fs::write(&file, b"real").unwrap();
@@ -871,7 +865,7 @@ mod tests {
 
     #[test]
     fn folder_move_uses_snapshot_size_not_stale_index() {
-        let (lib, dir) = setup("move-size");
+        let (dir, lib) = setup("move-size");
         let media = dir.join("media");
         let file = media.join("a.mp4");
         std::fs::write(&file, b"real").unwrap();
@@ -890,7 +884,7 @@ mod tests {
 
     #[test]
     fn interrupted_restore_survives_expiry_and_scan_without_a_duplicate() {
-        let (lib, dir) = setup("expired-restore");
+        let (dir, lib) = setup("expired-restore");
         let media = dir.join("media");
         let file = media.join("a.mp4");
         std::fs::write(&file, b"real").unwrap();
@@ -914,7 +908,7 @@ mod tests {
 
     #[test]
     fn manual_restore_reconciles_after_lock_contention() {
-        let (lib, dir) = setup("busy-startup");
+        let (dir, lib) = setup("busy-startup");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let e = lib.move_to_bin(&file, 0.0).unwrap();
@@ -929,7 +923,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cleanup_never_removes_a_preexisting_directory() {
-        let (lib, dir) = setup("foreign-dir");
+        let (dir, lib) = setup("foreign-dir");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let e = lib.move_to_bin(&file, 0.0).unwrap();
@@ -944,7 +938,7 @@ mod tests {
 
     #[test]
     fn legacy_log_is_migrated_without_replacing_unresolved_operations() {
-        let (lib, dir) = setup("old-log");
+        let (dir, lib) = setup("old-log");
         let path = dir.join("t.bin-renames.db");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch("CREATE TABLE renames(stored TEXT PRIMARY KEY, original TEXT, identity TEXT, restoring INTEGER);
@@ -956,7 +950,7 @@ mod tests {
 
     #[test]
     fn pending_rename_excludes_an_expired_entry_even_before_recovery() {
-        let (lib, dir) = setup("pending-expiry");
+        let (dir, lib) = setup("pending-expiry");
         let file = dir.join("media/a.mp4");
         std::fs::write(&file, b"real").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
@@ -969,7 +963,7 @@ mod tests {
 
     #[test]
     fn deferred_restore_is_excluded_from_scan_and_retried_when_disk_returns() {
-        let (lib, dir) = setup("deferred-scan");
+        let (dir, lib) = setup("deferred-scan");
         let media = dir.join("media");
         let file = media.join("a.mp4");
         std::fs::write(&file, b"real").unwrap();

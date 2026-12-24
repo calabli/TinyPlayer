@@ -392,11 +392,11 @@ fn walk(dir: &Path, depth: usize, quit: &AtomicBool, f: &mut dyn FnMut(&Path, &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn a_busy_database_retries_the_same_scan_batch() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-scan-retry-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("scan-retry");
         let db = dir.join("library.db");
         let lib = Library::open(&db).unwrap();
         lib.add_folder(dir.to_str().unwrap()).unwrap();

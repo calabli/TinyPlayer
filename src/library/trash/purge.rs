@@ -474,11 +474,11 @@ fn unlink_checked(stage: &Path, expected: &str, _payload: &Path) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn replacement_after_catalog_checks_is_not_unlinked() {
-        let dir = std::env::temp_dir().join(format!("tp-final-check-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("final-check");
         let stage = dir.join("stage");
         std::fs::write(&stage, b"real").unwrap();
         let identity = crate::file_identity::file(&stage).unwrap();

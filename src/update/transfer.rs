@@ -58,6 +58,7 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
@@ -103,15 +104,12 @@ mod tests {
             assert!(headers.lines().any(|line| line.eq_ignore_ascii_case("Range: bytes=6-")));
             second.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 6-11/12\r\nConnection: close\r\n\r\nsecond").unwrap();
         });
-        let dir = std::env::temp_dir().join(format!("tinyplayer-transfer-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = TestDir::new("transfer");
         let part = dir.join("package.part");
         get(&format!("{base}/package"), &part, || false, |_| {}).unwrap();
         server.join().unwrap();
         assert_eq!(std::fs::read(&part).unwrap(), b"first-second");
         assert!(!part.with_extension("headers").exists());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -135,14 +133,11 @@ mod tests {
                 second.write_all(full).unwrap();
             }
         });
-        let dir = std::env::temp_dir().join(format!("tinyplayer-transfer-fallback-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = TestDir::new("transfer-fallback");
         let part = dir.join("package.part");
         std::fs::write(&part, b"com").unwrap();
         get(&format!("{base}/package"), &part, || false, |_| {}).unwrap();
         server.join().unwrap();
         assert_eq!(std::fs::read(&part).unwrap(), b"complete");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

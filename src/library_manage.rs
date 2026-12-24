@@ -367,6 +367,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use super::dup_page::in_scope;
 
     #[test]
@@ -390,9 +391,7 @@ mod tests {
 
     #[test]
     fn renaming_keeps_the_extension_and_refuses_a_clash() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-rename-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("rename");
         let from = dir.join("a.mp4");
         std::fs::write(&from, b"x").unwrap();
         std::fs::write(dir.join("b.mp4"), b"y").unwrap();
@@ -401,7 +400,6 @@ mod tests {
         let to = rename_video(&from, "c").unwrap();
         assert_eq!(to, dir.join("c.mp4"));
         assert!(to.exists() && !from.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

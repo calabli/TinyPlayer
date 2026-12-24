@@ -518,6 +518,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     fn mem() -> Store {
         Store::open(Path::new(":memory:")).unwrap()
@@ -525,9 +526,7 @@ mod tests {
 
     #[test]
     fn busy_database_leaves_settings_for_the_next_try() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-settings-busy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("settings-busy");
         let db = dir.join("t.db");
         let s = Store::open(&db).unwrap();
         s.load_settings();
@@ -541,7 +540,6 @@ mod tests {
 
         assert!(s.save_settings(&changed, SETTINGS_WAIT));
         assert!(Store::open(&db).unwrap().load_settings().shuffle);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -617,9 +615,7 @@ mod tests {
     /// put its old values back over what the other changed.
     #[test]
     fn a_window_saves_only_what_it_changed() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-settings-windows-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("settings-windows");
         let path = dir.join("t.db");
         let (a, b) = (Store::open(&path).unwrap(), Store::open(&path).unwrap());
         let (mut in_a, mut in_b) = (a.load_settings(), b.load_settings());
@@ -640,7 +636,6 @@ mod tests {
         in_b.theme = "dark".into();
         b.save_settings(&in_b, BUSY_TIMEOUT);
         assert_eq!(Store::open(&path).unwrap().load_settings().theme, "dark");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

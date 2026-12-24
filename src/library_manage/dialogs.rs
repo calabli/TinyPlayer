@@ -569,18 +569,19 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::time::Duration;
 
     #[test]
     fn move_picker_is_open_while_the_worker_loads_folders() {
-        let root = std::env::temp_dir().join(format!("tinyplayer-move-picker-{}", std::process::id()));
+        let root = TestDir::new("move-picker");
         let child = root.join("child");
         std::fs::create_dir_all(&child).unwrap();
         std::fs::create_dir_all(root.join(".hidden")).unwrap();
-        let picker = MovePicker::new(vec![1], vec![], vec![(3, root.clone())], &egui::Context::default());
+        let picker = MovePicker::new(vec![1], vec![], vec![(3, root.to_path_buf())], &egui::Context::default());
         let MoveTargets::Loading(search) = picker.targets else { panic!("picker did not start loading") };
         let dirs = search.rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(dirs.iter().map(|d| (d.root, d.path.as_path())).collect::<Vec<_>>(),
-            [(3, root.as_path()), (3, child.as_path())]);
+            [(3, &*root), (3, child.as_path())]);
     }
 }

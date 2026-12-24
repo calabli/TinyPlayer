@@ -482,6 +482,7 @@ impl Drop for Mover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     /// Point `TINYPLAYER_MOVE_TEST_DIR` at a folder on an exFAT or FAT drive,
     /// which has no exclusive rename, and run with `--ignored`.
@@ -489,28 +490,18 @@ mod tests {
     #[ignore]
     fn renames_keep_both_files_without_an_exclusive_rename() {
         let Ok(root) = std::env::var("TINYPLAYER_MOVE_TEST_DIR") else { return };
-        let dir = Path::new(&root).join(format!("tinyplayer-excl-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::within(Path::new(&root), "excl");
         fs::write(dir.join("a.mp4"), b"old").unwrap();
         fs::write(dir.join("new"), b"new").unwrap();
         assert_eq!(rename_exclusive(&dir.join("new"), &dir.join("a.mp4")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(rename_into(&dir.join("new"), &dir, OsStr::new("a.mp4")).unwrap(), dir.join("a (2).mp4"));
         assert_eq!(fs::read(dir.join("a.mp4")).unwrap(), b"old");
         assert_eq!(fs::read(dir.join("a (2).mp4")).unwrap(), b"new");
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-move-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
     fn concurrent_renames_keep_both_files() {
-        let dir = temp("concurrent");
+        let dir = TestDir::new("concurrent");
         let first = dir.join("first");
         let second = dir.join("second");
         fs::write(&first, b"first").unwrap();
@@ -533,7 +524,7 @@ mod tests {
 
     #[test]
     fn a_copy_is_verified_and_keeps_the_date() {
-        let dir = temp("copy");
+        let dir = TestDir::new("copy");
         let (from, part) = (dir.join("a.mp4"), dir.join("a.part"));
         fs::write(&from, vec![7u8; CHUNK + 5]).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -546,7 +537,7 @@ mod tests {
 
     #[test]
     fn cancelling_a_copy_keeps_the_original() {
-        let dir = temp("cancel");
+        let dir = TestDir::new("cancel");
         let (from, to_dir) = (dir.join("a.mp4"), dir.join("t"));
         fs::create_dir(&to_dir).unwrap();
         fs::write(&from, b"data").unwrap();
@@ -558,7 +549,7 @@ mod tests {
 
     #[test]
     fn a_folder_tree_copies_with_everything_in_it() {
-        let dir = temp("tree");
+        let dir = TestDir::new("tree");
         let from = dir.join("trip");
         fs::create_dir_all(from.join("day 1")).unwrap();
         fs::write(from.join("a.mp4"), b"video").unwrap();
@@ -573,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_folder_moves_on_one_disk() {
-        let dir = temp("folder");
+        let dir = TestDir::new("folder");
         let from = dir.join("trip");
         fs::create_dir_all(&from).unwrap();
         fs::write(from.join("a.mp4"), b"video").unwrap();
@@ -589,7 +580,7 @@ mod tests {
 
     #[test]
     fn a_rename_moves_and_avoids_a_clash() {
-        let dir = temp("rename");
+        let dir = TestDir::new("rename");
         let (from, to_dir) = (dir.join("a.mp4"), dir.join("t"));
         fs::create_dir(&to_dir).unwrap();
         fs::write(&from, b"new").unwrap();
@@ -609,7 +600,7 @@ mod tests {
 
     #[test]
     fn cross_disk_cleanup_keeps_new_entries_and_changed_files() {
-        let dir = temp("cleanup");
+        let dir = TestDir::new("cleanup");
         let from = dir.join("source");
         let to = dir.join("target");
         fs::create_dir_all(from.join("sub")).unwrap();
@@ -630,7 +621,7 @@ mod tests {
 
     #[test]
     fn undo_rejects_new_folder_contents_and_same_size_replacements() {
-        let dir = temp("undo-guard");
+        let dir = TestDir::new("undo-guard");
         let folder = dir.join("folder");
         fs::create_dir(&folder).unwrap();
         let file = folder.join("a.mp4");
@@ -643,7 +634,7 @@ mod tests {
         fs::rename(&file, dir.join("elsewhere")).unwrap();
         fs::write(&file, b"fake").unwrap();
         let mover = Mover::start(vec![Task::File(Job {
-            id: 1, from: file.clone(), expected: Some(before), to_dir: dir.clone(), to_name: None, folder_id: 1,
+            id: 1, from: file.clone(), expected: Some(before), to_dir: dir.to_path_buf(), to_name: None, folder_id: 1,
         })], || {});
         assert!(mover.rx.iter().any(|msg| matches!(msg, Msg::Failed)));
         assert_eq!(fs::read(file).unwrap(), b"fake");
@@ -653,7 +644,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn folder_snapshot_keeps_links_without_following_them() {
-        let dir = temp("link-undo");
+        let dir = TestDir::new("link-undo");
         let from = dir.join("src");
         let dest = dir.join("dest");
         fs::create_dir_all(&from).unwrap();
@@ -672,7 +663,7 @@ mod tests {
 
     #[test]
     fn cancelled_snapshot_does_not_publish_a_directory() {
-        let dir = temp("cancel-snapshot");
+        let dir = TestDir::new("cancel-snapshot");
         let from = dir.join("src");
         let dest = dir.join("dest");
         fs::create_dir_all(&from).unwrap();
@@ -688,9 +679,7 @@ mod tests {
     #[test]
     fn special_file_allows_rename_without_unsafe_undo() {
         // sockaddr_un limits the entire path, including TMPDIR.
-        let dir = PathBuf::from(format!("/tmp/tp-socket-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir(&dir).unwrap();
+        let dir = TestDir::within(Path::new("/tmp"), "socket");
         let from = dir.join("src");
         let dest = dir.join("to");
         fs::create_dir_all(&from).unwrap();
@@ -700,8 +689,6 @@ mod tests {
         let (to, _, snapshot) = move_folder(&from, &dest, None, None, &false.into(), &tx).unwrap();
         assert!(snapshot.is_none());
         assert!(to.join("sock").exists());
-        drop(_socket);
-        fs::remove_dir_all(dir).unwrap();
     }
 
 }

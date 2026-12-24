@@ -1,18 +1,19 @@
 use super::tests::setup;
 use super::*;
+use crate::test_dir::TestDir;
 
-fn expired(name: &str) -> (Library, PathBuf, Entry) {
-    let (lib, dir) = setup(name);
+fn expired(name: &str) -> (TestDir, Library, Entry) {
+    let (dir, lib) = setup(name);
     let file = dir.join("media/a.mp4");
     std::fs::write(&file, b"real").unwrap();
     let entry = lib.move_to_bin(&file, 0.0).unwrap();
     lib.db.execute("UPDATE trash SET deleted_at=0", []).unwrap();
-    (lib, dir, entry)
+    (dir, lib, entry)
 }
 
 #[test]
 fn late_staging_is_excluded_even_after_the_startup_check() {
-    let (lib, _, entry) = expired("late-stage");
+    let (_dir, lib, entry) = expired("late-stage");
     assert!(lib.recover_bin().unwrap());
     lib.stage_purge(entry.id).unwrap();
     assert_eq!(lib.purge_expired(7), 0);
@@ -24,7 +25,7 @@ fn late_staging_is_excluded_even_after_the_startup_check() {
 
 #[test]
 fn unresolved_rename_does_not_change_history_or_block_other_expiry() {
-    let (lib, dir, entry) = expired("unrelated-expiry");
+    let (dir, lib, entry) = expired("unrelated-expiry");
     let file = dir.join("media/b.mp4");
     std::fs::write(&file, b"other").unwrap();
     let pending = lib.move_to_bin(&file, 0.0).unwrap();
@@ -44,7 +45,7 @@ fn unresolved_rename_does_not_change_history_or_block_other_expiry() {
 
 #[test]
 fn mixed_version_logs_deduplicate_and_quarantine_conflicts() {
-    let (lib, dir, entry) = expired("mixed-versions");
+    let (dir, lib, entry) = expired("mixed-versions");
     let stored = Path::new(&entry.stored);
     RenameLog::open(&lib).unwrap().prepare(stored, Path::new(&entry.original), "id", true).unwrap();
     let db = rusqlite::Connection::open(dir.join("t.bin-renames.db")).unwrap();
@@ -71,7 +72,7 @@ fn mixed_version_logs_deduplicate_and_quarantine_conflicts() {
 #[cfg(unix)]
 #[test]
 fn recovery_removes_only_a_registered_staging_directory() {
-    let (lib, _, entry) = expired("registered-dir");
+    let (_dir, lib, entry) = expired("registered-dir");
     lib.stage_purge(entry.id).unwrap();
     lib.reserve_payload(entry.id).unwrap();
     let stage = Library::purge_stage(&entry);
@@ -87,14 +88,14 @@ fn scanner_honors_a_new_never_policy_while_waiting_for_recovery() {
     // Isolate the real scanner and its default data directory from parallel tests.
     const CHILD: &str = "TP_RETENTION_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let (_, dir) = setup("scanner-child");
+        let (dir, _) = setup("scanner-child");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "library::trash::recovery_tests::scanner_honors_a_new_never_policy_while_waiting_for_recovery",
             ])
             .env(CHILD, "1")
-            .env("TINYPLAYER_DATA_DIR", &dir)
+            .env("TINYPLAYER_DATA_DIR", dir.as_os_str())
             .status()
             .unwrap();
         assert!(status.success());
@@ -128,9 +129,10 @@ fn scanner_honors_a_new_never_policy_while_waiting_for_recovery() {
 
 #[test]
 fn interrupted_transaction_unwinds_before_recovery() {
-    let (lib, dir, entry) = expired("panic-stage");
+    let (dir, lib, entry) = expired("panic-stage");
+    let db = dir.join("t.db");
     let worker = std::thread::spawn(move || {
-        let lib = Library::open(&dir.join("t.db")).unwrap();
+        let lib = Library::open(&db).unwrap();
         let _guard = lib.purge_lock().unwrap();
         lib.stage_purge(entry.id).unwrap();
         let tx = lib.write_transaction(BUSY_TIMEOUT).unwrap();
@@ -146,7 +148,7 @@ fn interrupted_transaction_unwinds_before_recovery() {
 #[test]
 fn an_entry_survives_its_disk_getting_another_device_number() {
     for restore in [true, false] {
-        let (lib, dir, entry) = expired(&format!("remount-{restore}"));
+        let (dir, lib, entry) = expired(&format!("remount-{restore}"));
         let saved: String = lib.db.query_row("SELECT identity FROM trash_identity", [], |r| r.get(0)).unwrap();
         let moved = format!("999999:{}", saved.split_once(':').unwrap().1);
         lib.db.execute("UPDATE trash_identity SET identity=?1", [&moved]).unwrap();
@@ -167,7 +169,7 @@ fn an_entry_survives_its_disk_getting_another_device_number() {
 #[test]
 fn an_entry_whose_file_is_gone_can_be_purged_or_expire() {
     for expire in [true, false] {
-        let (lib, _, entry) = expired(&format!("gone-{expire}"));
+        let (_dir, lib, entry) = expired(&format!("gone-{expire}"));
         std::fs::remove_file(&entry.stored).unwrap();
         assert!(entry.gone());
         if expire {
@@ -182,7 +184,7 @@ fn an_entry_whose_file_is_gone_can_be_purged_or_expire() {
 
 #[test]
 fn a_missing_file_is_kept_while_an_interrupted_restore_may_have_it() {
-    let (lib, dir, entry) = expired("gone-pending");
+    let (dir, lib, entry) = expired("gone-pending");
     let stored = Path::new(&entry.stored);
     let identity = crate::file_identity::file(stored).unwrap();
     RenameLog::open(&lib).unwrap().prepare(stored, &dir.join("media/a.mp4"), &identity, true).unwrap();
@@ -193,7 +195,7 @@ fn a_missing_file_is_kept_while_an_interrupted_restore_may_have_it() {
 
 #[test]
 fn expiry_waits_without_failing_while_the_disk_is_away() {
-    let (lib, _, entry) = expired("unplugged");
+    let (_dir, lib, entry) = expired("unplugged");
     let bin = Path::new(&entry.stored).parent().unwrap();
     let away = bin.with_file_name("away");
     std::fs::rename(bin, &away).unwrap();
@@ -207,7 +209,7 @@ fn expiry_waits_without_failing_while_the_disk_is_away() {
 
 #[test]
 fn a_video_marked_missing_comes_back_under_its_name_with_its_row() {
-    let (lib, dir) = setup("marked-missing");
+    let (dir, lib) = setup("marked-missing");
     let media = dir.join("media");
     let file = media.join("a.mp4");
     std::fs::write(&file, b"real").unwrap();
@@ -222,7 +224,7 @@ fn a_video_marked_missing_comes_back_under_its_name_with_its_row() {
 
 #[test]
 fn a_path_typed_in_another_case_still_finds_its_row() {
-    let (lib, dir) = setup("letter-case");
+    let (dir, lib) = setup("letter-case");
     let media = dir.join("media");
     let file = media.join("Movie.mp4");
     std::fs::write(&file, b"real").unwrap();

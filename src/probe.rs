@@ -214,6 +214,7 @@ pub fn first_jpg(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     /// Needs libmpv next to the test binary and a real video.
     /// Run with: TP_PROBE_FILE=path/to/video.mp4 cargo test probe -- --ignored
@@ -221,10 +222,9 @@ mod tests {
     #[ignore]
     fn probes_a_real_file() {
         let Some(file) = std::env::var_os("TP_PROBE_FILE") else { return };
-        let dir = std::env::temp_dir().join("tinyplayer-probe-test");
+        let dir = TestDir::new("probe");
         let mut prober = Prober::new(&dir).expect("libmpv");
         let dest = dir.join("thumb.jpg");
-        let _ = std::fs::remove_file(&dest);
         let t = Instant::now();
         let info = prober.probe(Path::new(&file), &dest).expect("probe");
         eprintln!("{info:?} in {:?}", t.elapsed());

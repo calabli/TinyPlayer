@@ -38,6 +38,8 @@ mod single_instance;
 mod sleep_timer;
 mod split_layout;
 mod stats_page;
+#[cfg(test)]
+mod test_dir;
 mod theme;
 mod update;
 mod video;

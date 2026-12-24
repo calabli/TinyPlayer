@@ -251,11 +251,12 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use crate::history::{Store, file_key};
 
     #[test]
     fn shutdown_journals_disk_completions_while_the_catalog_is_locked() {
-        let root = std::env::temp_dir().join(format!("tinyplayer-move-journal-{}", std::process::id()));
+        let root = TestDir::new("move-journal");
         let source = root.join("source");
         let dest = root.join("dest");
         std::fs::create_dir_all(&source).unwrap();

@@ -265,7 +265,7 @@ macOS 脚本用 dylibbundler 把 libmpv 的依赖一起打进 `Contents/Framewor
 ## 12. 开发约定
 
 - **源码不含中文**：界面文字用英文写在代码里作为键，`tr("…")` / `tf("…{}…", &[..])` 取译文，中文放在 `locales/zh-CN.tsv`（英文键、制表符、中文）。源文件出现中文、或某个键缺少中文时测试失败。英文相同但中文不同的文字在键后加 `|语境`（如 `Off|short`），界面上不显示。
-- **测试**：`cargo test`（约 160 个单元测试，覆盖播放规则、设置往返、布局、更新解析、文件移动等）；`cargo clippy --all-targets` 保持零警告。
+- **测试**：`cargo test`（约 160 个单元测试，覆盖播放规则、设置往返、布局、更新解析、文件移动等）；`cargo clippy --all-targets` 保持零警告。测试要用临时文件夹时用 `test_dir.rs` 的 `TestDir`，离开作用域（包括测试失败）就自动删除；先于打开其中文件的变量声明，否则 Windows 上删不掉。
 - **注释**：模块顶部 `//!` 说明职责和关键取舍；注释写“为什么”，不复述代码。
 - **提交信息**：用一句话描述用户能感知的变化（如“Free multi-view panes and their video memory when they close”）。
 - **CHANGELOG**：中英文同步，每条写给用户看，会显示在应用内更新对话框中。

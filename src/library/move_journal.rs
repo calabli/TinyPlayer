@@ -167,6 +167,7 @@ pub(crate) fn recover(path: &Path, lib: &Library) -> Result<bool, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn only_a_damaged_journal_is_given_up() {
@@ -184,21 +185,16 @@ mod tests {
 
     #[test]
     fn a_journal_without_its_table_is_treated_as_empty() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-journal-empty-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("journal-empty");
         let lib = Library::open(&dir.join("library.db")).unwrap();
         let journal = dir.join("pending-moves.db");
         std::fs::write(&journal, b"").unwrap();
         assert!(recover(&journal, &lib).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_unreadable_journal_can_be_set_aside() {
-        let dir = std::env::temp_dir().join(format!("tinyplayer-journal-bad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("journal-bad");
         let lib = Library::open(&dir.join("library.db")).unwrap();
         let journal = dir.join("pending-moves.db");
         std::fs::write(&journal, b"this is not a database file, just some text").unwrap();
@@ -208,6 +204,5 @@ mod tests {
         assert!(!dir.join("pending-moves.db-journal").exists());
         assert!(!journal.exists());
         assert!(recover(&journal, &lib).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
