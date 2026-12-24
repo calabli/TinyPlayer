@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.69
+
+- Favorite, folder and delete controls now stay beside the back button when playback details change
+- The top bar prioritizes file size and average MB per minute as the window narrows. Click the ellipsis for full details and, in compact windows, the Multi-view and Several windows switches
+- The top bar and playlist now share file size measurements that refresh in the background
+
 ## 0.1.68
 
 - The playback top bar now shows average MB per minute next to the file size. It hides this value when space is limited or the file size or duration is unknown
