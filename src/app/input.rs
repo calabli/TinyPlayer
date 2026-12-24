@@ -46,6 +46,14 @@ fn read_input(ctx: &egui::Context) -> InputFrame {
     })
 }
 
+/// How far to scroll what's in `rect`, in points; None if the pointer is
+/// elsewhere. Raw wheel events count a mouse's notches in lines and a
+/// trackpad's in points; egui's delta has both in points, and spreads a notch
+/// over a few frames.
+fn scroll_over(ctx: &egui::Context, rect: Rect) -> Option<f32> {
+    ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)).then(|| i.smooth_scroll_delta().y))
+}
+
 impl App {
     pub(super) fn handle_input(&mut self, ctx: &egui::Context) {
         if self.player.is_none() {
@@ -84,7 +92,13 @@ impl App {
                 self.player_key(ctx, key, modifiers, &state);
             }
         }
-        if !self.settings_overlay.open && !self.multi.on && !wheels.is_empty()
+        if self.settings_overlay.open || self.multi.on {
+            return;
+        }
+        // Over the sidebar the wheel scrolls the list instead of changing volume.
+        if self.side.open && let Some(delta) = scroll_over(ctx, self.side.rect) {
+            self.side.scroll -= delta;
+        } else if !wheels.is_empty()
             && let Some(player) = &self.player {
                 let state = player.state.clone();
                 for (scroll, modifiers) in wheels {
@@ -235,19 +249,14 @@ impl App {
         }
     }
 
-    /// The wheel: scrolls the sidebar, zooms a panorama (or with Ctrl/Cmd), or
+    /// The wheel over the video: zooms a panorama (or with Ctrl/Cmd), or
     /// changes the volume.
     fn wheel(&mut self, ctx: &egui::Context, scroll: f32, cmd: bool, s: &crate::player::State) {
         let Some(player) = &self.player else { return };
-        // Over the sidebar the wheel scrolls the list instead of changing volume.
-        let over_side = self.side.open
-            && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| self.side.rect.contains(p));
         // With the quick settings or the speed menu open, the wheel belongs to
         // them (their lists scroll), never to the volume.
         let menu_open = self.quick.open || self.speed_menu;
-        if over_side {
-            self.side.scroll -= scroll;
-        } else if menu_open {
+        if menu_open {
         } else if scroll != 0.0 && !s.idle && self.vr.format.is_some() {
             self.zoom_view(ctx, scroll.signum() as f64 * vr::WHEEL_STEP, true);
         } else if scroll != 0.0 && !s.idle && cmd {
@@ -310,6 +319,42 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scrolls one event over a 100-point square and returns how far it went.
+    fn scrolled(unit: egui::MouseWheelUnit, delta: f32, pointer: egui::Pos2) -> Option<f32> {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(100.0, 100.0));
+        let mut events = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit, delta: vec2(0.0, delta), phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Unknown,
+            },
+        ];
+        let mut total = None;
+        for frame in 0..60 {
+            ctx.begin_pass(egui::RawInput {
+                time: Some(frame as f64 / 60.0),
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            });
+            if let Some(d) = scroll_over(&ctx, rect) {
+                *total.get_or_insert(0.0) += d;
+            }
+            ctx.end_pass().textures_delta.clear();
+        }
+        total
+    }
+
+    #[test]
+    fn a_wheel_notch_scrolls_the_list_by_lines_and_a_trackpad_by_points() {
+        let inside = pos2(50.0, 50.0);
+        let notch = scrolled(egui::MouseWheelUnit::Line, -1.0, inside).unwrap();
+        assert!((notch + 40.0).abs() < 0.5, "one notch went {notch} points");
+        let swipe = scrolled(egui::MouseWheelUnit::Point, -6.0, inside).unwrap();
+        assert!((swipe + 6.0).abs() < 0.01, "a 6-point swipe went {swipe} points");
+        assert_eq!(scrolled(egui::MouseWheelUnit::Line, -1.0, pos2(150.0, 50.0)), None);
+    }
 
     #[test]
     fn a_key_keeps_the_modifiers_it_had_when_pressed() {

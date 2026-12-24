@@ -134,6 +134,10 @@ impl Player {
     pub fn new() -> Result<Self, String> {
         let mpv = Mpv::new(&[
             ("vo", "libmpv"),
+            // By default mpv hands over each frame early and makes the render
+            // call wait for its time. That call is on the UI thread: at 24 fps
+            // it left almost no time to scroll or react to the pointer.
+            ("video-timing-offset", "0"),
             ("hwdec", "auto-safe"),
             ("keep-open", "yes"),
             ("idle", "yes"),

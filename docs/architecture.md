@@ -147,6 +147,7 @@
 | 选项 | 值 | 原因 |
 |---|---|---|
 | `vo` | `libmpv` | 嵌入式渲染，由 render API 输出 |
+| `video-timing-offset` | `0` | 默认会提前交出画面，再让渲染调用等到显示时刻；渲染在界面线程上，24 帧视频会把界面占满，滚动和鼠标跟着卡 |
 | `hwdec` | `auto-safe`（翻转时 `auto-copy-safe`） | 硬件解码；翻转用 CPU 滤镜，需要回传模式 |
 | `keep-open` / `idle` | `yes` | 播完不退出，由应用决定下一步 |
 | `cache` | `auto` | 本地文件不强制预读 |
