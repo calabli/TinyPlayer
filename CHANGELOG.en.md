@@ -4,6 +4,11 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.70
+
+- The mouse wheel barely moved the playlist and the Marks tab. Both now scroll smoothly and keep up with the wheel
+- Scrolling lists and moving the pointer are smoother during playback, as video frames no longer hold up the interface
+
 ## 0.1.69
 
 - Favorite, folder and delete controls now stay beside the back button when playback details change
