@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.68
+
+- The playback top bar now shows average MB per minute next to the file size. It hides this value when space is limited or the file size or duration is unknown
+
 ## 0.1.67
 
 - Fixed videos in the recycle bin that could not be restored, deleted or expired after an external disk was reconnected
