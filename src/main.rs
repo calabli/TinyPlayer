@@ -29,6 +29,7 @@ mod multiview;
 mod player;
 mod quick_panel;
 mod recycle_page;
+mod replays;
 mod playlist;
 mod probe;
 mod scanner;

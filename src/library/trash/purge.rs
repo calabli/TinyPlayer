@@ -393,7 +393,7 @@ impl Library {
             }
         }
         let key = format!("bin:{}", entry.stored);
-        for table in ["history", "bookmarks"] {
+        for table in ["history", "bookmarks", "replays"] {
             tx.execute(&format!("DELETE FROM {table} WHERE key = ?1"), [&key])?;
         }
         tx.execute("DELETE FROM settings WHERE k = ?1", [format!("vr:{key}")])?;

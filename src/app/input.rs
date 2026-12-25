@@ -223,6 +223,7 @@ impl App {
             Key::Num0 if !cmd && !s.idle => self.reset_view(ctx, true),
             Key::V if !cmd && !s.idle => self.toggle_vr(ctx),
             Key::B if cmd && !s.idle => self.add_bookmark(ctx),
+            Key::J if !cmd && !s.idle => self.jump_replayed(ctx, !shift),
             Key::B if !s.idle => self.press_ab(ctx),
             Key::G if !cmd && !s.idle && !self.window.pip.on => self.show_side(ctx, true),
             Key::T if !cmd => self.toggle_on_top(ctx),

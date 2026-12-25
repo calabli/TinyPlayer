@@ -227,7 +227,8 @@ impl Library {
                  title TEXT NOT NULL, position REAL NOT NULL, duration REAL NOT NULL,
                  updated_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS play_events (id INTEGER PRIMARY KEY, key TEXT NOT NULL,
-                 path TEXT NOT NULL, started_at INTEGER NOT NULL, watched_secs REAL NOT NULL DEFAULT 0);",
+                 path TEXT NOT NULL, started_at INTEGER NOT NULL, watched_secs REAL NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS replays (key TEXT PRIMARY KEY, passes BLOB NOT NULL);",
         )?;
         db.execute_batch(SCHEMA)?;
         trash::initialize(&db)?;
@@ -459,6 +460,7 @@ impl Library {
                 params![target, path, source],
             )?;
         }
+        tx.execute("UPDATE OR REPLACE replays SET key = ?1 WHERE key = ?2", [target, source])?;
         tx.execute(
             "UPDATE OR REPLACE settings SET k = ?1 WHERE k = ?2",
             params![format!("vr:{}", target), format!("vr:{}", source)],
@@ -842,6 +844,7 @@ mod tests {
         store.save_position(&old, from.to_str().unwrap(), "film", 12.0, 60.0);
         store.record_play(&old, from.to_str().unwrap(), 1);
         store.add_bookmark(&old, from.to_str().unwrap(), 3.0, "x");
+        store.add_replays(&old, &[1.0]).unwrap();
         store.set_value(&format!("vr:{old}"), "360");
         lib.add_tag(id, "keep");
 
@@ -860,6 +863,8 @@ mod tests {
         assert_eq!(v.plays, 1);
         assert_eq!(v.tags, ["keep"]);
         assert_eq!(store.bookmarks(&new).len(), 1);
+        assert_eq!(store.replays(&new)[0], 100);
+        assert!(store.replays(&old).is_empty());
         assert_eq!(store.get_value(&format!("vr:{new}")).as_deref(), Some("360"));
         assert_eq!(store.get_value(&format!("vr:{old}")), None);
     }

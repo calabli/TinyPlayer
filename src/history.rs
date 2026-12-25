@@ -3,16 +3,18 @@
 //!
 //! Two kinds of data are kept apart on purpose:
 //! - `history` (resume positions, recent list) — cleared by "clear on exit"
-//! - `play_events` (play counts) — kept, only cleared by an explicit action
+//! - `play_events` (play counts) and `replays` (how often each part was
+//!   played) — kept, only cleared by an explicit action
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::audio_fx::{self, Channel, Gains};
 use crate::playlist::LoopMode;
+use crate::replays;
 
 /// A play counts once the viewer has watched this long (or 10% of the file,
 /// whichever is shorter).
@@ -99,6 +101,10 @@ pub struct Settings {
     pub multi_window: bool,
     /// Reopen the window where and as large as it was when TinyPlayer closed.
     pub remember_window: bool,
+    // History
+    /// Count which parts are watched again and again, and show them on the
+    /// seek bar.
+    pub show_replays: bool,
     // Library
     /// Days a deleted video stays in the recycle bin; 0 keeps it until emptied.
     pub trash_days: u32,
@@ -140,6 +146,7 @@ impl Default for Settings {
             device_volume: true,
             multi_window: false,
             remember_window: true,
+            show_replays: true,
             trash_days: 30,
         }
     }
@@ -250,6 +257,7 @@ impl Store {
                  created_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS bookmarks_key ON bookmarks(key, time);
+             CREATE TABLE IF NOT EXISTS replays (key TEXT PRIMARY KEY, passes BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS device_volumes (id TEXT PRIMARY KEY, volume REAL NOT NULL, name TEXT NOT NULL DEFAULT '');
              CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS watch_time (
@@ -469,8 +477,37 @@ impl Store {
         self.db.query_row("SELECT COUNT(*) FROM play_events", [], |r| r.get(0)).unwrap_or(0)
     }
 
+    /// Clears play counts, and with them which parts were played how often.
     pub fn clear_play_stats(&self) {
         let _ = self.db.execute("DELETE FROM play_events", []);
+        let _ = self.db.execute("DELETE FROM replays", []);
+    }
+
+    // ---- Replays ----
+
+    /// How often each stretch of a file was played (see `replays.rs`); empty
+    /// if it never was.
+    pub fn replays(&self, key: &str) -> Vec<u16> {
+        self.db
+            .query_row("SELECT passes FROM replays WHERE key = ?1", [key], |r| r.get::<_, Vec<u8>>(0))
+            .map(|blob| replays::decode(&blob))
+            .unwrap_or_default()
+    }
+
+    /// Adds passes to what is saved, which another window may have added to
+    /// meanwhile. Returns the new counts, or None if nothing was written.
+    pub fn add_replays(&self, key: &str, added: &[f32]) -> Option<Vec<u16>> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate).ok()?;
+        let mut counts = self.replays(key);
+        counts.resize(replays::BINS, 0);
+        replays::add_passes(&mut counts, added);
+        tx.execute(
+            "INSERT INTO replays (key, passes) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET passes = ?2",
+            params![key, replays::encode(&counts)],
+        )
+        .ok()?;
+        tx.commit().ok()?;
+        Some(counts)
     }
 
     // ---- Watch time ----
@@ -605,6 +642,7 @@ mod tests {
             device_volume: false,
             multi_window: true,
             remember_window: false,
+            show_replays: false,
             trash_days: 7,
         };
         s.save_settings(&custom, BUSY_TIMEOUT);
@@ -646,6 +684,25 @@ mod tests {
         s.clear_history();
         assert!(s.position("k").is_none());
         assert_eq!(s.play_count("k"), 1);
+    }
+
+    #[test]
+    fn replays_add_up_across_windows_until_the_stats_are_cleared() {
+        let dir = TestDir::new("replays");
+        let db = dir.join("t.db");
+        let (a, b) = (Store::open(&db).unwrap(), Store::open(&db).unwrap());
+        assert!(a.replays("k").is_empty());
+        let once = vec![1.0; replays::BINS];
+        a.add_replays("k", &once).unwrap();
+        let counts = b.add_replays("k", &once).unwrap();
+        assert_eq!(counts, vec![200; replays::BINS]);
+        assert_eq!(a.replays("k"), counts);
+        assert!(a.replays("other").is_empty());
+
+        a.clear_history();
+        assert_eq!(b.replays("k"), counts);
+        a.clear_play_stats();
+        assert!(b.replays("k").is_empty());
     }
 
     #[test]

@@ -137,9 +137,8 @@ impl App {
             self.show_osd(&ctx, "HISTORY  CLEARED");
         }
         if act.clear_stats {
-            if let Some(st) = &self.tracker.store {
-                st.clear_play_stats();
-            }
+            self.tracker.clear_play_stats();
+            self.multi.forget_replays();
             self.settings_overlay.stats = None;
             self.show_osd(&ctx, "PLAY STATS  CLEARED");
         }

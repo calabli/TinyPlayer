@@ -76,6 +76,11 @@ const BAR_H: f32 = 80.0;
 const WIDE_BAR: f32 = 680.0;
 const AB_COLOR: Color32 = Color32::from_rgb(0xFF, 0xC1, 0x4D);
 const BOOKMARK_COLOR: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x65);
+const REPLAY_COLOR: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x8A);
+/// Height of the hills over the parts watched again and again: at rest, below
+/// the subtitles the control bar lifts, and with the pointer on the seek bar.
+const REPLAY_H: f32 = 10.0;
+const REPLAY_HOT_H: f32 = 24.0;
 const HOVER_THUMB_W: f32 = 200.0;
 const PIP_MAX_SIDE: f32 = 400.0;
 const PIP_MARGIN: f32 = 24.0;
@@ -362,6 +367,32 @@ impl App {
         let chapter = &self.now.marks.chapters[i];
         player.seek_to(chapter.time, true);
         let text = format!("{} / {}  {}", i + 1, self.now.marks.chapters.len(), chapter.title);
+        self.show_osd(ctx, text);
+    }
+
+    /// To the next or previous part watched again and again.
+    fn jump_replayed(&mut self, ctx: &egui::Context, forward: bool) {
+        let Some(player) = &self.player else { return };
+        let Some(parts) = self.tracker.replayed().filter(|p| !p.is_empty()) else {
+            let why = if self.tracker.incognito {
+                tr("Rewatched parts are hidden in private mode")
+            } else if !self.tracker.settings.show_replays {
+                tr("Rewatched parts are off. Turn them on in Settings → History")
+            } else {
+                tr("No rewatched parts yet. They show after watching a part 3 times")
+            };
+            self.show_osd(ctx, why);
+            return;
+        };
+        let (pos, duration) = (player.state.position, player.state.duration);
+        let target = if forward { parts.next(pos, duration) } else { parts.prev(pos, duration) };
+        let Some(i) = target else {
+            self.show_osd(ctx, if forward { tr("No rewatched part after this") } else { tr("No rewatched part before this") });
+            return;
+        };
+        let at = parts.list[i].landing(duration);
+        player.seek_to(at, true);
+        let text = format!("{}  {} / {}   {}", tr("Rewatched"), i + 1, parts.list.len(), fmt_time(at));
         self.show_osd(ctx, text);
     }
 

@@ -148,6 +148,12 @@ impl MultiView {
         }
     }
 
+    pub fn forget_replays(&mut self) {
+        for pane in self.panes.values_mut().chain(self.dead.iter_mut()) {
+            pane.tracker.forget_replays();
+        }
+    }
+
     /// Progress tracking and events for the extra players.
     pub fn pump(&mut self) {
         for pane in self.panes.values_mut() {

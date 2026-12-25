@@ -500,18 +500,22 @@ mod tests {
         let media = dir.join("media");
         let file = media.join("c.mp4");
         std::fs::write(&file, b"c").unwrap();
+        let store = crate::history::Store::open(&dir.join("t.db")).unwrap();
+        store.add_replays(&crate::history::file_key(file.to_str().unwrap()).unwrap(), &[1.0]).unwrap();
         let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
         lib.upsert_file(folder, &file, 1, 1).unwrap();
         let video = lib.videos()[0].id;
         lib.add_tag(video, "gone");
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
+        let replays = || lib.db.query_row("SELECT COUNT(*) FROM replays", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(replays(), 1);
         assert_eq!(lib.purge_from_bin(&[entry.id]), (1, 0));
         assert_eq!(lib.purge_from_bin(&[entry.id]), (0, 0), "already gone");
         assert!(!Path::new(&entry.stored).exists());
         assert_eq!(lib.bin_count(), 0);
         let rows: i64 = lib.db.query_row("SELECT COUNT(*) FROM videos", [], |r| r.get(0)).unwrap();
         let tags: i64 = lib.db.query_row("SELECT COUNT(*) FROM video_tags", [], |r| r.get(0)).unwrap();
-        assert_eq!((rows, tags), (0, 0));
+        assert_eq!((rows, tags, replays()), (0, 0, 0));
     }
 
     #[test]

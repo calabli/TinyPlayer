@@ -130,8 +130,8 @@ pub fn show(
         Page::Video | Page::Library => ROW_H * 2.0 + 16.0,
         Page::Subtitles => ROW_H * 4.0 + 16.0,
         Page::Interface => ROW_H * 7.0 + 16.0,
-        Page::Shortcuts => 16.0 * 30.0 + 24.0,
-        Page::History => ROW_H * 6.0 + 52.0,
+        Page::Shortcuts => 17.0 * 30.0 + 24.0,
+        Page::History => ROW_H * 7.0 + 52.0,
     };
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         egui::ScrollArea::vertical()
@@ -147,8 +147,7 @@ pub fn show(
                     Page::Playback => 3,
                     Page::Video | Page::Library => 2,
                     Page::Subtitles => 4,
-                    Page::Interface => 7,
-                    Page::History => 6,
+                    Page::Interface | Page::History => 7,
                     _ => 0,
                 };
                 if group_rows > 0 {
@@ -448,6 +447,7 @@ fn shortcuts_page(rows: &Rows) {
         ("G".into(), tr("Chapters, bookmarks")),
         ("= / - / 0".into(), tr("Zoom in / out / reset")),
         ("Shift+← / →".into(), tr("Previous / next chapter")),
+        ("J / Shift+J".into(), tr("Next / previous rewatched part")),
         (format!("{cmd}B"), tr("Add bookmark")),
         (", / .".into(), tr("Previous / next frame")),
         ("B".into(), tr("A-B loop")),
@@ -534,6 +534,13 @@ fn history_page(
     label(r, tr("Clear history on exit"), tr("Clears positions and recents on exit. Play counts stay"), true);
     if toggle(ui, &p, r, "clear_on_exit", settings.clear_on_exit, true) {
     settings.clear_on_exit = !settings.clear_on_exit;
+    out.settings_changed = true;
+    }
+
+    let r = rows.next();
+    label(r, tr("Show rewatched parts"), tr("Parts you've watched 3 times or more rise above the seek bar. J jumps to the next"), true);
+    if toggle(ui, &p, r, "show_replays", settings.show_replays, true) {
+    settings.show_replays = !settings.show_replays;
     out.settings_changed = true;
     }
 

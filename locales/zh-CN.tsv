@@ -290,6 +290,7 @@ Playlist	播放列表
 Chapters, bookmarks	章节和书签
 Zoom in / out / reset	放大 / 缩小 / 还原
 Previous / next chapter	上一章 / 下一章
+Next / previous rewatched part	下一处 / 上一处常看片段
 Add bookmark	添加书签
 Previous / next frame	上一帧 / 下一帧
 A-B loop	A-B 循环
@@ -324,6 +325,14 @@ Clear when finished	播完自动清除
 Past 95% counts as watched, and the position is removed	播放超过 95% 视为看完，删除该条进度
 Clear history on exit	退出时清除播放记录
 Clears positions and recents on exit. Play counts stay	关闭时清空进度和最近播放，播放次数保留
+Show rewatched parts	显示常看片段
+Parts you've watched 3 times or more rise above the seek bar. J jumps to the next	看过 3 遍以上的片段在进度条上隆起，按 J 跳到下一处
+Rewatched	常看
+Rewatched parts are hidden in private mode	隐私模式下不显示常看片段
+Rewatched parts are off. Turn them on in Settings → History	常看片段已关闭，可在 设置 → 播放记录 打开
+No rewatched parts yet. They show after watching a part 3 times	还没有常看片段，同一段看满 3 遍后出现
+No rewatched part after this	后面没有常看片段了
+No rewatched part before this	前面没有常看片段了
 Private mode	隐私模式
 Check this folder for duplicates	检查这个文件夹的重复
 Only checking: {}	只检查：{}

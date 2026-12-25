@@ -23,6 +23,36 @@ pub(super) fn playback_edges(stage: Rect, pointer: Option<egui::Pos2>, resume_pr
     (p.y < stage.top() + 50.0, p.y > stage.bottom() - bottom_height)
 }
 
+/// Hills along the top of the seek bar, `height` tall at the most, standing on
+/// `base`. `heights` runs evenly from one end of the bar to the other.
+fn draw_hills(p: &egui::Painter, heights: &[f32], bar: egui::Rangef, base: f32, height: f32, color: Color32) {
+    let step = bar.span() / heights.len().max(1) as f32;
+    let top = |i: usize| pos2(bar.min + (i as f32 + 0.5) * step, base - heights[i] * height);
+    let mut i = 0;
+    while i < heights.len() {
+        if heights[i] <= 0.0 {
+            i += 1;
+            continue;
+        }
+        let end = (i..heights.len()).find(|&k| heights[k] <= 0.0).unwrap_or(heights.len());
+        let mut mesh = egui::Mesh::default();
+        for k in i..end {
+            let at = top(k);
+            let n = mesh.vertices.len() as u32;
+            mesh.colored_vertex(at, color);
+            mesh.colored_vertex(pos2(at.x, base), color);
+            if k > i {
+                mesh.add_triangle(n - 2, n - 1, n);
+                mesh.add_triangle(n - 1, n, n + 1);
+            }
+        }
+        p.add(mesh);
+        // Meshes have hard edges; a line along the top is smoothed.
+        p.line((i..end).map(top).collect(), Stroke::new(1.0, color));
+        i = end;
+    }
+}
+
 /// What the control bar's buttons asked for this frame, done once drawing ends.
 #[derive(Default)]
 pub(super) struct BarClicks {
@@ -118,8 +148,8 @@ impl App {
         }
     }
 
-    /// The full-width seek bar: buffered range, A-B loop, chapters, bookmarks,
-    /// and the time and thumbnail where the pointer is.
+    /// The full-width seek bar: buffered range, parts watched again and again,
+    /// A-B loop, chapters, bookmarks, and the time and thumbnail where the pointer is.
     #[allow(clippy::too_many_arguments)]
     fn draw_seek_bar(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, chrome: Rect, line_y: f32, cur: f64, s: &crate::player::State, alpha: f32) {
         let Some(player) = &self.player else { return };
@@ -140,6 +170,13 @@ impl App {
             }
         };
         let frac = cur / s.duration;
+        let replayed = self.tracker.replayed().filter(|p| !p.is_empty());
+        // How far the hills have risen, 0 to 1.
+        let risen = ctx.animate_bool_with_time(ui.scope_id().with("replays"), hot, 0.12);
+        if let Some(parts) = replayed {
+            let height = egui::lerp(REPLAY_H..=REPLAY_HOT_H, risen);
+            draw_hills(painter, &parts.heights, track.x_range(), line_y - thick / 2.0, height, a(REPLAY_COLOR.gamma_multiply(0.85)));
+        }
         seg(track.left(), track.right(), Color32::from_white_alpha(62));
         seg(track.left(), at(s.cached_until / s.duration), Color32::from_white_alpha(105));
         seg(track.left(), at(frac), Color32::WHITE);
@@ -169,14 +206,19 @@ impl App {
             .map(|p| ((p.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64);
         if let Some(f) = pointer_frac {
             if hot {
-                let time = fmt_time(f * s.duration);
+                let mut time = fmt_time(f * s.duration);
+                if replayed.is_some_and(|p| p.contains(f)) {
+                    time = format!("{}  {time}", tr("Rewatched"));
+                }
                 let label = match self.now.marks.chapter_at(f * s.duration) {
                     Some(i) => format!("{}  {time}", self.now.marks.chapters[i].title),
                     None => time,
                 };
                 let g = painter.layout_no_wrap(label, FontId::monospace(11.0), TEXT);
                 let x = clamp_inside(at(f), track.left() + g.size().x / 2.0 + 6.0, track.right() - g.size().x / 2.0 - 6.0);
-                let r = Rect::from_center_size(pos2(x, line_y - 22.0), g.size() + vec2(14.0, 8.0));
+                // Above the hills, if there are any.
+                let lift = if replayed.is_some() { (REPLAY_HOT_H - 6.0) * risen } else { 0.0 };
+                let r = Rect::from_center_size(pos2(x, line_y - 22.0 - lift), g.size() + vec2(14.0, 8.0));
                 painter.rect_filled(r, 8.0, theme::glass(236));
                 painter.rect_stroke(r, 8.0, theme::glass_stroke(), StrokeKind::Inside);
                 painter.galley(r.min + vec2(7.0, 4.0), g, TEXT);
@@ -474,5 +516,34 @@ impl App {
         } else if sr.clicked() {
             self.now.resume_prompt = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hills_stand_on_the_bar_where_their_part_is() {
+        let mut heights = vec![0.0; 100];
+        heights[20..30].fill(1.0);
+        heights[60..64].fill(0.5);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw_hills(ui.painter(), &heights, egui::Rangef::new(100.0, 1100.0), 200.0, 24.0, Color32::WHITE);
+        });
+        // Nothing here uploads them.
+        out.textures_delta.clear();
+        let hills: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| if let egui::Shape::Mesh(m) = &s.shape { Some(m) } else { None })
+            .collect();
+        assert_eq!(hills.len(), 2);
+        assert!(hills.iter().all(|m| m.is_valid()));
+        let bounds = |i: usize| hills[i].calc_bounds();
+        assert_eq!((bounds(0).left(), bounds(0).right()), (305.0, 395.0));
+        assert_eq!((bounds(0).top(), bounds(0).bottom()), (176.0, 200.0));
+        assert_eq!((bounds(1).top(), bounds(1).bottom()), (188.0, 200.0));
     }
 }

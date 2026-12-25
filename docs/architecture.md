@@ -81,6 +81,7 @@
 | `history/settings_codec.rs` | 设置与键值对之间的读写格式 |
 | `playlist.rs` | 播放队列：同目录扫描、自然排序、循环与随机 |
 | `marks.rs` | 章节与书签的跳转规则 |
+| `replays.rs` | 常看片段：按播放位置的推进累计每一小段播放过几遍，减去附近的中位数后找出突出的片段；进度条上小山的高度、J 键的跳转规则 |
 | `ab_loop.rs` | A-B 循环取点 |
 | `sleep_timer.rs` | 睡眠定时 |
 | `audio_fx.rs` | 音量标准化、均衡器、声道选择，合成一个 mpv `af` 滤镜图 |
@@ -186,6 +187,7 @@
 | `history` | 每个文件的进度：`key`（路径 + 大小）、路径、标题、位置、时长、更新时间 |
 | `play_events` | 每次有效播放的记录，用于播放次数和最近播放 |
 | `bookmarks` | 书签 |
+| `replays` | 每个文件各小段播放过几遍：`key` → 1200 个 `u16`（小端，单位百分之一遍），见 `replays.rs` |
 | `settings` | 键值对 `(k, v)`：所有设置、窗口位置（`window`）、媒体库密码哈希等 |
 | `device_volumes` | 每个音频输出设备的音量 |
 | `watch_time` | 观看统计：`(day, hour)` → 秒数。日期和小时由 SQLite 按本地时间换算（`date(?, 'unixepoch', 'localtime')`），不存内容 |
