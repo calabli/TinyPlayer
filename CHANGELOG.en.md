@@ -4,6 +4,11 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.71
+
+- New: parts you watch again and again. Once you've watched a part 3 times, a pink hill rises over it on the seek bar, higher the more you watch it. Press J for the next one and Shift+J for the previous one. Counting starts with this version, so earlier viewing isn't included
+- This stays on your computer, and private mode neither records nor shows it. Turn it off in Settings → History, or clear it with "Clear play stats"
+
 ## 0.1.70
 
 - The mouse wheel barely moved the playlist and the Marks tab. Both now scroll smoothly and keep up with the wheel
