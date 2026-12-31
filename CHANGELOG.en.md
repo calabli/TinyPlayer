@@ -4,6 +4,17 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
+## 0.1.72
+
+- Videos removed from the library no longer come back after a scan, and they keep their tags and favorites. Right-click one under the new "Removed" on the left to put it back
+- Removing a folder now asks first and says how many videos lose their tags and favorites. Handling duplicates always leaves one of each group, shows its progress and can be cancelled
+- A video that can't be opened is named, and the next one plays. Opening a large folder or a network drive no longer freezes the window, and screenshots and subtitles say so when they fail
+- Playback progress is no longer lost when another window or a scan is using the database. It's kept and saved a little later
+- Videos moved to another disk keep their dates, permissions and Finder tags. Copies left by an unexpected exit are cleaned up at the next start
+- After an external display is unplugged, the window opens on a screen that's still there, and picture-in-picture stays on its own screen. The quick settings panel and the side lists scroll when the window is short
+- In multi-view, the media keys on your keyboard or headset control the selected video. A new shuffled round no longer starts with the video that just played
+- While the library is locked, the recycle bin in Settings asks for the password too. A failed update check is tried again at the next start, and a failed install can be retried right away
+
 ## 0.1.71
 
 - New: parts you watch again and again. Once you've watched a part 3 times, a pink hill rises over it on the seek bar, higher the more you watch it. Press J for the next one and Shift+J for the previous one. Counting starts with this version, so earlier viewing isn't included
