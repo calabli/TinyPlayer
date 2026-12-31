@@ -242,7 +242,7 @@ impl Library {
         // Added in 0.1.54: the moment a video was favorited at. Fails, and is
         // ignored, once the column exists.
         let _ = db.execute("ALTER TABLE collection_items ADD COLUMN position REAL", []);
-        // Added in 0.1.72, the same way: videos taken out of the library.
+        // Added in 0.1.73, the same way: videos taken out of the library.
         let _ = db.execute("ALTER TABLE videos ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         // Before 0.1.21 the first collection was stored under its Chinese
         // name; it's keyed by its English name now, and translated when shown.
@@ -1258,6 +1258,7 @@ mod tests {
         std::fs::create_dir(&child).unwrap();
         let folder = lib.add_folder(parent.to_str().unwrap()).unwrap();
         for (path, tagged) in [(parent.join("a.mp4"), true), (parent.join("b.mp4"), false), (child.join("c.mp4"), true)] {
+            std::fs::write(&path, b"x").unwrap();
             lib.upsert_file(folder, &path, 1, 1).unwrap();
             if tagged {
                 lib.add_tag(lib.video_id_for_path(path.to_str().unwrap()).unwrap(), "t");
