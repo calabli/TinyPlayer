@@ -4,7 +4,7 @@ English | [简体中文](CHANGELOG.md)
 
 The in-app update dialog shows the entries of the new version, so each one is written for users.
 
-## 0.1.72
+## 0.1.73
 
 - Videos removed from the library no longer come back after a scan, and they keep their tags and favorites. Right-click one under the new "Removed" on the left to put it back
 - Removing a folder now asks first and says how many videos lose their tags and favorites. Handling duplicates always leaves one of each group, shows its progress and can be cancelled
