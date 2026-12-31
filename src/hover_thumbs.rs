@@ -256,7 +256,7 @@ fn wait_end(m: &Mpv, timeout: Duration) -> bool {
             return false;
         }
         match m.wait_event(left.as_secs_f64()) {
-            Some(Event::EndFile) => return true,
+            Some(Event::EndFile { .. }) => return true,
             Some(Event::Shutdown) | None => return false,
             _ => {}
         }

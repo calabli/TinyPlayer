@@ -61,10 +61,12 @@ impl App {
         match event {
             PollResult::CheckFinished(found) => {
                 let manual = std::mem::take(&mut self.updates.check_manual);
-                let Some(store) = &self.tracker.store else { return };
-                store.set_value("update_checked_at", &crate::history::now_secs().to_string());
+                let store = self.tracker.store.as_ref();
+                if let Some(store) = store {
+                    store.set_value("update_checked_at", &crate::history::now_secs().to_string());
+                }
                 let Some(version) = found else { return };
-                let skipped = store.get_value("update_skipped").as_deref() == Some(version.as_str());
+                let skipped = store.and_then(|s| s.get_value("update_skipped")).as_deref() == Some(version.as_str());
                 if manual {
                     self.updates.dialog = true;
                 } else if skipped {
@@ -75,6 +77,8 @@ impl App {
                     self.updates.dialog = true;
                 }
             }
+            // Not recorded, so the next start checks again.
+            PollResult::CheckFailed => self.updates.check_manual = false,
             PollResult::Ready => {
                 // Applies even if the viewer never answers the dialog.
                 self.updates.checker.install_on_exit = true;
@@ -94,6 +98,8 @@ impl App {
             }
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {
+            // The dialog stays open to try again, or quitting does.
+            self.updates.checker.put_back(prepared);
             self.show_osd(ctx, tr("Couldn't install the update"));
         }
     }

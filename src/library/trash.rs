@@ -113,11 +113,6 @@ impl Entry {
         stored.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
             && stored.parent().is_some_and(Path::is_dir)
     }
-
-    /// False when the original folder is gone; a restore makes it again.
-    pub fn folder_exists(&self) -> bool {
-        Path::new(&self.original).parent().is_some_and(Path::is_dir)
-    }
 }
 
 fn to_io(err: rusqlite::Error) -> io::Error {
@@ -489,7 +484,7 @@ mod tests {
         std::fs::write(&file, b"b").unwrap();
         let entry = lib.move_to_bin(&file, 0.0).unwrap();
         std::fs::remove_dir(&sub).unwrap();
-        assert!(!lib.bin_entries().unwrap()[0].folder_exists());
+        assert!(!Path::new(&lib.bin_entries().unwrap()[0].folder()).exists());
         assert_eq!(lib.restore_from_bin(entry.id).unwrap(), file);
         assert!(file.exists());
     }
@@ -588,8 +583,8 @@ mod tests {
         let path_str = path.to_str().unwrap();
         let old = crate::history::file_key(path_str).unwrap();
         store.save_position(&old, path_str, "a", 60.0, 600.0);
-        store.add_bookmark(&old, path_str, 30.0, "point");
-        store.record_play(&old, path_str, 100);
+        assert!(store.add_bookmark(&old, path_str, 30.0, "point"));
+        store.record_play(&old, path_str, 100).unwrap();
         store.set_value(&format!("vr:{old}"), "180");
         let entry = lib.move_to_bin(&path, 0.0).unwrap();
         std::fs::write(&path, b"new").unwrap();

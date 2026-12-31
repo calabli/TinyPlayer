@@ -62,16 +62,15 @@ impl Replays {
         }
     }
 
-    /// Adds what's new to the database. If that is busy, it stays for the
-    /// next call. Returns whether anything was written.
-    pub fn save(&mut self, store: &Store, key: &str) -> bool {
-        if self.pending.is_empty() {
-            return false;
-        }
-        let Some(saved) = store.add_replays(key, &self.pending) else { return false };
-        self.saved = saved;
+    /// What isn't in the database yet; empty if nothing.
+    pub fn pending(&self) -> &[f32] {
+        &self.pending
+    }
+
+    /// The pending passes were written, which made these the counts.
+    pub fn written(&mut self, counts: Vec<u16>) {
+        self.saved = counts;
         self.pending.clear();
-        true
     }
 
     /// The parts that stand out, for a file this long.

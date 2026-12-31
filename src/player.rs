@@ -1,5 +1,7 @@
 //! Playback state and commands, on top of [`crate::mpv::Mpv`].
 
+use std::cell::{Cell, RefCell};
+
 use crate::mpv::{Event, Format, Mpv, PropValue};
 use crate::i18n::{tf, tr};
 
@@ -29,7 +31,7 @@ fn fine_speed(cur: f64, steps: i32) -> f64 {
     snapped.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1])
 }
 
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct State {
     pub idle: bool,
     pub paused: bool,
@@ -83,21 +85,78 @@ fn language_name(code: &str) -> String {
     }
 }
 
+/// What happened to the player, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Signal {
+    /// A file opened.
+    Loaded,
+    /// A file closed: another one takes over, or it was stopped.
+    Closed,
+    /// The file last opened couldn't be opened or played on; why, in mpv's words.
+    Failed(String),
+    /// Whether a screenshot was saved.
+    Screenshot(bool),
+    /// Whether every subtitle file asked for was loaded.
+    Subtitles(bool),
+}
+
+/// Ids of requests whose outcome matters.
+const SCREENSHOT: u64 = 1;
+const SUBTITLES: u64 = 2;
+const OPEN: u64 = 3;
+
+/// Requests that haven't been answered yet.
+#[derive(Default)]
+struct Waiting {
+    opens: Cell<u32>,
+    subtitles: Cell<u32>,
+    /// One of the subtitle files being loaded already failed.
+    subtitle_failed: Cell<bool>,
+}
+
+impl Waiting {
+    fn signal(&self, ev: Event) -> Option<Signal> {
+        match ev {
+            Event::FileLoaded => Some(Signal::Loaded),
+            // Another file has been asked for since: that one isn't to blame.
+            Event::EndFile { error: Some(err) } if self.opens.get() == 0 => Some(Signal::Failed(err)),
+            Event::EndFile { .. } => Some(Signal::Closed),
+            Event::Reply { id: SCREENSHOT, ok } => Some(Signal::Screenshot(ok)),
+            Event::Reply { id: SUBTITLES, ok } => {
+                self.subtitles.set(self.subtitles.get().saturating_sub(1));
+                let failed = self.subtitle_failed.get() || !ok;
+                self.subtitle_failed.set(failed && self.subtitles.get() > 0);
+                (self.subtitles.get() == 0).then_some(Signal::Subtitles(!failed))
+            }
+            Event::Reply { id: OPEN, .. } => {
+                self.opens.set(self.opens.get().saturating_sub(1));
+                None
+            }
+            Event::Reply { .. } | Event::PropertyChange { .. } | Event::Shutdown => None,
+        }
+    }
+}
+
+/// While a file opens, mpv's core waits for this window to draw, so nothing
+/// here waits for the core, except where a comment says when it's safe.
 pub struct Player {
     pub mpv: Mpv,
     pub state: State,
+    waiting: Waiting,
     /// The `af` value last set. Setting it restarts the audio filters, which
     /// is audible, so unrelated settings changes mustn't touch it.
-    audio_filter: std::cell::RefCell<String>,
+    audio_filter: RefCell<String>,
     /// Interpolation as last applied, for the same reason.
-    interpolation: std::cell::Cell<bool>,
+    interpolation: Cell<bool>,
     /// The hardware decoding setting; see `apply_hwdec`.
-    hwdec: std::cell::Cell<bool>,
-    panorama: std::cell::Cell<bool>,
-    /// What [`FAST_PANORAMA`] replaced.
-    before_panorama: std::cell::RefCell<Vec<(&'static str, String)>>,
+    hwdec: Cell<bool>,
+    /// mpv's `hwdec` as last set.
+    hwdec_mode: Cell<&'static str>,
+    panorama: Cell<bool>,
+    /// mpv's own values for what [`FAST_PANORAMA`] replaces.
+    usual_quality: Vec<(&'static str, String)>,
     /// Horizontal and vertical flip.
-    flip: std::cell::Cell<(bool, bool)>,
+    flip: Cell<(bool, bool)>,
 }
 
 /// mpv's `vf` value for a flip.
@@ -178,29 +237,33 @@ impl Player {
             mpv.observe(name, fmt);
         }
 
+        // Nothing is open yet, so reading doesn't wait.
+        let usual_quality = FAST_PANORAMA.iter().filter_map(|(k, _)| Some((*k, mpv.get_string(k)?))).collect();
         Ok(Self {
             mpv,
+            waiting: Waiting::default(),
             state: State { idle: true, volume: DEFAULT_VOLUME, speed: 1.0, ..Default::default() },
             audio_filter: Default::default(),
             interpolation: Default::default(),
-            hwdec: std::cell::Cell::new(true),
-            panorama: std::cell::Cell::new(false),
-            before_panorama: std::cell::RefCell::default(),
+            hwdec: Cell::new(true),
+            hwdec_mode: Cell::new(hwdec_mode(true, false)),
+            panorama: Cell::new(false),
+            usual_quality,
             flip: Default::default(),
         })
     }
 
-    /// Applies queued property changes to [`State`] and returns the
-    /// lifecycle events (file loaded / ended), in order.
-    pub fn pump(&mut self) -> Vec<Event> {
-        let mut lifecycle = Vec::new();
+    /// Applies queued property changes to [`State`] and returns what else
+    /// happened, in order.
+    pub fn pump(&mut self) -> Vec<Signal> {
+        let mut signals = Vec::new();
         for ev in self.mpv.poll_events() {
             match ev {
                 Event::PropertyChange { name, value } => self.apply(&name, value),
-                other => lifecycle.push(other),
+                other => signals.extend(self.waiting.signal(other)),
             }
         }
-        lifecycle
+        signals
     }
 
     fn apply(&mut self, name: &str, v: PropValue) {
@@ -239,18 +302,26 @@ impl Player {
     // ---- Commands ----
 
     pub fn open(&self, path: &str) {
-        self.mpv.command_async(&["loadfile", path, "replace"]);
+        self.waiting.opens.set(self.waiting.opens.get() + 1);
+        self.mpv.request(OPEN, &["loadfile", path, "replace"]);
         self.mpv.set_property_async("pause", "no");
     }
 
     pub fn toggle_pause(&self) {
         if self.state.eof {
             // Restart from the beginning once the file has ended.
-            let _ = self.mpv.command(&["seek", "0", "absolute"]);
-            self.mpv.set_flag("pause", false);
+            self.play();
         } else {
             self.mpv.set_flag("pause", !self.state.paused);
         }
+    }
+
+    /// Plays on, from the beginning if the file has ended.
+    pub fn play(&self) {
+        if self.state.eof {
+            self.seek_to(0.0, true);
+        }
+        self.mpv.set_flag("pause", false);
     }
 
     pub fn seek_to(&self, secs: f64, exact: bool) {
@@ -260,7 +331,7 @@ impl Player {
     }
 
     pub fn seek_by(&self, delta: f64) {
-        let _ = self.mpv.command(&["seek", &format!("{delta}"), "relative+exact"]);
+        self.mpv.command_async(&["seek", &format!("{delta}"), "relative+exact"]);
     }
 
     pub fn set_volume(&self, v: f64) {
@@ -299,7 +370,7 @@ impl Player {
 
     /// Steps one frame and leaves playback paused.
     pub fn frame_step(&self, forward: bool) {
-        let _ = self.mpv.command(&[if forward { "frame-step" } else { "frame-back-step" }]);
+        self.mpv.command_async(&[if forward { "frame-step" } else { "frame-back-step" }]);
     }
 
     /// Sets or clears mpv's A-B loop points.
@@ -310,7 +381,16 @@ impl Player {
     }
 
     pub fn cycle_subtitles(&self) {
-        let _ = self.mpv.command(&["cycle", "sub"]);
+        self.mpv.command_async(&["cycle", "sub"]);
+    }
+
+    /// Loads subtitle files and shows the last one; [`Signal::Subtitles`]
+    /// says how that went.
+    pub fn load_subtitles(&self, files: &[String]) {
+        for file in files {
+            self.waiting.subtitles.set(self.waiting.subtitles.get() + 1);
+            self.mpv.request(SUBTITLES, &["sub-add", file, "select"]);
+        }
     }
 
     /// A panorama must fill the whole frame, whatever the aspect setting.
@@ -321,8 +401,8 @@ impl Player {
             "auto" | "" => ("yes", "-1"),
             ratio => ("yes", ratio),
         };
-        self.mpv.set_property_string("keepaspect", keep);
-        self.mpv.set_property_string("video-aspect-override", ratio);
+        self.mpv.set_property_async("keepaspect", keep);
+        self.mpv.set_property_async("video-aspect-override", ratio);
     }
 
     /// mpv draws subtitles into the frame, where a panorama would bend them
@@ -334,20 +414,18 @@ impl Player {
         }
         let m = &self.mpv;
         if on {
-            let saved = FAST_PANORAMA.iter().filter_map(|(k, _)| Some((*k, m.get_string(k)?))).collect();
-            self.before_panorama.replace(saved);
             for (k, v) in FAST_PANORAMA {
-                m.set_property_string(k, v);
+                m.set_property_async(k, v);
             }
         } else {
-            for (k, v) in self.before_panorama.take() {
-                m.set_property_string(k, &v);
+            for (k, v) in &self.usual_quality {
+                m.set_property_async(k, v);
             }
         }
         self.apply_settings(s);
         let subtitles = if on { "no" } else { "yes" };
-        self.mpv.set_property_string("sub-visibility", subtitles);
-        self.mpv.set_property_string("secondary-sub-visibility", subtitles);
+        self.mpv.set_property_async("sub-visibility", subtitles);
+        self.mpv.set_property_async("secondary-sub-visibility", subtitles);
     }
 
     /// Pushes the user's video/subtitle preferences to mpv. Safe to call at
@@ -359,29 +437,29 @@ impl Player {
         self.apply_aspect(&s.aspect);
         // Enhance quality: debanding plus a sharper (heavier) upscaler.
         if !self.panorama.get() {
-            m.set_property_string("deband", if s.enhance { "yes" } else { "no" });
-            m.set_property_string("scale", if s.enhance { "ewa_lanczossharp" } else { "lanczos" });
-            m.set_property_string("cscale", if s.enhance { "ewa_lanczossharp" } else { "bilinear" });
+            m.set_property_async("deband", if s.enhance { "yes" } else { "no" });
+            m.set_property_async("scale", if s.enhance { "ewa_lanczossharp" } else { "lanczos" });
+            m.set_property_async("cscale", if s.enhance { "ewa_lanczossharp" } else { "bilinear" });
         }
-        m.set_property_string("tone-mapping", &s.tone_mapping);
+        m.set_property_async("tone-mapping", &s.tone_mapping);
         self.set_interpolation(s.interpolation && !self.panorama.get());
-        m.set_property_string("sub-auto", if s.sub_auto { "fuzzy" } else { "no" });
-        m.set_property_string("sub-font-size", &s.sub_size.to_string());
-        m.set_property_string("sub-pos", &s.sub_pos.to_string());
-        m.set_property_string("sub-font", sub_font_name(&s.sub_font));
-        m.set_property_string("sub-color", &s.sub_color);
-        m.set_property_string("sub-outline-size", &s.sub_outline.to_string());
-        m.set_property_string("sub-shadow-offset", if s.sub_shadow { "2" } else { "0" });
-        m.set_property_string("sub-ass-override", if s.sub_ass_force { "force" } else { "scale" });
+        m.set_property_async("sub-auto", if s.sub_auto { "fuzzy" } else { "no" });
+        m.set_property_async("sub-font-size", &s.sub_size.to_string());
+        m.set_property_async("sub-pos", &s.sub_pos.to_string());
+        m.set_property_async("sub-font", sub_font_name(&s.sub_font));
+        m.set_property_async("sub-color", &s.sub_color);
+        m.set_property_async("sub-outline-size", &s.sub_outline.to_string());
+        m.set_property_async("sub-shadow-offset", if s.sub_shadow { "2" } else { "0" });
+        m.set_property_async("sub-ass-override", if s.sub_ass_force { "force" } else { "scale" });
         let slang = match s.sub_lang.as_str() {
             "zh" => "chi,zho,zh,chs,cht,sc,tc,zh-Hans,zh-Hant,zh-CN,zh-TW",
             "en" => "eng,en",
             _ => "",
         };
-        m.set_property_string("slang", slang);
+        m.set_property_async("slang", slang);
         let af = crate::audio_fx::filter_graph(s.audio_norm, &s.eq, s.audio_channel);
         if af != *self.audio_filter.borrow() {
-            m.set_property_string("af", &af);
+            m.set_property_async("af", &af);
             *self.audio_filter.borrow_mut() = af;
         }
     }
@@ -394,15 +472,16 @@ impl Player {
             return;
         }
         let m = &self.mpv;
-        m.set_property_string("display-fps-override", if on { "60" } else { "0" });
-        m.set_property_string("tscale", "oversample");
-        m.set_property_string("video-sync", if on { "display-resample" } else { "audio" });
-        m.set_property_string("interpolation", if on { "yes" } else { "no" });
+        m.set_property_async("display-fps-override", if on { "60" } else { "0" });
+        m.set_property_async("tscale", "oversample");
+        m.set_property_async("video-sync", if on { "display-resample" } else { "audio" });
+        m.set_property_async("interpolation", if on { "yes" } else { "no" });
     }
 
     /// Keeps interpolation on the rate of the display the window is on. A
     /// wrong rate makes frames miss their slot steadily, so this is needed
-    /// after the window moves to another monitor too.
+    /// after the window moves to another monitor too. Waits for the core:
+    /// not while a file opens.
     pub fn sync_refresh(&self) {
         if !self.interpolation.get() || self.state.idle || self.state.paused || self.state.eof {
             return;
@@ -424,15 +503,15 @@ impl Player {
         let (h, v) = self.flip.get();
         let mode = hwdec_mode(self.hwdec.get(), h || v);
         // Setting it restarts the decoder, so leave it alone when unchanged.
-        if self.mpv.get_string("hwdec").as_deref() != Some(mode) {
-            self.mpv.set_property_string("hwdec", mode);
+        if self.hwdec_mode.replace(mode) != mode {
+            self.mpv.set_property_async("hwdec", mode);
         }
     }
 
     pub fn set_flip(&self, horizontal: bool, vertical: bool) {
         self.flip.set((horizontal, vertical));
         self.apply_hwdec();
-        self.mpv.set_property_string("vf", &flip_filters(horizontal, vertical));
+        self.mpv.set_property_async("vf", &flip_filters(horizontal, vertical));
     }
 
     pub fn set_view(&self, v: crate::view::View) {
@@ -451,11 +530,13 @@ impl Player {
         self.mpv.set_property_async("video-crop", area.unwrap_or(""));
     }
 
+    /// Waits for the core: not while a file opens.
     pub fn is_hdr(&self) -> bool {
         matches!(self.mpv.get_string("video-params/gamma").as_deref(), Some("pq" | "hlg"))
     }
 
     /// Tracks of one kind ("video", "audio" or "sub") from mpv's track list.
+    /// Waits for the core: not while a file opens.
     pub fn tracks(&self, kind: &str) -> Vec<Track> {
         let m = &self.mpv;
         let n: usize = m.get_string("track-list/count").and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -487,7 +568,8 @@ impl Player {
         out
     }
 
-    /// The chapters of the loaded file, in order.
+    /// The chapters of the loaded file, in order. Waits for the core: not
+    /// while a file opens.
     pub fn chapters(&self) -> Vec<crate::marks::Chapter> {
         let m = &self.mpv;
         let n: usize = m.get_string("chapter-list/count").and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -501,17 +583,105 @@ impl Player {
     }
 
     pub fn stop(&self) {
+        self.mpv.command_async(&["stop"]);
+    }
+
+    /// On exit: returns once the file is let go of.
+    pub fn stop_and_wait(&self) {
         let _ = self.mpv.command(&["stop"]);
     }
 
+    /// [`Signal::Screenshot`] says whether it was saved.
     pub fn screenshot(&self) {
-        let _ = self.mpv.command(&["screenshot", "video"]);
+        self.mpv.request(SCREENSHOT, &["screenshot", "video"]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_counts_only_for_the_file_asked_for_last() {
+        let failed = || Event::EndFile { error: Some("loading failed".into()) };
+        let waiting = Waiting::default();
+        waiting.opens.set(1);
+        assert_eq!(waiting.signal(Event::Reply { id: OPEN, ok: true }), None);
+        assert_eq!(waiting.signal(failed()), Some(Signal::Failed("loading failed".into())));
+        assert_eq!(waiting.signal(Event::EndFile { error: None }), Some(Signal::Closed));
+        // The next one was asked for before the last one gave up.
+        waiting.opens.set(1);
+        assert_eq!(waiting.signal(failed()), Some(Signal::Closed));
+    }
+
+    #[test]
+    fn several_subtitle_files_are_reported_once() {
+        let waiting = Waiting::default();
+        let reply = |ok| Event::Reply { id: SUBTITLES, ok };
+        waiting.subtitles.set(3);
+        assert_eq!([waiting.signal(reply(true)), waiting.signal(reply(false))], [None, None]);
+        assert_eq!(waiting.signal(reply(true)), Some(Signal::Subtitles(false)));
+        waiting.subtitles.set(1);
+        assert_eq!(waiting.signal(reply(true)), Some(Signal::Subtitles(true)));
+    }
+
+    /// Needs libmpv next to the test binary and a video of 10 seconds or more.
+    /// Run with: TP_PLAYER_FILE=path/to/video.mp4 cargo test player -- --ignored
+    #[test]
+    #[ignore = "needs libmpv and a real video"]
+    fn tells_what_becomes_of_real_files() {
+        use std::time::{Duration, Instant};
+        let Ok(file) = std::env::var("TP_PLAYER_FILE") else { return };
+        let dir = crate::test_dir::TestDir::new("player");
+        let at = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            dir.join(name).to_string_lossy().into_owned()
+        };
+        let broken = at("broken.mp4", b"not a video at all");
+        let (good, bad) = (at("good.srt", b"1\n00:00:01,000 --> 00:00:03,000\nhello\n"), at("bad.srt", b"\0\x01"));
+        let mut player = Player::new().expect("libmpv");
+        player.mpv.set_property_string("ao", "null");
+
+        fn wait(player: &mut Player, what: &str, mut done: impl FnMut(&State, &[Signal]) -> bool) -> Vec<Signal> {
+            let (start, mut seen) = (Instant::now(), Vec::new());
+            loop {
+                seen.extend(player.pump());
+                if done(&player.state, &seen) {
+                    return seen;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}: {seen:?} {:?}", player.state);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let failed = |seen: &[Signal]| seen.iter().any(|s| matches!(s, Signal::Failed(_)));
+        let loaded = |seen: &[Signal]| seen.contains(&Signal::Loaded);
+
+        player.open(&broken);
+        wait(&mut player, "a broken file", |_, seen| failed(seen));
+        // Another one is asked for before the first gave up: only that counts.
+        player.open(&broken);
+        player.open(&file);
+        let seen = wait(&mut player, "a good file", |s, seen| loaded(seen) && s.duration > 0.0);
+        assert!(!failed(&seen), "{seen:?}");
+
+        player.load_subtitles(std::slice::from_ref(&good));
+        wait(&mut player, "subtitles", |_, seen| seen.contains(&Signal::Subtitles(true)));
+        assert!(player.tracks("sub").iter().any(|t| t.selected));
+        player.load_subtitles(&[good, bad]);
+        wait(&mut player, "one bad subtitle file", |_, seen| seen.contains(&Signal::Subtitles(false)));
+
+        player.set_speed(1.5);
+        player.set_volume(40.0);
+        player.toggle_pause();
+        wait(&mut player, "settings", |s, _| s.paused && s.speed == 1.5 && s.volume == 40.0);
+        player.play();
+        player.seek_to(player.state.duration - 0.3, true);
+        wait(&mut player, "the end", |s, _| s.eof);
+        player.play();
+        wait(&mut player, "playing again", |s, _| !s.eof && !s.paused && s.position > 0.2 && s.position < 3.0);
+        player.stop();
+        wait(&mut player, "stopping", |s, seen| s.idle && seen.contains(&Signal::Closed));
+    }
 
     #[test]
     fn flips_become_filters() {

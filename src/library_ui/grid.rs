@@ -49,6 +49,7 @@ impl LibraryView {
             View::Favorites(Some(c)) => self.collections.iter().find(|x| x.id == c).map(|x| crate::library::collection_label(&x.name).to_string()),
             View::Favorites(None) => Some(tr("All favorites").to_string()),
             View::MostPlayed => Some(tr("Most played").to_string()),
+            View::Removed => Some(tr("Removed from the library").to_string()),
             _ => None,
         };
         if let Some(t) = title {
@@ -143,11 +144,11 @@ impl LibraryView {
     pub(super) fn filtered(&self) -> Vec<&Video> {
         let words: Vec<String> = self.search.to_lowercase().split_whitespace().map(str::to_string).collect();
         let week_ago = crate::history::now_secs() - 7 * 24 * 3600;
-        let mut out: Vec<&Video> = self
-            .videos
+        let shown = if self.view == View::Removed { &self.hidden } else { &self.videos };
+        let mut out: Vec<&Video> = shown
             .iter()
             .filter(|v| match self.view {
-                View::All => true,
+                View::All | View::Removed => true,
                 View::Continue => v.progress().is_some_and(|p| p < FINISHED),
                 View::Recent => v.added_at >= week_ago,
                 View::MostPlayed => v.plays > 0,
@@ -274,9 +275,9 @@ impl LibraryView {
                     self.popups.fav_picker_fresh = true;
                 }
                 CardEvent::Reveal(path) => reveal_in_file_manager(&path),
-                CardEvent::Remove(id) => {
+                CardEvent::SetHidden(id, hidden) => {
                     if let Some(lib) = &self.lib {
-                        lib.remove_video(id);
+                        lib.set_hidden(id, hidden);
                     }
                     self.dirty = true;
                 }

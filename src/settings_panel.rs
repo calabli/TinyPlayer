@@ -57,6 +57,8 @@ pub struct Actions {
     pub forget_device: Option<String>,
     pub toggle_lock: bool,
     pub clear_library: bool,
+    /// Ask for the library's password.
+    pub unlock_library: bool,
 }
 
 const W: f32 = 660.0;
@@ -76,7 +78,8 @@ pub fn show(
     store: Option<&Store>,
     update_status: &str,
     devices: &[DeviceRow],
-    locked: bool,
+    has_password: bool,
+    library_locked: bool,
     library: Option<&crate::library::Library>,
 ) -> Actions {
     let mut out = Actions::default();
@@ -111,6 +114,14 @@ pub fn show(
     // ---- Rows ----
     if st.page == Page::Stats {
         crate::stats_page::show(ui, &p, panel, nav.right(), &mut st.stats, store, now);
+        return out;
+    }
+    if st.page == Page::RecycleBin && library_locked {
+        // Its names and pictures are the library's.
+        let middle = pos2((nav.right() + panel.right()) / 2.0, panel.center().y);
+        p.text(middle - vec2(0.0, 24.0), Align2::CENTER_CENTER, tr("The recycle bin is locked with the library"), FontId::proportional(13.5), theme::text_2());
+        let place = Rect::from_center_size(middle + vec2(0.0, 14.0), vec2(160.0, 30.0));
+        out.unlock_library = ui.put(place, egui::Button::new(tr("Enter password…"))).clicked();
         return out;
     }
     if st.page == Page::RecycleBin {
@@ -163,7 +174,7 @@ pub fn show(
                     Page::Video => video_page(ui, &mut rows, settings, &mut out),
                     Page::Subtitles => subtitles_page(ui, &mut rows, settings, &mut out),
                     Page::Interface => interface_page(ui, &mut rows, settings, update_status, &mut out),
-                    Page::Library => library_page(ui, &mut rows, locked, &mut out),
+                    Page::Library => library_page(ui, &mut rows, has_password, &mut out),
                     Page::Shortcuts => shortcuts_page(&rows),
                     Page::History => history_page(ui, &mut rows, st, settings, incognito, stats, now, &mut out),
                     Page::Audio | Page::Stats | Page::RecycleBin => {}

@@ -14,6 +14,9 @@ pub(super) fn run(
         let _ = out.send(message);
         ctx.request_repaint();
     };
+    if policy.is_some() {
+        crate::file_move::clear_leftovers();
+    }
     let mut attempts = 0usize;
     let mut expire = policy.is_some();
     let mut walk_requested = false;

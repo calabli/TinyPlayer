@@ -243,8 +243,8 @@ impl App {
             Key::PageUp | Key::P if !cmd && !s.idle => self.play_prev(ctx),
             Key::L if !cmd && !self.window.pip.on && !s.idle => self.show_side(ctx, false),
             Key::S if cmd && !s.idle => {
+                // Says so once it's saved (see on_signal).
                 player.screenshot();
-                self.show_osd(ctx, "SCREENSHOT  → DESKTOP");
             }
             _ => {}
         }
@@ -306,9 +306,13 @@ impl App {
             MediaCmd::Prev => self.play_prev(ctx),
             MediaCmd::Toggle | MediaCmd::Play | MediaCmd::Pause | MediaCmd::Stop => {
                 let Some(player) = &self.player else { return };
+                if self.multi.on {
+                    self.multi.media_key(cmd, player);
+                    return;
+                }
                 match cmd {
                     MediaCmd::Toggle => player.toggle_pause(),
-                    MediaCmd::Play => player.mpv.set_flag("pause", false),
+                    MediaCmd::Play => player.play(),
                     MediaCmd::Pause => player.mpv.set_flag("pause", true),
                     _ => player.stop(),
                 }

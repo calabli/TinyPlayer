@@ -21,7 +21,7 @@ pub(super) enum LockDialog {
 }
 
 /// What a lock dialog does to the app once it closes.
-pub(super) type Then = Box<dyn FnOnce(&mut App)>;
+pub(super) type Then = Box<dyn FnOnce(&mut App, &egui::Context)>;
 
 const ERROR_RED: Color32 = Color32::from_rgb(0xF0, 0x71, 0x67);
 
@@ -74,11 +74,16 @@ impl App {
         }
     }
 
-    pub(super) fn save_lock(&mut self, sealed: Option<String>) {
-        if let Some(store) = &self.tracker.store {
-            store.set_value(library_lock::SETTING, sealed.as_deref().unwrap_or(""));
+    /// Returns false if it couldn't be saved; the password then stays as it was.
+    pub(super) fn save_lock(&mut self, ctx: &egui::Context, sealed: Option<String>) -> bool {
+        let saved = self.tracker.store.as_ref()
+            .is_some_and(|store| store.set_value(library_lock::SETTING, sealed.as_deref().unwrap_or("")));
+        if saved {
+            self.lock.password = sealed;
+        } else {
+            self.show_osd(ctx, tr(NOT_SAVED));
         }
-        self.lock.password = sealed;
+        saved
     }
 
     /// Returns false if the database was busy and nothing was cleared.
@@ -104,8 +109,8 @@ impl App {
                 LockDialog::Unlock { password, error } => Self::unlock_dialog(ui, &sealed, password, error),
                 LockDialog::Set { first, second, error } => Self::set_lock_dialog(ui, first, second, error),
                 LockDialog::Disable { password, error } => Self::disable_lock_dialog(ui, &sealed, password, error),
-                LockDialog::Clear { password, error } => Self::clear_library_dialog(ui, ctx, &sealed, needs_password, password, error),
-                LockDialog::Forgot => Self::forgot_dialog(ui, ctx),
+                LockDialog::Clear { password, error } => Self::clear_library_dialog(ui, &sealed, needs_password, password, error),
+                LockDialog::Forgot => Self::forgot_dialog(ui),
             };
         });
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -115,7 +120,7 @@ impl App {
             self.lock.dialog = Some(dialog);
         }
         if let Some(then) = step.then {
-            then(self);
+            then(self, ctx);
         }
     }
 
@@ -132,12 +137,13 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             step.close = ui.button(tr("Cancel")).clicked();
-            if ui.button(tr("Open library")).clicked() || enter {
+            if ui.button(tr("Unlock")).clicked() || enter {
                 if library_lock::verify(sealed, password) {
                     step.close = true;
-                    step.then = Some(Box::new(|app| {
+                    step.then = Some(Box::new(|app, _| {
                         app.lock.unlocked = true;
-                        app.show_library = true;
+                        // Asked for in the settings, it only opens the page there.
+                        app.show_library |= !app.settings_overlay.open;
                     }));
                 } else {
                     *error = true;
@@ -145,7 +151,7 @@ impl App {
                 }
             }
             if ui.button(tr("Forgot password")).clicked() {
-                step.then = Some(Box::new(|app| app.lock.dialog = Some(LockDialog::Forgot)));
+                step.then = Some(Box::new(|app, _| app.lock.dialog = Some(LockDialog::Forgot)));
                 step.close = true;
             }
         });
@@ -175,9 +181,10 @@ impl App {
                 } else {
                     let sealed = library_lock::seal(first);
                     step.close = true;
-                    step.then = Some(Box::new(move |app| {
-                        app.save_lock(Some(sealed));
-                        app.lock.unlocked = true;
+                    step.then = Some(Box::new(move |app, ctx| {
+                        if app.save_lock(ctx, Some(sealed)) {
+                            app.lock.unlocked = true;
+                        }
                     }));
                 }
             }
@@ -201,7 +208,7 @@ impl App {
             if ui.button(tr("Turn off")).clicked() || enter {
                 if library_lock::verify(sealed, password) {
                     step.close = true;
-                    step.then = Some(Box::new(|app| app.save_lock(None)));
+                    step.then = Some(Box::new(|app, ctx| { app.save_lock(ctx, None); }));
                 } else {
                     *error = true;
                     password.clear();
@@ -212,7 +219,7 @@ impl App {
     }
 
     /// Clears the library, asking for the password if it is locked.
-    fn clear_library_dialog(ui: &mut egui::Ui, ctx: &egui::Context, sealed: &str, needs_password: bool, password: &mut String, error: &mut bool) -> LockStep {
+    fn clear_library_dialog(ui: &mut egui::Ui, sealed: &str, needs_password: bool, password: &mut String, error: &mut bool) -> LockStep {
         let mut step = LockStep::default();
         let mut enter = false;
         ui.label(tr("Clear the library?"));
@@ -231,8 +238,7 @@ impl App {
             if ui.button(tr("Clear")).clicked() || enter {
                 if !needs_password || library_lock::verify(sealed, password) {
                     step.close = true;
-                    let ctx = ctx.clone();
-                    step.then = Some(Box::new(move |app| { app.clear_library(&ctx); }));
+                    step.then = Some(Box::new(|app, ctx| { app.clear_library(ctx); }));
                 } else {
                     *error = true;
                     password.clear();
@@ -243,7 +249,7 @@ impl App {
     }
 
     /// Clears the library together with a forgotten password.
-    fn forgot_dialog(ui: &mut egui::Ui, ctx: &egui::Context) -> LockStep {
+    fn forgot_dialog(ui: &mut egui::Ui) -> LockStep {
         let mut step = LockStep::default();
         ui.label(tr("Forgot the password?"));
         ui.add_space(4.0);
@@ -253,11 +259,10 @@ impl App {
             step.close = ui.button(tr("Cancel")).clicked();
             if ui.button(tr("Clear library")).clicked() {
                 step.close = true;
-                let ctx = ctx.clone();
-                step.then = Some(Box::new(move |app| {
+                step.then = Some(Box::new(|app, ctx| {
                     // The password goes only with the library it protects.
-                    if app.clear_library(&ctx) {
-                        app.save_lock(None);
+                    if app.clear_library(ctx) {
+                        app.save_lock(ctx, None);
                     }
                 }));
             }

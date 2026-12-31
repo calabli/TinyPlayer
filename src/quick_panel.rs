@@ -12,6 +12,7 @@ use crate::audio_fx::{self, Channel};
 use crate::history::Settings;
 use crate::i18n::{tf, tr};
 use crate::player::{Player, Track};
+use crate::scrolled::scrolled;
 use crate::sleep_timer::{self, Mode as Sleep};
 use crate::theme::{self, ACCENT, TEXT, TEXT_2};
 use crate::view::{View, ZOOM_STEP};
@@ -37,7 +38,7 @@ fn border() -> Color32 {
     Color32::from_white_alpha(32)
 }
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 enum Page {
     Subtitles,
     SubStyle,
@@ -71,7 +72,10 @@ pub struct QuickPanel {
     fresh: bool,
     subs: Vec<Track>,
     audio: Vec<Track>,
+    hdr: bool,
     last_refresh: f64,
+    /// A file is opening, when nothing may be asked of the player; set before each `show`.
+    pub opening: bool,
     rotate: i64,
     hflip: bool,
     vflip: bool,
@@ -121,9 +125,10 @@ impl QuickPanel {
         }
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
-        if now - self.last_refresh > 0.5 {
+        if !self.opening && now - self.last_refresh > 0.5 {
             self.subs = player.tracks("sub");
             self.audio = player.tracks("audio");
+            self.hdr = player.is_hdr();
             self.last_refresh = now;
         }
         ctx.request_repaint_after_secs(0.5);
@@ -162,7 +167,19 @@ impl QuickPanel {
             hover_hand(&ctx, &resp);
         }
 
-        // Close
+        let body = Rect::from_min_max(pos2(nav.right() + 20.0, panel.top() + 16.0), pos2(panel.right() - 20.0, panel.bottom() - 16.0));
+        let more_top = body.bottom() - 26.0;
+        // A file with many tracks fills more than the panel.
+        let place = Rect::from_min_max(body.min, pos2(body.right() + 12.0, more_top - 8.0));
+        scrolled(ui, place, ("qp_page", self.page), |ui, at| {
+            let p = ui.painter().clone();
+            let body = Rect::from_min_size(at.min, body.size());
+            let mut c = Cursor { ui, p: &p, body, y: body.top() + 6.0, ctx: ctx.clone() };
+            self.draw_page(&mut c, player, s, view, &mut out);
+            c.y
+        });
+
+        // Close. After the page, whose scroll bar comes near it.
         let x = Rect::from_center_size(pos2(panel.right() - 20.0, panel.top() + 20.0), vec2(24.0, 24.0));
         let xr = ui.interact(x, ui.scope_id().with("qp_close"), Sense::click());
         if xr.hovered() {
@@ -175,24 +192,7 @@ impl QuickPanel {
             self.open = false;
         }
 
-        let body = Rect::from_min_max(pos2(nav.right() + 20.0, panel.top() + 16.0), pos2(panel.right() - 20.0, panel.bottom() - 16.0));
-        let mut c = Cursor { ui, p: &p, body, y: body.top() + 6.0, ctx: ctx.clone() };
-        match self.page {
-            Page::Subtitles => self.subtitles(&mut c, player, s, &mut out),
-            Page::SubStyle => self.sub_style(&mut c, player, s, &mut out),
-            Page::Audio => self.audio(&mut c, player, s, &mut out),
-            Page::Equalizer => self.equalizer(&mut c, s, &mut out),
-            Page::Video => self.video(&mut c, player, s, &mut out),
-            Page::Enhance => self.enhance(&mut c, player, s, view, &mut out),
-            Page::Color => self.color(&mut c, player),
-            Page::Vr => self.vr_page(&mut c, player, &mut out),
-            Page::Timer => self.timer(&mut c, &mut out),
-        }
-
         // "More settings" bottom-left of the body, styled like the other buttons.
-        // Below the page's content if that runs long.
-        let more_top = (c.y + 6.0).max(body.bottom() - 26.0);
-        let ui = c.ui;
         let font = FontId::proportional(12.0);
         let tw = p.layout_no_wrap(tr("More settings").to_string(), font.clone(), TEXT).size().x;
         let more = Rect::from_min_size(pos2(body.left(), more_top), vec2(tw + 46.0, 26.0));
@@ -222,13 +222,27 @@ impl QuickPanel {
 
     // ---- Pages ---------------------------------------------------------
 
+    fn draw_page(&mut self, c: &mut Cursor, player: &Player, s: &mut Settings, view: View, out: &mut Actions) {
+        match self.page {
+            Page::Subtitles => self.subtitles(c, player, s, out),
+            Page::SubStyle => self.sub_style(c, player, s, out),
+            Page::Audio => self.audio(c, player, s, out),
+            Page::Equalizer => self.equalizer(c, s, out),
+            Page::Video => self.video(c, player, s, out),
+            Page::Enhance => self.enhance(c, s, view, out),
+            Page::Color => self.color(c, player),
+            Page::Vr => self.vr_page(c, player, out),
+            Page::Timer => self.timer(c, out),
+        }
+    }
+
     fn subtitles(&mut self, c: &mut Cursor, player: &Player, s: &mut Settings, out: &mut Actions) {
         c.section(tr("Subtitle track"));
         let mut opts: Vec<(Option<i64>, String, bool)> = vec![(None, tr("Off").into(), !self.subs.iter().any(|t| t.selected))];
         opts.extend(self.subs.iter().map(|t| (Some(t.id), t.label.clone(), t.selected)));
         if let Some(i) = c.radios("qp_sid", &opts.iter().map(|o| (o.1.as_str(), o.2)).collect::<Vec<_>>()) {
             let v = opts[i].0.map_or("no".to_string(), |id| id.to_string());
-            player.mpv.set_property_string("sid", &v);
+            player.mpv.set_property_async("sid", &v);
             self.last_refresh = f64::NEG_INFINITY;
         }
         c.gap(4.0);
@@ -258,7 +272,7 @@ impl QuickPanel {
         c.section(tr("Delay"));
         if let Some(d) = c.stepper("qp_subdelay", self.sub_delay, 0.5) {
             self.sub_delay = d;
-            player.mpv.set_property_string("sub-delay", &format!("{d:.2}"));
+            player.mpv.set_property_async("sub-delay", &format!("{d:.2}"));
         }
     }
 
@@ -270,7 +284,7 @@ impl QuickPanel {
         opts.extend(tracks.iter().map(|t| (Some(t.id), t.label.as_str(), t.secondary)));
         if let Some(i) = c.radios("qp_sid2", &opts.iter().map(|o| (o.1, o.2)).collect::<Vec<_>>()) {
             let v = opts[i].0.map_or("no".to_string(), |id| id.to_string());
-            player.mpv.set_property_string("secondary-sid", &v);
+            player.mpv.set_property_async("secondary-sid", &v);
             self.last_refresh = f64::NEG_INFINITY;
         }
         c.gap(4.0);
@@ -309,7 +323,7 @@ impl QuickPanel {
         } else {
             let opts: Vec<(&str, bool)> = self.audio.iter().map(|t| (t.label.as_str(), t.selected)).collect();
             if let Some(i) = c.radios("qp_aid", &opts) {
-                player.mpv.set_property_string("aid", &self.audio[i].id.to_string());
+                player.mpv.set_property_async("aid", &self.audio[i].id.to_string());
                 self.last_refresh = f64::NEG_INFINITY;
             }
         }
@@ -324,7 +338,7 @@ impl QuickPanel {
         c.section(tr("Audio delay"));
         if let Some(d) = c.stepper("qp_adelay", self.audio_delay, 0.1) {
             self.audio_delay = d;
-            player.mpv.set_property_string("audio-delay", &format!("{d:.2}"));
+            player.mpv.set_property_async("audio-delay", &format!("{d:.2}"));
         }
         c.gap(10.0);
         c.section(tr("Volume"));
@@ -451,7 +465,7 @@ impl QuickPanel {
         c.note(tr("Drag to look around, scroll to zoom. Subtitles are hidden."));
     }
 
-    fn enhance(&mut self, c: &mut Cursor, player: &Player, s: &mut Settings, view: View, out: &mut Actions) {
+    fn enhance(&mut self, c: &mut Cursor, s: &mut Settings, view: View, out: &mut Actions) {
         // A panorama always uses the whole frame.
         if self.vr.is_none() {
             self.frame_area(c, view, out);
@@ -461,7 +475,7 @@ impl QuickPanel {
             s.tone_mapping = v.to_string();
             out.settings_changed = true;
         }
-        c.note(if player.is_hdr() { tr("This video is HDR") } else { tr("Not an HDR video, so this has no effect") });
+        c.note(if self.hdr { tr("This video is HDR") } else { tr("Not an HDR video, so this has no effect") });
         c.gap(6.0);
         if c.toggle_row("qp_interp", tr("Interpolate"), s.interpolation) {
             s.interpolation = !s.interpolation;
@@ -522,14 +536,14 @@ impl QuickPanel {
         for (i, (label, prop)) in COLOR_PROPS.iter().enumerate() {
             if let Some(v) = c.slider(("qp_color", i), tr(label), self.colors[i], format!("{:+}", self.colors[i])) {
                 self.colors[i] = v;
-                player.mpv.set_property_string(prop, &v.to_string());
+                player.mpv.set_property_async(prop, &v.to_string());
             }
             c.gap(8.0);
         }
         if c.reset_button("qp_creset") {
             for (i, (_, prop)) in COLOR_PROPS.iter().enumerate() {
                 self.colors[i] = 0;
-                player.mpv.set_property_string(prop, "0");
+                player.mpv.set_property_async(prop, "0");
             }
         }
     }

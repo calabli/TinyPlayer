@@ -387,7 +387,7 @@ impl Manager {
                         ui.close();
                     }
                     if ui.button(tr("Move to Trash")).clicked() {
-                        self.dialog = Some(Dialog::Trash { ids: vec![*id] });
+                        self.dialog = Some(Dialog::Trash { ids: vec![*id], from_marks: false });
                         ui.close();
                     }
                 });
@@ -452,7 +452,7 @@ impl Manager {
         let ids: Vec<i64> = self.selected.iter().copied().collect();
         if dirs == 0 {
             if button(ui, p, &mut x, bar.center().y, "sel_trash", tr("Move to Trash"), false) {
-                self.dialog = Some(Dialog::Trash { ids: ids.clone() });
+                self.dialog = Some(Dialog::Trash { ids: ids.clone(), from_marks: false });
             }
             if button(ui, p, &mut x, bar.center().y, "sel_collect", tr("Add to favorites"), false) {
                 self.dialog = Some(Dialog::Collect { ids: ids.clone(), picked: Vec::new() });

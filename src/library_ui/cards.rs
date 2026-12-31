@@ -14,7 +14,8 @@ pub(super) enum CardEvent {
     RemoveTag(i64, String),
     Favorite(i64, egui::Pos2),
     Reveal(String),
-    Remove(i64),
+    /// Take a video out of the library, or put it back.
+    SetHidden(i64, bool),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -193,8 +194,9 @@ fn card_menu(resp: &egui::Response, v: &Video, card: Rect, thumb: Rect, cy: f32,
             *ev = Some(CardEvent::Reveal(v.path.clone()));
             ui.close();
         }
-        if ui.button(tr("Remove from library (keeps the file)")).clicked() {
-            *ev = Some(CardEvent::Remove(v.id));
+        let remove = if v.hidden { tr("Put back in the library") } else { tr("Remove from library (keeps the file)") };
+        if ui.button(remove).clicked() {
+            *ev = Some(CardEvent::SetHidden(v.id, !v.hidden));
             ui.close();
         }
     });

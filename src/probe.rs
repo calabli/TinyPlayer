@@ -57,7 +57,7 @@ impl DurationProbe {
             }
             match mpv.wait_event(left.as_secs_f64().min(0.1)) {
                 Some(Event::FileLoaded) => loaded = true,
-                Some(Event::EndFile | Event::Shutdown) => return None,
+                Some(Event::EndFile { .. } | Event::Shutdown) => return None,
                 _ => {}
             }
             if loaded
@@ -146,7 +146,7 @@ impl Prober {
             }
             match mpv.wait_event(left.as_secs_f64()) {
                 Some(Event::FileLoaded) => loaded = true,
-                Some(Event::EndFile) => break,
+                Some(Event::EndFile { .. }) => break,
                 Some(Event::Shutdown) => {
                     reset_mpv = true;
                     loaded = false;
@@ -188,7 +188,7 @@ fn wait_end(mpv: &Mpv, timeout: Duration) -> bool {
             return false;
         }
         match mpv.wait_event(left.as_secs_f64()) {
-            Some(Event::EndFile) => return true,
+            Some(Event::EndFile { .. }) => return true,
             Some(Event::Shutdown) | None => return false,
             _ => {}
         }

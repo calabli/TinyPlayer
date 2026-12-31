@@ -61,15 +61,8 @@ impl Playlist {
             repeat_queue: self.repeat_queue.clone(),
             mode: self.loop_mode,
         };
-        let mut next = self.next(false);
+        let next = self.next(false);
         let old = if before.promoted.is_some_and(|(_, i)| i < cur) { cur - 1 } else { cur };
-        // Wrapping around in shuffle deals a new order, which can start with
-        // the very item being taken out: the one after it plays instead.
-        if next == Some(old) && self.shuffle && self.items.len() > 1 {
-            let pos = (self.order_pos(old) + 1) % self.items.len();
-            next = Some(self.order_at(pos));
-            self.current = next;
-        }
         self.erase(old);
         self.removed = Some(before);
         let playing = match next {
@@ -129,14 +122,14 @@ impl Playlist {
         i
     }
 
-    /// Puts `paths` (folders opened up) right after the current item, in this
+    /// Puts `files` right after the current item, in this
     /// order, so they play once it ends; when shuffling too. With nothing
     /// current they go at the end. Returns how many went in.
     ///
     /// A path already in the list moves to its new place instead of
     /// appearing twice; the playing item stays where it is.
-    pub fn insert_after_current(&mut self, paths: &[String]) -> usize {
-        let mut new = dedup(expand(paths));
+    pub fn insert_after_current(&mut self, files: &[String]) -> usize {
+        let mut new = dedup(files.to_vec());
         if let Some(c) = self.current {
             let playing = path_key(&self.items[c].path);
             new.retain(|p| path_key(p) != playing);

@@ -96,7 +96,8 @@ impl App {
         };
         let duration = player.state.duration;
         let playback = Playback { position: player.state.position, paused: player.state.paused };
-        self.tracker.finish();
+        // Its history moves with it, so nothing may still wait to be written.
+        self.tracker.finish_now();
         let (index, next) = match self.playlist.remove_current() {
             Some((removed, next)) => (Some(removed), next),
             None => (None, None),

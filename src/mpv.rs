@@ -36,6 +36,12 @@ struct RawEventProperty {
 }
 
 #[repr(C)]
+struct RawEventEndFile {
+    reason: c_int,
+    error: c_int,
+}
+
+#[repr(C)]
 struct RawRenderParam {
     kind: c_int,
     data: *mut c_void,
@@ -62,9 +68,12 @@ const FORMAT_DOUBLE: c_int = 5;
 
 const EVENT_NONE: c_int = 0;
 const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_COMMAND_REPLY: c_int = 5;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
+
+const END_FILE_ERROR: c_int = 4;
 
 const RENDER_PARAM_INVALID: c_int = 0;
 const RENDER_PARAM_API_TYPE: c_int = 1;
@@ -211,7 +220,11 @@ pub enum PropValue {
 pub enum Event {
     PropertyChange { name: String, value: PropValue },
     FileLoaded,
-    EndFile,
+    /// `error` says why it couldn't be opened or played on; None when it
+    /// ended, was stopped, or made way for another file.
+    EndFile { error: Option<String> },
+    /// What became of a [`Mpv::request`].
+    Reply { id: u64, ok: bool },
     Shutdown,
 }
 
@@ -254,11 +267,11 @@ impl Mpv {
     }
 
     fn check(&self, code: c_int, what: &str) -> Result<(), String> {
-        if code >= 0 {
-            return Ok(());
-        }
-        let msg = unsafe { CStr::from_ptr((self.api.error_string)(code)) };
-        Err(format!("{what}: {}", msg.to_string_lossy()))
+        if code >= 0 { Ok(()) } else { Err(format!("{what}: {}", self.error_text(code))) }
+    }
+
+    fn error_text(&self, code: c_int) -> String {
+        unsafe { CStr::from_ptr((self.api.error_string)(code)) }.to_string_lossy().into_owned()
     }
 
     fn set_option(&self, name: &str, value: &str) -> Result<(), String> {
@@ -278,12 +291,21 @@ impl Mpv {
     /// Like [`Self::command`], but queued without waiting for the core.
     /// Calls on the render thread must not wait: while a file opens, the core
     /// waits for a frame to be rendered, and a waiting call stalls both.
+    ///
+    /// Of queued and waiting calls, the waiting ones can go first. So what
+    /// the player on screen is told is all queued, and stays in order.
     pub fn command_async(&self, args: &[&str]) {
+        self.request(0, args);
+    }
+
+    /// Like [`Self::command_async`]; what becomes of it is reported as an
+    /// [`Event::Reply`] with this `id`, unless that is 0.
+    pub fn request(&self, id: u64, args: &[&str]) {
         let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(ptr::null());
         // mpv copies the arguments before returning.
-        unsafe { (self.api.command_async)(self.handle, 0, ptrs.as_mut_ptr()) };
+        unsafe { (self.api.command_async)(self.handle, id, ptrs.as_mut_ptr()) };
     }
 
     /// Like [`Self::set_property_string`], without waiting for the core.
@@ -294,10 +316,11 @@ impl Mpv {
         unsafe { (self.api.set_property_async)(self.handle, 0, n.as_ptr(), FORMAT_STRING, (&raw mut p).cast()) };
     }
 
+    /// Without waiting for the core, as [`Self::set_property_async`].
     pub fn set_double(&self, name: &str, mut value: f64) {
         let n = cstr(name);
         unsafe {
-            (self.api.set_property)(self.handle, n.as_ptr(), FORMAT_DOUBLE, (&raw mut value).cast());
+            (self.api.set_property_async)(self.handle, 0, n.as_ptr(), FORMAT_DOUBLE, (&raw mut value).cast());
         }
     }
 
@@ -313,7 +336,8 @@ impl Mpv {
         Some(s)
     }
 
-    /// Sets a property from its string form (as on mpv's command line).
+    /// Sets a property from its string form (as on mpv's command line), and
+    /// waits for the core: not for the player on screen.
     pub fn set_property_string(&self, name: &str, value: &str) {
         let n = cstr(name);
         let v = cstr(value);
@@ -323,11 +347,12 @@ impl Mpv {
         }
     }
 
+    /// Without waiting for the core, as [`Self::set_property_async`].
     pub fn set_flag(&self, name: &str, value: bool) {
         let n = cstr(name);
         let mut v: c_int = value.into();
         unsafe {
-            (self.api.set_property)(self.handle, n.as_ptr(), FORMAT_FLAG, (&raw mut v).cast());
+            (self.api.set_property_async)(self.handle, 0, n.as_ptr(), FORMAT_FLAG, (&raw mut v).cast());
         }
     }
 
@@ -396,7 +421,12 @@ impl Mpv {
             EVENT_NONE => return Err(()),
             EVENT_SHUTDOWN => Some(Event::Shutdown),
             EVENT_FILE_LOADED => Some(Event::FileLoaded),
-            EVENT_END_FILE => Some(Event::EndFile),
+            EVENT_END_FILE => {
+                let end = unsafe { (ev.data as *const RawEventEndFile).as_ref() };
+                let error = end.filter(|e| e.reason == END_FILE_ERROR).map(|e| self.error_text(e.error));
+                Some(Event::EndFile { error })
+            }
+            EVENT_COMMAND_REPLY if ev.reply_userdata != 0 => Some(Event::Reply { id: ev.reply_userdata, ok: ev.error >= 0 }),
             EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
                 let p = unsafe { &*(ev.data as *const RawEventProperty) };
                 let name = unsafe { CStr::from_ptr(p.name) }.to_string_lossy().into_owned();

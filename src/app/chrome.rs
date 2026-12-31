@@ -266,7 +266,7 @@ impl App {
         let margin = if bottom { 22 + (BAR_H / stage.height().max(1.0) * 720.0).round() as i32 } else { 22 };
         if margin != self.sub_margin {
             if let Some(p) = &self.player {
-                p.mpv.set_property_string("sub-margin-y", &margin.to_string());
+                p.mpv.set_property_async("sub-margin-y", &margin.to_string());
             }
             self.sub_margin = margin;
         }
@@ -298,7 +298,7 @@ impl App {
         }
 
         if self.quick.open {
-            self.show_quick_panel(ui, stage, now);
+            self.show_quick_panel(ui, stage);
         }
 
         // Edge handle: "‹" while paused opens the playlist, "›" closes it.

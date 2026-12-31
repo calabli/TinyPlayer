@@ -88,7 +88,7 @@ fn detect(path: &str, cancel: &AtomicBool) -> Option<Area> {
         }
         match mpv.wait_event(left.min(POLL_SLICE).as_secs_f64()) {
             Some(Event::FileLoaded) => break,
-            Some(Event::EndFile | Event::Shutdown) => return None,
+            Some(Event::EndFile { .. } | Event::Shutdown) => return None,
             _ => {}
         }
     }

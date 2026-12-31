@@ -5,7 +5,9 @@
 mod worker;
 use worker::{Batch, Operation};
 use std::collections::HashSet;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::mpsc;
 use crate::library_ui::thumbs::Thumbs;
 
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -20,6 +22,8 @@ use crate::theme::{self, ACCENT};
 /// The page rereads the bin this often while it's open, for videos deleted
 /// meanwhile in this or another window.
 const REFRESH_SECS: f64 = 3.0;
+/// How often it checks which original folders are still there.
+const FOLDERS_SECS: f64 = 30.0;
 const DANGER: Color32 = Color32::from_rgb(0xFF, 0x45, 0x3A);
 const ORANGE: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x0A);
 const ROW_H: f32 = 52.0;
@@ -55,7 +59,45 @@ pub struct BinState {
     anchor: Option<i64>,
     confirm: Option<Confirm>,
     thumbs: Thumbs,
+    folders: Folders,
     note: Option<(String, f64)>,
+}
+
+/// Which original folders are gone, so that a restore makes them again.
+/// Looked up on a thread: a server that's off can take seconds to say so.
+#[derive(Default)]
+struct Folders {
+    gone: HashSet<String>,
+    checked_at: Option<f64>,
+    rx: Option<mpsc::Receiver<HashSet<String>>>,
+}
+
+impl Folders {
+    fn check(&mut self, ctx: &egui::Context, entries: &[Entry], now: f64) {
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok(gone) => self.gone = gone,
+                Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+            self.rx = None;
+        }
+        if self.checked_at.is_some_and(|at| now - at < FOLDERS_SECS) {
+            return;
+        }
+        self.checked_at = Some(now);
+        let folders: HashSet<String> = entries.iter().map(Entry::folder).collect();
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        let spawned = std::thread::Builder::new().name("bin-folders".into()).spawn(move || {
+            let _ = tx.send(folders.into_iter().filter(|dir| !Path::new(dir).is_dir()).collect());
+            wake.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.rx = Some(rx),
+            Err(err) => eprintln!("Cannot check the original folders: {err}"),
+        }
+    }
 }
 
 /// What the rest of the app has to know.
@@ -116,6 +158,7 @@ impl BinState {
         }
         self.entries = entries;
         self.filtered = None;
+        self.folders.checked_at = None;
         let ids: HashSet<i64> = self.entries.iter().map(|e| e.id).collect();
         self.selected.retain(|id| ids.contains(id));
         if let Some(Confirm::Purge(pending, _, _)) = &self.confirm
@@ -202,6 +245,7 @@ pub fn show(
     if st.loaded_at.is_none_or(|at| now - at > REFRESH_SECS) {
         st.reload(lib, now);
     }
+    st.folders.check(ui.ctx(), &st.entries, now);
     ui.ctx().request_repaint_after_secs(REFRESH_SECS as f32);
     let (tools_y, foot_y) = draw_controls(ui, p, panel, nav_right, st, settings, now, &mut out);
     // The list.
@@ -317,7 +361,7 @@ struct RowInput {
     row_action: Option<(i64, bool)>,
 }
 
-fn draw_entry(ui: &egui::Ui, p: &egui::Painter, thumbs: &mut Thumbs, e: &Entry, r: Rect, rc: &Columns) {
+fn draw_entry(ui: &egui::Ui, p: &egui::Painter, thumbs: &mut Thumbs, gone: &HashSet<String>, e: &Entry, r: Rect, rc: &Columns) {
     // Thumbnail, with the length on it.
     let t = Rect::from_min_size(pos2(rc.name_left, r.center().y - THUMB.y / 2.0), THUMB);
     if let Some(path) = &e.thumb {
@@ -341,10 +385,11 @@ fn draw_entry(ui: &egui::Ui, p: &egui::Painter, thumbs: &mut Thumbs, e: &Entry, 
     let text_w = (rc.size_right - 74.0 - text_left).max(40.0);
     let name = crate::library_ui::elide(p, &e.name(), FontId::proportional(12.5), text_w);
     p.text(pos2(text_left, r.center().y - 8.0), Align2::LEFT_CENTER, name, FontId::proportional(12.5), theme::text());
-    let (folder, color) = if e.folder_exists() {
-        (e.folder(), theme::text_3())
+    let folder = e.folder();
+    let (folder, color) = if gone.contains(&folder) {
+        (tf("{} · folder is gone, restoring makes it again", &[&folder]), ORANGE)
     } else {
-        (tf("{} · folder is gone, restoring makes it again", &[&e.folder()]), ORANGE)
+        (folder, theme::text_3())
     };
     let folder = crate::library_ui::elide(p, &folder, FontId::proportional(10.5), text_w);
     p.text(pos2(text_left, r.center().y + 9.0), Align2::LEFT_CENTER, folder, FontId::proportional(10.5), color);
@@ -388,7 +433,7 @@ fn draw_rows(ui: &mut egui::Ui, st: &mut BinState, body: Rect, visible: &[Entry]
                     let rc = Columns::new(r);
                     let check_clicked = checkbox(ui, p, rc.check(r), &format!("bin_check_{}", e.id), if on { Check::On } else { Check::Off });
 
-                    draw_entry(ui, p, &mut st.thumbs, e, r, &rc);
+                    draw_entry(ui, p, &mut st.thumbs, &st.folders.gone, e, r, &rc);
                     let hovered = resp.hovered() || ui.rect_contains_pointer(r);
                     if hovered && !selecting {
                         // Row actions replace the numbers while hovered.
@@ -654,6 +699,31 @@ fn confirm_dialog(ui: &mut egui::Ui, p: &egui::Painter, panel: Rect, title: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_that_are_gone_are_found_on_a_thread() {
+        let dir = crate::test_dir::TestDir::new("bin-folders");
+        let entry = |id, folder: &str| Entry {
+            id, original: dir.join(folder).join("a.mp4").to_string_lossy().into_owned(), stored: String::new(), size: 1,
+            duration: 0.0, thumb: None, deleted_at: 0, recovered_at: None, verified: true,
+        };
+        std::fs::create_dir(dir.join("here")).unwrap();
+        let entries = [entry(1, "here"), entry(2, "gone")];
+        let ctx = egui::Context::default();
+        let mut folders = Folders::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        folders.check(&ctx, &entries, 0.0);
+        while folders.rx.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            folders.check(&ctx, &entries, 1.0);
+        }
+        assert_eq!(folders.gone, HashSet::from([entries[1].folder()]));
+        // Not again until it's due.
+        folders.check(&ctx, &entries, 2.0);
+        assert!(folders.rx.is_none());
+        folders.check(&ctx, &entries, FOLDERS_SECS + 1.0);
+        assert!(folders.rx.is_some());
+    }
 
     #[test]
     fn filters_clear_hidden_selections_and_confirm_only_visible_bytes() {

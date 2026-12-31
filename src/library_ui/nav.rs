@@ -48,19 +48,25 @@ impl LibraryView {
     pub(super) fn nav(&mut self, ui: &mut egui::Ui, p: &egui::Painter, nav: Rect) {
         p.rect_filled(nav, 0.0, theme::panel());
         p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(0.5, theme::line()));
-        let np = ui.painter_at(nav);
+        scrolled(ui, nav, "library_nav", |ui, nav| self.nav_items(ui, nav));
+    }
+
+    /// Everything in the nav, from the top of `nav`. Returns the y after it.
+    fn nav_items(&mut self, ui: &mut egui::Ui, nav: Rect) -> f32 {
+        let np = ui.painter().clone();
         let mut y = nav.top() + 12.0;
         let grid_mode = self.mode == Mode::Grid;
         self.refresh_nav_counts();
-        let Some((_, [continue_n, recent_n, played_n], tag_counts)) = &self.cached.nav else { return };
+        let Some((_, [continue_n, recent_n, played_n], tag_counts)) = &self.cached.nav else { return y };
         let ([continue_n, recent_n, played_n], tag_counts) = ([*continue_n, *recent_n, *played_n], tag_counts.clone());
         for (view, label, n) in [
             (View::All, tr("All"), self.videos.len()),
             (View::Continue, tr("Continue watching"), continue_n),
             (View::Recent, tr("Recently added"), recent_n),
             (View::MostPlayed, tr("Most played"), played_n),
+            (View::Removed, tr("Removed"), self.hidden.len()),
         ] {
-            if self.hide_history && matches!(view, View::Continue | View::MostPlayed) {
+            if self.hide_history && matches!(view, View::Continue | View::MostPlayed) || view == View::Removed && n == 0 {
                 continue;
             }
             let r = Rect::from_min_size(pos2(nav.left(), y), vec2(NAV_W, 30.0));
@@ -75,7 +81,7 @@ impl LibraryView {
         if !tag_counts.is_empty() {
             y = self.nav_tags(ui, &np, nav, y, &tag_counts);
         }
-        self.nav_folders(ui, &np, nav, y);
+        self.nav_folders(ui, &np, nav, y) + 12.0
     }
 
     /// Favorites and collections, and the field for a new one. Returns the y after them.
@@ -178,16 +184,14 @@ impl LibraryView {
     }
 
     /// Watched folders: filter or browse, check for duplicates, or remove.
-    fn nav_folders(&mut self, ui: &mut egui::Ui, np: &egui::Painter, nav: Rect, mut y: f32) {
+    /// Returns the y after them.
+    fn nav_folders(&mut self, ui: &mut egui::Ui, np: &egui::Painter, nav: Rect, mut y: f32) -> f32 {
         y += 12.0;
         np.text(pos2(nav.left() + 18.0, y + 8.0), Align2::LEFT_CENTER, "FOLDERS", FontId::monospace(10.0), theme::text_3());
         y += 22.0;
         let mut remove_folder = None;
         let mut check_folder = None;
         for f in &self.folders {
-            if y > nav.bottom() - 28.0 {
-                break;
-            }
             let r = Rect::from_min_size(pos2(nav.left(), y), vec2(NAV_W, 28.0));
             let name = base_name(&f.path);
             let on = if self.mode == Mode::Folders {
@@ -221,14 +225,13 @@ impl LibraryView {
             }
             y += 28.0;
         }
-        if let (Some(id), Some(lib)) = (remove_folder, &self.lib)
-            && lib.remove_folder(id).is_ok() {
-                self.dirty = true;
-                self.rescan = true;
+        if let Some(id) = remove_folder {
+            self.ask_to_remove_folder(id);
         }
         if let Some(path) = check_folder {
             self.check_duplicates(path);
         }
+        y
     }
 
     pub(super) fn refresh_nav_counts(&mut self) {

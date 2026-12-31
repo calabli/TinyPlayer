@@ -36,13 +36,39 @@ pub(super) fn in_scope(path: &str, scope: Option<&Path>) -> bool {
     scope.is_none_or(|dir| Path::new(path).starts_with(dir))
 }
 
+/// The marks that still make sense: on a video that `exists`, in one of
+/// `groups`, with another video of its group left unmarked. A group with
+/// nothing left to keep loses all of its marks.
+fn valid_marks<'a>(groups: impl Iterator<Item = &'a Group>, marked: &HashSet<i64>, exists: impl Fn(i64) -> bool) -> HashSet<i64> {
+    let mut valid = HashSet::new();
+    for group in groups {
+        let (going, staying): (Vec<i64>, Vec<i64>) = group.ids.iter().copied().filter(|id| exists(*id)).partition(|id| marked.contains(id));
+        if !staying.is_empty() {
+            valid.extend(going);
+        }
+    }
+    valid
+}
+
 impl Manager {
+    /// Drops marks that outlived their group. Without this, a video marked as
+    /// one of two copies would still go after the other copy was deleted.
+    pub(super) fn prune_marks(&mut self, d: &Data) {
+        if self.dup.marked.is_empty() {
+            return;
+        }
+        let ignored = self.dup.ignored.get_or_insert_with(|| d.lib.ignored_duplicates());
+        let groups = self.dup.groups.iter().filter(|g| !ignored.contains(&g.key()));
+        self.dup.marked = valid_marks(groups, &self.dup.marked, |id| d.video(id).is_some());
+    }
+
     pub(super) fn refresh_groups(&mut self, ctx: &egui::Context, d: &Data) {
         if let Some((rx, _)) = &self.dup.searching {
             match rx.try_recv() {
                 Ok(groups) => {
                     self.dup.groups = groups;
                     self.dup.searching = None;
+                    self.prune_marks(d);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.dup.searching = None,
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after_secs(0.05),
@@ -54,6 +80,7 @@ impl Manager {
             return;
         }
         self.dup.searched = Some(wanted);
+        self.prune_marks(d);
         let items: Vec<Item> = d
             .videos
             .iter()
@@ -99,10 +126,12 @@ impl Manager {
         p.text(pos2(head.left(), head.center().y), Align2::LEFT_CENTER, summary, FontId::proportional(13.0), theme::text_2());
         let mut x = head.right();
         if button(ui, p, &mut x, head.center().y, "dup_apply", tr("Handle marked"), true) {
-            if marked.is_empty() {
+            if self.dup.searching.is_some() {
+                self.say(ui.ctx(), tr("Still comparing. Try again when it's done").to_string(), None);
+            } else if marked.is_empty() {
                 self.say(ui.ctx(), tr("Mark videos for the Trash first").to_string(), None);
             } else {
-                self.dialog = Some(Dialog::Trash { ids: marked.iter().map(|v| v.id).collect() });
+                self.dialog = Some(Dialog::Trash { ids: marked.iter().map(|v| v.id).collect(), from_marks: true });
             }
         }
 
@@ -209,6 +238,9 @@ impl Manager {
             let key = group.key();
             d.lib.ignore_duplicate(&key, true);
             self.dup.ignored = None;
+            for id in &group.ids {
+                self.dup.marked.remove(id);
+            }
             self.say(ui.ctx(), tr("Remembered: these aren't duplicates").to_string(), Some(Undo::Ignored(key)));
         }
 
@@ -253,5 +285,29 @@ impl Manager {
             }
         }
         ui.add_space(10.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::duplicates::Reasons;
+
+    fn group(ids: &[i64]) -> Group {
+        Group { ids: ids.to_vec(), reasons: Reasons::default() }
+    }
+
+    #[test]
+    fn a_mark_goes_once_its_group_has_nothing_else_to_keep() {
+        let marks = |ids: &[i64]| -> HashSet<i64> { ids.iter().copied().collect() };
+        let groups = [group(&[1, 2]), group(&[3, 4, 5])];
+        let all = |_| true;
+        assert_eq!(valid_marks(groups.iter(), &marks(&[1, 3, 4]), all), marks(&[1, 3, 4]));
+        // The other copy was deleted meanwhile.
+        assert_eq!(valid_marks(groups.iter(), &marks(&[1, 3]), |id| id != 2), marks(&[3]));
+        // Marked under other options, when these weren't one group.
+        assert_eq!(valid_marks(groups.iter(), &marks(&[1, 2, 5]), all), marks(&[5]));
+        // No longer in any group.
+        assert_eq!(valid_marks(groups[..1].iter(), &marks(&[1, 3]), all), marks(&[1]));
     }
 }

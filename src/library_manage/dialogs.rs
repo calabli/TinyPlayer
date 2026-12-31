@@ -11,7 +11,8 @@ pub(super) struct Dir {
 pub(super) enum Dialog {
     NewSet { name: String, picked: Vec<i64>, error: Option<&'static str> },
     Move(Box<MovePicker>),
-    Trash { ids: Vec<i64> },
+    /// `from_marks`: chosen on the Duplicates page, so one of each group must stay.
+    Trash { ids: Vec<i64>, from_marks: bool },
     Rename { id: i64, stem: String, error: Option<&'static str> },
     Tag { ids: Vec<i64>, name: String, error: Option<&'static str> },
     Collect { ids: Vec<i64>, picked: Vec<i64> },
@@ -361,7 +362,7 @@ impl Manager {
             if ui.button(tr("Move here")).clicked() {
                 match move_jobs(pick.and_then(|i| dirs.get(i)), &chosen(ids), folders) {
                     Ok(jobs) => {
-                        self.start_moves(ctx, jobs, d.videos);
+                        self.start_moves(ctx, jobs, d.videos.iter().chain(d.hidden));
                         close = true;
                     }
                     Err(message) => *error = Some(message),
@@ -373,41 +374,78 @@ impl Manager {
 
     /// Confirming videos go to the trash.
     fn trash_dialog(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, d: &Data, dialog: &mut Dialog) -> bool {
-        let Dialog::Trash { ids } = dialog else { return false };
+        let Dialog::Trash { ids, from_marks } = dialog else { return false };
         let mut close = false;
+        if *from_marks {
+            // The library may have changed since the question came up.
+            self.prune_marks(d);
+            ids.retain(|id| self.dup.marked.contains(id));
+        }
         let chosen: Vec<&Video> = d.videos.iter().filter(|v| ids.contains(&v.id)).collect();
         let size: i64 = chosen.iter().map(|v| v.size).sum();
         ui.label(tf("Move {} videos to the Trash?", &[&chosen.len()]));
         ui.add_space(4.0);
         ui.colored_label(theme::text_2(), tf("{} in total. You can restore them from the Trash; space is freed when it's emptied.", &[&format_size(size)]));
+        ui.add_space(6.0);
+        let row_h = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical().max_height(200.0).auto_shrink([false, true]).show_rows(ui, row_h, chosen.len(), |ui, range| {
+            for v in &chosen[range] {
+                ui.add(egui::Label::new(base_name(&v.path)).truncate()).on_hover_text(&v.path);
+            }
+        });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button(tr("Cancel")).clicked() {
                 close = true;
             }
-            if ui.button(tr("Move to Trash")).clicked() {
-                let mut failed = 0;
-                for v in &chosen {
-                    if to_trash(&v.path) {
-                        d.lib.remove_video(v.id);
-                        self.dup.marked.remove(&v.id);
-                        self.selected.remove(&v.id);
-                    } else {
-                        failed += 1;
-                    }
+            if ui.add_enabled(!chosen.is_empty(), egui::Button::new(tr("Move to Trash"))).clicked() {
+                let files = chosen.iter().map(|v| (v.id, v.path.clone())).collect();
+                let wake = ctx.clone();
+                self.trashing = Trashing::start(files, Library::db_path(), to_trash, move || wake.request_repaint());
+                if self.trashing.is_none() {
+                    self.say(ctx, tf("{} moved to the Trash, {} failed", &[&0, &chosen.len()]), None);
                 }
-                let moved = chosen.len() - failed;
-                let text = if failed > 0 {
-                    tf("{} moved to the Trash, {} failed", &[&moved, &failed])
-                } else {
-                    tf("Moved {} videos to the Trash", &[&moved])
-                };
-                self.say(ctx, text, None);
-                self.changed = true;
                 close = true;
             }
         });
         close
+    }
+
+    /// Takes in what the Trash worker did. Returns true if videos left the library.
+    pub(super) fn poll_trash(&mut self, ctx: &egui::Context) -> bool {
+        let Some(trashing) = &mut self.trashing else { return false };
+        let step = trashing.poll();
+        for id in &step.gone {
+            self.dup.marked.remove(id);
+            self.selected.remove(id);
+        }
+        if step.finished {
+            let (moved, failed) = (trashing.moved, trashing.failed);
+            self.trashing = None;
+            let text = if failed > 0 {
+                tf("{} moved to the Trash, {} failed", &[&moved, &failed])
+            } else {
+                tf("Moved {} videos to the Trash", &[&moved])
+            };
+            self.say(ctx, text, None);
+        }
+        // Once at the end: reloading a big library after each file isn't free.
+        step.finished
+    }
+
+    pub(super) fn trash_progress(&mut self, ui: &mut egui::Ui) {
+        let Some(trashing) = &self.trashing else { return };
+        let done = trashing.moved + trashing.failed;
+        egui::Modal::new(ui.scope_id().with("manage_trashing")).show(ui.ctx(), |ui| {
+            ui.set_width(380.0);
+            ui.label(tf("Moving to the Trash: {} of {}", &[&(done + 1).min(trashing.total), &trashing.total]));
+            ui.add_space(6.0);
+            ui.add(egui::ProgressBar::new(done as f32 / trashing.total.max(1) as f32).desired_height(6.0));
+            ui.add_space(6.0);
+            if ui.button(tr("Cancel")).clicked() {
+                trashing.cancel();
+            }
+        });
     }
 
     /// Renaming one video file.

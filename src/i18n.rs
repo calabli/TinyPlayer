@@ -78,12 +78,13 @@ mod tests {
     use std::path::Path;
 
     /// Keys kept in `const`s or passed around before `tr` sees them.
-    const SHOWN_ELSEWHERE: [&str; 32] = [
+    const SHOWN_ELSEWHERE: [&str; 33] = [
             "Off", "Bass", "Voice", "Treble", "Cinema", "Favorites", "Brightness", "Contrast", "Saturation", "Gamma", "Hue",
             // Reasons for a failed update, translated in the dialog.
             "Download failed. Check your network", "No update package for this system", "Couldn't write the update files", "Update checksum unavailable", "The download failed its check and was deleted", "Couldn't prepare the update",
             // Duplicate check levels and dialog errors in the library's Manage page.
             "Strict", "Normal", "Loose", "Enter a set name", "Choose at least one folder", "Choose a folder", "The videos are already here", "Enter a name without special characters", "That name is already taken", "Couldn't create a folder here", "A folder can't move into itself", "Couldn't rename this file", "Enter a tag name", "Use at least 4 characters", "The two entries don't match",
+            "Couldn't save that. Try again in a moment.",
     ];
 
     /// Every source file, with its test code cut off.

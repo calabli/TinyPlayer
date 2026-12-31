@@ -19,6 +19,7 @@ use crate::icons::{self, Icon};
 use crate::library::{Collection, Folder, Library, Video};
 use crate::library_manage::{self, Manager};
 use crate::playlist::natural_cmp;
+use crate::scrolled::scrolled;
 use crate::theme::{self, ACCENT, TEXT};
 
 mod top_bar;
@@ -55,6 +56,8 @@ enum View {
     MostPlayed,
     /// None = every favorited video.
     Favorites(Option<i64>),
+    /// Taken out of the library, to put back.
+    Removed,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,13 +147,15 @@ struct Work {
 }
 
 pub struct LibraryView {
-    /// Position of each video in `videos`.
+    /// Position of each video in `videos`, and after those in `hidden`.
     index: HashMap<i64, usize>,
     cached: Cached,
     work: Work,
     maintenance_warning: Option<&'static str>,
     lib: Option<Library>,
     videos: Vec<Video>,
+    /// Videos the viewer took out of the library.
+    hidden: Vec<Video>,
     folders: Vec<Folder>,
     collections: Vec<Collection>,
     dirty: bool,
@@ -182,6 +187,7 @@ impl LibraryView {
         Self {
             lib: Library::open(&Library::db_path()).ok(),
             videos: Vec::new(),
+            hidden: Vec::new(),
             folders: Vec::new(),
             collections: Vec::new(),
             dirty: true,
@@ -243,7 +249,10 @@ impl LibraryView {
                 return false;
             }
         self.manager.shut_down(self.lib.as_ref());
-        let _ = std::fs::remove_dir_all(Library::thumbs_dir());
+        // The recycle bin still shows its own.
+        if let Some(lib) = &self.lib {
+            lib.delete_unused_thumbs(std::time::Duration::ZERO);
+        }
         self.manager = Manager::new();
         self.mode = Mode::Grid;
         self.search.clear();
@@ -308,12 +317,13 @@ impl LibraryView {
         self.revision += 1;
         if let Some(lib) = &self.lib {
             self.videos = lib.videos();
-            self.index = self.videos.iter().enumerate().map(|(i, v)| (v.id, i)).collect();
+            self.hidden = lib.hidden_videos();
+            self.index = self.videos.iter().chain(&self.hidden).enumerate().map(|(i, v)| (v.id, i)).collect();
             self.folders = lib.folders();
             self.collections = lib.collections();
         }
         // Thumbnails may have been regenerated for changed files.
-        let current: HashMap<i64, Option<&String>> = self.videos.iter().map(|v| (v.id, v.thumb.as_ref())).collect();
+        let current: HashMap<i64, Option<&String>> = self.videos.iter().chain(&self.hidden).map(|v| (v.id, v.thumb.as_ref())).collect();
         self.thumbs.cache.retain(|id, (path, _, _)| current.get(id).copied().flatten() == Some(&*path));
         self.thumbs.failed.retain(|id| current.contains_key(id));
         if self.folder_sel.is_some_and(|f| !self.folders.iter().any(|x| x.id == f)) {
@@ -326,10 +336,13 @@ impl LibraryView {
             && !self.collections.iter().any(|x| x.id == c) {
                 self.view = View::Favorites(None);
             }
+        if self.view == View::Removed && self.hidden.is_empty() {
+            self.view = View::All;
+        }
     }
 
     fn video(&self, id: i64) -> Option<&Video> {
-        self.videos.get(*self.index.get(&id)?)
+        find_video(&self.index, &self.videos, &self.hidden, id)
     }
 
     /// Drains background move updates even when the library view isn't on
@@ -388,6 +401,7 @@ impl LibraryView {
         }
         self.tag_editor(ui);
         self.favorite_picker(ui);
+        self.folder_removal_dialog(ui);
         action
     }
 
@@ -405,6 +419,7 @@ impl LibraryView {
         let data = library_manage::Data {
             lib,
             videos: &self.videos,
+            hidden: &self.hidden,
             folders: &self.folders,
             search: &self.search,
             revision: self.revision,
@@ -435,6 +450,12 @@ impl LibraryView {
 
     // ---- Popups --------------------------------------------------------
 
+}
+
+/// The video `index` points at, in `videos` or after them in `hidden`.
+fn find_video<'a>(index: &HashMap<i64, usize>, videos: &'a [Video], hidden: &'a [Video], id: i64) -> Option<&'a Video> {
+    let at = *index.get(&id)?;
+    videos.get(at).or_else(|| hidden.get(at.checked_sub(videos.len())?))
 }
 
 pub(crate) fn base_name(path: &str) -> String {

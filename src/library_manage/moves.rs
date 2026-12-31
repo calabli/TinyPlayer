@@ -180,6 +180,7 @@ impl Moves {
 impl Manager {
     /// Drains disk completions, then gives catalog writes one slice of the frame.
     pub fn poll(&mut self, ctx: &egui::Context, lib: Option<&Library>) -> bool {
+        let trashed = self.poll_trash(ctx);
         let (changed, finished) = self.moves.drain();
         if finished {
             self.selected.clear();
@@ -203,11 +204,11 @@ impl Manager {
         } else if self.moves.active() {
             ctx.request_repaint_after_secs(0.1);
         }
-        self.moves.record_ready(ctx, lib) || changed
+        self.moves.record_ready(ctx, lib) || changed || trashed
     }
 
-    pub(super) fn start_moves(&mut self, ctx: &egui::Context, jobs: Vec<Task>, videos: &[Video]) {
-        self.moves.sources = videos.iter().map(|v| (v.id, MoveSource::from(v))).collect();
+    pub(super) fn start_moves<'a>(&mut self, ctx: &egui::Context, jobs: Vec<Task>, videos: impl Iterator<Item = &'a Video>) {
+        self.moves.sources = videos.map(|v| (v.id, MoveSource::from(v))).collect();
         for record in &self.moves.pending {
             if let Some(source) = self.moves.sources.get_mut(&record.id) {
                 source.apply(record);
@@ -224,7 +225,7 @@ impl Manager {
             Some(Undo::Moves) => {
                 let mut jobs = std::mem::take(&mut self.moves.undo_tasks);
                 jobs.reverse();
-                self.start_moves(ctx, jobs, d.videos);
+                self.start_moves(ctx, jobs, d.videos.iter().chain(d.hidden));
             }
             Some(Undo::Ignored(key)) => {
                 d.lib.ignore_duplicate(&key, false);
@@ -245,6 +246,9 @@ impl Manager {
 
     pub fn shut_down(&mut self, lib: Option<&Library>) {
         self.moves.finish(lib, &move_journal::path());
+        if let Some(mut trashing) = self.trashing.take() {
+            trashing.finish();
+        }
     }
 }
 

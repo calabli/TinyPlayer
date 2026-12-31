@@ -26,7 +26,7 @@ impl App {
     }
 
     /// The quick settings panel above the control bar.
-    pub(super) fn show_quick_panel(&mut self, ui: &mut egui::Ui, stage: Rect, now: f64) {
+    pub(super) fn show_quick_panel(&mut self, ui: &mut egui::Ui, stage: Rect) {
         let ctx = ui.ctx().clone();
         if self.quick.open
             && let Some(player) = &self.player {
@@ -34,6 +34,7 @@ impl App {
                 self.quick.fov = self.vr.look.fov_degrees();
                 self.quick.sleep = self.sleep.mode();
                 self.quick.sleep_left = self.sleep.left(std::time::Instant::now());
+                self.quick.opening = self.now.opening_at_frame.is_some();
                 let act = self.quick.show(ui, stage, BAR_H, player, &mut self.tracker.settings, self.now.view);
                 if act.settings_changed {
                     self.tracker.save_settings();
@@ -45,9 +46,7 @@ impl App {
                         .add_filter(tr("Subtitles"), playlist::SUBTITLE_EXTS)
                         .pick_file()
                     {
-                        let f = file.to_string_lossy().into_owned();
-                        let _ = player.mpv.command(&["sub-add", &f, "select"]);
-                        self.osd = Some(("SUBTITLE  LOADED".into(), now, OSD_SECS));
+                        player.load_subtitles(&[file.to_string_lossy().into_owned()]);
                     }
                 if act.more_settings {
                     self.settings_overlay.open = true;
@@ -83,6 +82,7 @@ impl App {
         let update_status = self.updates.checker.status_text();
         let devices = self.audio.volumes.rows();
         let mut incognito = self.tracker.incognito;
+        let library_locked = self.library_locked();
         let act = settings_panel::show(
             ui,
             full,
@@ -94,6 +94,7 @@ impl App {
             &update_status,
             &devices,
             self.lock.password.is_some(),
+            library_locked,
             self.library.lib(),
         );
         self.set_incognito(incognito);
@@ -103,6 +104,9 @@ impl App {
             } else {
                 LockDialog::Set { first: String::new(), second: String::new(), error: None }
             });
+        }
+        if act.unlock_library {
+            self.lock.dialog = Some(LockDialog::Unlock { password: String::new(), error: false });
         }
         if act.clear_library {
             self.lock.dialog = Some(LockDialog::Clear { password: String::new(), error: false });
@@ -129,18 +133,24 @@ impl App {
             }
         }
         if act.clear_history {
-            if let Some(st) = &self.tracker.store {
-                st.clear_history();
+            if self.tracker.clear_history() {
+                self.multi.forget_positions();
+                self.settings_overlay.stats = None;
+                self.recent.clear();
+                self.recent_rx = None;
+                self.show_osd(&ctx, "HISTORY  CLEARED");
+            } else {
+                self.show_osd(&ctx, tr(NOT_SAVED));
             }
-            self.settings_overlay.stats = None;
-            self.recent_dirty = true;
-            self.show_osd(&ctx, "HISTORY  CLEARED");
         }
         if act.clear_stats {
-            self.tracker.clear_play_stats();
-            self.multi.forget_replays();
-            self.settings_overlay.stats = None;
-            self.show_osd(&ctx, "PLAY STATS  CLEARED");
+            if self.tracker.clear_play_stats() {
+                self.multi.forget_replays();
+                self.settings_overlay.stats = None;
+                self.show_osd(&ctx, "PLAY STATS  CLEARED");
+            } else {
+                self.show_osd(&ctx, tr(NOT_SAVED));
+            }
         }
         if act.close {
             self.settings_overlay.open = false;

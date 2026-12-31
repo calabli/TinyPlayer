@@ -98,14 +98,14 @@ impl LibraryView {
     }
 
     pub(super) fn ensure_thumb(&mut self, ctx: &egui::Context, id: i64) {
-        if let Some(path) = self.index.get(&id).and_then(|i| self.videos.get(*i)).and_then(|v| v.thumb.as_deref()) {
+        if let Some(path) = find_video(&self.index, &self.videos, &self.hidden, id).and_then(|v| v.thumb.as_deref()) {
             self.thumbs.request(ctx, id, path);
         }
     }
 
     pub(super) fn receive_thumbs(&mut self, ctx: &egui::Context) {
         self.thumbs.receive(ctx, |id, path| {
-            self.index.get(&id).and_then(|i| self.videos.get(*i)).and_then(|v| v.thumb.as_deref()) == Some(path)
+            find_video(&self.index, &self.videos, &self.hidden, id).and_then(|v| v.thumb.as_deref()) == Some(path)
         });
     }
 }

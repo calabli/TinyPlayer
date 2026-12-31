@@ -154,21 +154,69 @@ impl MultiView {
         }
     }
 
-    /// Progress tracking and events for the extra players.
-    pub fn pump(&mut self) {
-        for pane in self.panes.values_mut() {
-            for ev in pane.player.pump() {
-                match ev {
-                    Event::FileLoaded => {
+    pub fn forget_positions(&mut self) {
+        for pane in self.panes.values_mut().chain(self.dead.iter_mut()) {
+            pane.tracker.forget_positions();
+        }
+    }
+
+    /// Progress tracking and events for the extra players. A slot whose file
+    /// can't be opened is emptied; returns that file.
+    pub fn pump(&mut self, main: Option<&Player>) -> Option<String> {
+        let mut failed = Vec::new();
+        for (id, pane) in &mut self.panes {
+            for signal in pane.player.pump() {
+                match signal {
+                    Signal::Loaded => {
                         if let Resume::Resumed(pos) | Resume::Ask(pos) = pane.tracker.file_loaded(&pane.player.state) {
                             pane.player.seek_to(pos, true);
                         }
                     }
-                    Event::EndFile => pane.tracker.finish(),
-                    _ => {}
+                    Signal::Closed => pane.tracker.finish(),
+                    Signal::Failed(why) => {
+                        pane.tracker.finish();
+                        eprintln!("Couldn't open a video in multi-view: {why}");
+                        failed.push(*id);
+                    }
+                    Signal::Screenshot(_) | Signal::Subtitles(_) => {}
                 }
             }
             pane.tracker.tick(&pane.player.state);
+        }
+        let mut path = None;
+        for id in failed {
+            let content = Content::Pane(id);
+            path = self.panes.get(&id).map(|p| p.path.clone()).or(path);
+            if let (Some(slot), Some(main)) = (self.layout.find(content), main) {
+                self.clear_slot(slot, content, main);
+            }
+        }
+        path
+    }
+
+    /// Some progress couldn't be written yet, so `pump` must run again soon.
+    pub fn waits_for_database(&self) -> bool {
+        self.panes.values().any(|pane| pane.tracker.waits_for_database())
+    }
+
+    /// The video that has the focus, or the main one if that slot is empty.
+    pub fn focused<'a>(&'a self, main: &'a Player) -> &'a Player {
+        self.player(self.focus, main).unwrap_or(main)
+    }
+
+    /// The keyboard's or headset's media keys act like the buttons on the
+    /// focused video: linked, on every one. Stop only pauses, as there's no
+    /// single video to close.
+    pub fn media_key(&mut self, cmd: crate::media_keys::Cmd, main: &Player) {
+        use crate::media_keys::Cmd;
+        let state = &self.focused(main).state;
+        let playing = !state.idle && !state.paused && !state.eof;
+        match cmd {
+            Cmd::Toggle => self.toggle_pause(self.focus, main),
+            Cmd::Play if !playing => self.toggle_pause(self.focus, main),
+            Cmd::Pause if playing => self.toggle_pause(self.focus, main),
+            Cmd::Stop => self.pause_all(main),
+            Cmd::Play | Cmd::Pause | Cmd::Next | Cmd::Prev => {}
         }
     }
 

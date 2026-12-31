@@ -2,20 +2,24 @@
 //! Across disks the file is copied under a temporary name and read back; the
 //! original goes only after the copy is known to be good.
 
+mod metadata;
+mod staging;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use crate::file_identity::Snapshot;
 use sha2::{Digest, Sha256};
+use staging::Staging;
+pub use staging::clear_leftovers;
 
 const CHUNK: usize = 1 << 20;
-static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -163,35 +167,6 @@ pub(crate) fn rename_exclusive(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-struct Staging(PathBuf);
-
-impl Staging {
-    fn new(dir: &Path) -> io::Result<Self> {
-        loop {
-            let serial = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!(".tinyplayer-move-{}-{serial}", std::process::id()));
-            #[cfg(unix)]
-            let created = {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new().mode(0o700).create(&path)
-            };
-            #[cfg(not(unix))]
-            let created = fs::create_dir(&path);
-            match created {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Whether moving between these is a rename rather than a copy.
 pub fn same_disk(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
@@ -251,9 +226,6 @@ fn copy_then_verify(from: &Path, part: &Path, cancel: &AtomicBool, tx: &Sender<M
         let _ = tx.send(Msg::Copied { done, total: meta.len() });
     }
     dst.sync_all()?;
-    if let Ok(modified) = meta.modified() {
-        let _ = dst.set_modified(modified);
-    }
     drop(dst);
     let _ = tx.send(Msg::Verifying);
     if hash_file(part, cancel)? != hasher.finalize().to_vec() {
@@ -299,8 +271,9 @@ fn move_file(from: &Path, to_dir: &Path, to_name: Option<&OsStr>, cancel: &Atomi
         Err(_) => {}
     }
     let staging = Staging::new(to_dir)?;
-    let part = staging.0.join("file");
+    let part = staging.join("file");
     let copied = copy_then_verify(from, &part, cancel, tx)?;
+    metadata::keep_file(from, &part, &copied);
     if cancel.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -321,6 +294,10 @@ impl CopiedTree {
     fn remove_originals(self) -> bool {
         let mut source_left = false;
         for (path, metadata) in self.files {
+            // On exFAT the "._" file with a video's tags goes along with it.
+            if path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                continue;
+            }
             if !same_source(&path, &metadata) || fs::remove_file(path).is_err() {
                 source_left = true;
             }
@@ -338,22 +315,35 @@ fn copy_tree(from: &Path, to: &Path, cancel: &AtomicBool, tx: &Sender<Msg>, copi
     if cancel.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
+    let folder = fs::metadata(from)?;
+    let first = copied.files.len();
+    let (mut targets, mut dirs) = (Vec::new(), Vec::new());
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
         if kind.is_dir() {
-            copy_tree(&entry.path(), &target, cancel, tx, copied)?;
+            dirs.push((entry.path(), target));
         } else if kind.is_file() {
             let _ = tx.send(Msg::Started { name: entry.file_name().to_string_lossy().into_owned() });
             let metadata = copy_then_verify(&entry.path(), &target, cancel, tx)?;
             copied.files.push((entry.path(), metadata));
+            targets.push(target);
         } else {
             // A link's target could be anywhere, so it can't be moved safely.
             return Err(io::ErrorKind::Unsupported.into());
         }
     }
+    // Once all files are there: exFAT keeps a video's tags in a "._" file
+    // beside it, which may be one of those copied.
+    for ((source, metadata), target) in copied.files[first..].iter().zip(&targets) {
+        metadata::keep_file(source, target, metadata);
+    }
+    for (source, target) in dirs {
+        copy_tree(&source, &target, cancel, tx, copied)?;
+    }
+    metadata::keep_folder(from, to, &folder);
     copied.dirs.push(from.to_path_buf());
     Ok(())
 }
@@ -382,7 +372,7 @@ fn move_folder(from: &Path, to_dir: &Path, to_name: Option<&OsStr>, expected: Op
     }
     drop(snapshot);
     let staging = Staging::new(to_dir)?;
-    let part = staging.0.join("folder");
+    let part = staging.join("folder");
     let mut copied = CopiedTree::default();
     copy_tree(from, &part, cancel, tx, &mut copied)?;
     if cancel.load(Ordering::Relaxed) {
@@ -499,6 +489,44 @@ mod tests {
         assert_eq!(fs::read(dir.join("a (2).mp4")).unwrap(), b"new");
     }
 
+    /// Point `TINYPLAYER_OTHER_DISK` at a folder on another disk, exFAT if
+    /// possible, and run with `--ignored`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs a folder on another disk"]
+    fn a_folder_goes_to_another_disk_and_back_with_its_tags() {
+        let Ok(root) = std::env::var("TINYPLAYER_OTHER_DISK") else { return };
+        let (here, there) = (TestDir::new("here"), TestDir::within(Path::new(&root), "there"));
+        let from = here.join("trip");
+        fs::create_dir_all(from.join("day 1")).unwrap();
+        for name in ["a.mp4", "day 1/b.mp4", "plain.mp4"] {
+            fs::write(from.join(name), name).unwrap();
+        }
+        for name in ["", "a.mp4", "day 1/b.mp4"] {
+            metadata::set_attribute(&from.join(name), "com.example.tag", name.as_bytes());
+        }
+        let created = fs::metadata(from.join("a.mp4")).unwrap().created().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let (moved, left, snapshot) = move_folder(&from, &there, None, None, &cancel, &tx).unwrap();
+        assert!(!left && !from.exists());
+        assert_eq!(fs::read_dir(&*there).unwrap().filter(|e| !e.as_ref().unwrap().file_name().to_string_lossy().starts_with("._")).count(), 1);
+        let (back, left, _) = move_folder(&moved, &here, None, snapshot.as_ref(), &cancel, &tx).unwrap();
+        assert!(!left && !moved.exists());
+        for name in ["", "a.mp4", "day 1/b.mp4"] {
+            assert_eq!(metadata::attribute(&back.join(name), "com.example.tag").as_deref(), Some(name.as_bytes()), "{name}");
+        }
+        assert_eq!(fs::read(back.join("day 1/b.mp4")).unwrap(), b"day 1/b.mp4");
+        // exFAT may only count every other second.
+        let kept = fs::metadata(back.join("a.mp4")).unwrap().created().unwrap();
+        assert!(created.duration_since(kept).unwrap_or_default().as_millis() < 2000);
+
+        metadata::set_attribute(&back.join("a.mp4"), "com.example.tag", b"again");
+        let (file, left) = move_file(&back.join("a.mp4"), &there, None, &cancel, &tx).unwrap();
+        assert!(!left && !back.join("a.mp4").exists());
+        assert_eq!(metadata::attribute(&file, "com.example.tag").as_deref(), Some(&b"again"[..]));
+    }
+
     #[test]
     fn concurrent_renames_keep_both_files() {
         let dir = TestDir::new("concurrent");
@@ -523,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_verified_and_keeps_the_date() {
+    fn a_copy_is_read_back() {
         let dir = TestDir::new("copy");
         let (from, part) = (dir.join("a.mp4"), dir.join("a.part"));
         fs::write(&from, vec![7u8; CHUNK + 5]).unwrap();
@@ -531,8 +559,6 @@ mod tests {
         copy_then_verify(&from, &part, &AtomicBool::new(false), &tx).unwrap();
         assert_eq!(fs::read(&part).unwrap().len(), CHUNK + 5);
         assert!(rx.try_iter().any(|m| matches!(m, Msg::Verifying)));
-        let time = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
-        assert_eq!(time(&from), time(&part));
     }
 
     #[test]
@@ -555,11 +581,19 @@ mod tests {
         fs::write(from.join("a.mp4"), b"video").unwrap();
         fs::write(from.join("a.srt"), b"subs").unwrap();
         fs::write(from.join("day 1/b.mp4"), b"more").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_100_000_000);
+        for path in ["day 1/b.mp4", "a.mp4"] {
+            OpenOptions::new().write(true).open(from.join(path)).unwrap().set_modified(old).unwrap();
+        }
         let to = dir.join("copy");
         let (tx, _rx) = mpsc::channel();
         copy_tree(&from, &to, &AtomicBool::new(false), &tx, &mut CopiedTree::default()).unwrap();
         assert_eq!(fs::read(to.join("a.srt")).unwrap(), b"subs");
         assert_eq!(fs::read(to.join("day 1/b.mp4")).unwrap(), b"more");
+        let time = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!((time(&to.join("a.mp4")), time(&to.join("day 1/b.mp4"))), (old, old));
+        assert_eq!(time(&to.join("day 1")), time(&from.join("day 1")));
+        assert_eq!(time(&to), time(&from));
     }
 
     #[test]

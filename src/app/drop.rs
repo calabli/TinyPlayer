@@ -34,7 +34,7 @@ impl App {
 
     /// The current video stopped on its last frame, and that was dealt with:
     /// an end seen only this frame still moves on by itself.
-    fn ended(&self) -> bool {
+    pub(super) fn ended(&self) -> bool {
         let current = self.playlist.current.and_then(|i| self.playlist.items.get(i));
         self.was_eof
             && self.player.as_ref().is_some_and(|p| p.state.eof && current.is_some_and(|item| item.path == p.state.path))
@@ -53,16 +53,7 @@ impl App {
             return;
         }
         if self.playing() && zone(ctx, ctx.content_rect()) == Zone::Later {
-            let n = self.playlist.insert_after_current(&videos);
-            self.side.scroll_to_current = true;
-            if n == 0 {
-                self.show_osd(ctx, tr("This video is already playing"));
-            } else if self.ended() {
-                // Its end has been and gone, so nothing else would start them.
-                self.on_eof();
-            } else {
-                self.show_osd(ctx, tf("{} added · plays after this video", &[&n]));
-            }
+            self.open_after_current(ctx, videos);
         } else {
             self.pending_open.extend(videos);
         }
@@ -73,10 +64,8 @@ impl App {
             self.show_osd(ctx, tr("Open a video before adding subtitles"));
             return;
         };
-        for f in files {
-            player.mpv.command_async(&["sub-add", f, "select"]);
-        }
-        self.show_osd(ctx, "SUBTITLE  LOADED");
+        // Says so once they're loaded (see on_signal).
+        player.load_subtitles(files);
     }
 
     /// Shows where files being dragged in will go.

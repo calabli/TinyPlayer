@@ -318,8 +318,11 @@ fn install_target() -> Option<PathBuf> {
     Some(app)
 }
 
+/// Found out once: it tries to write beside the app, and the dialog asks on
+/// every frame.
 pub fn can_update() -> bool {
-    install_target().is_some() && asset_name(CURRENT_VERSION).is_some()
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| install_target().is_some() && asset_name(CURRENT_VERSION).is_some())
 }
 
 fn updates_dir() -> PathBuf {
@@ -635,7 +638,7 @@ impl Updater {
             match msg {
                 Msg::Checked(None) => {
                     self.phase = Phase::CheckFailed;
-                    result = Some(PollResult::CheckFinished(None));
+                    result = Some(PollResult::CheckFailed);
                 }
                 Msg::Checked(Some((version, update))) => {
                     self.phase = if update { Phase::Available(version.clone()) } else { Phase::UpToDate };
@@ -690,6 +693,11 @@ impl Updater {
         self.prepared.take()
     }
 
+    /// Takes the update back after it couldn't be installed, for another try.
+    pub fn put_back(&mut self, prepared: Prepared) {
+        self.prepared = Some(prepared);
+    }
+
     pub fn status_text(&self) -> String {
         match &self.phase {
             Phase::Idle => String::new(),
@@ -711,6 +719,8 @@ impl Updater {
 pub enum PollResult {
     /// A check ended; holds the version if this build should update to it.
     CheckFinished(Option<String>),
+    /// Offline, most likely; it doesn't count as a check.
+    CheckFailed,
     Ready,
     Failed,
 }
@@ -733,12 +743,25 @@ mod tests {
         let mut u = Updater::new();
         u.phase = Phase::Checking;
         u.launch_failed(&ctx, std::io::Error::other("test"));
-        assert!(matches!(u.poll(&ctx), Some(PollResult::CheckFinished(None))));
+        assert!(matches!(u.poll(&ctx), Some(PollResult::CheckFailed)));
         assert!(matches!(u.phase, Phase::CheckFailed));
         u.phase = Phase::Downloading { version: "1.2".into(), progress: Progress::default() };
         u.launch_failed(&ctx, std::io::Error::other("test"));
         assert!(matches!(u.poll(&ctx), Some(PollResult::Failed)));
         assert!(matches!(u.phase, Phase::Failed { version, .. } if version == "1.2"));
+    }
+
+    #[test]
+    fn an_update_that_could_not_be_installed_can_be_tried_again() {
+        let ctx = egui::Context::default();
+        let mut u = Updater::new();
+        u.tx.send(Msg::Prepared(Prepared { version: "9.9".into(), path: "package".into() })).unwrap();
+        assert!(matches!(u.poll(&ctx), Some(PollResult::Ready)));
+        let prepared = u.take_prepared().unwrap();
+        assert!(u.take_prepared().is_none(), "never installed twice");
+        u.put_back(prepared);
+        assert!(matches!(u.dialog(), Some(Dialog::Ready { version: "9.9" })));
+        assert_eq!(u.take_prepared().unwrap().version, "9.9");
     }
 
     #[test]

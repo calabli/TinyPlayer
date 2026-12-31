@@ -180,6 +180,12 @@ pub fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The first `limit` entries whose file is there now. Asks the disk for each,
+/// so not on the UI thread.
+pub fn still_there(entries: Vec<Entry>, limit: usize) -> Vec<Entry> {
+    entries.into_iter().filter(|e| Path::new(&e.path).exists()).take(limit).collect()
+}
+
 /// Identifies a local file by path + size, so a replaced file doesn't inherit
 /// the old one's position. Returns None for URLs and missing files.
 pub fn file_key(path: &str) -> Option<String> {
@@ -194,8 +200,36 @@ pub fn file_key(path: &str) -> Option<String> {
 
 /// How long a write waits for another connection (another window, a scan).
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long saving settings may hold up the UI before trying again later.
-pub const SETTINGS_WAIT: Duration = Duration::from_millis(200);
+/// How long a write that can be tried again later may hold up the UI.
+pub const UI_WAIT: Duration = Duration::from_millis(200);
+
+/// What a session leaves behind about the file it played, written in one step.
+#[derive(Clone, Debug)]
+pub struct Progress {
+    pub key: String,
+    pub path: String,
+    pub title: String,
+    pub position: Saved,
+    /// The play it counts as, and how long that has been watched.
+    pub watched: Option<(i64, f64)>,
+    /// Passes to add to the replays; empty if there are none.
+    pub passes: Vec<f32>,
+    /// When it was so, unix seconds.
+    pub at: i64,
+}
+
+/// What becomes of a file's resume position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Saved {
+    /// Stays as it is.
+    Keep,
+    Forget,
+    At { position: f64, duration: f64 },
+}
+
+/// The database was busy, or a write failed; nothing was written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotWritten;
 
 pub fn data_dir() -> PathBuf {
     // Override for development and tests, so they don't touch real history.
@@ -271,6 +305,23 @@ impl Store {
         // 0.1.6 made this table without names; it fails harmlessly after that.
         let _ = db.execute("ALTER TABLE device_volumes ADD COLUMN name TEXT NOT NULL DEFAULT ''", []);
         Ok(Self { db, saved: Default::default() })
+    }
+
+    /// Runs `work` as one step, waiting at most `wait` for the lock.
+    fn write<T>(&self, wait: Duration, work: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, NotWritten> {
+        let _ = self.db.busy_timeout(wait);
+        let begun = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate);
+        let _ = self.db.busy_timeout(BUSY_TIMEOUT);
+        begun
+            .and_then(|tx| {
+                let out = work(&tx)?;
+                tx.commit()?;
+                Ok(out)
+            })
+            .map_err(|err| {
+                eprintln!("History write put off: {err}");
+                NotWritten
+            })
     }
 
     // ---- Settings ----
@@ -351,11 +402,13 @@ impl Store {
     // ---- Bookmarks ----
     // Kept like play counts: clearing history doesn't remove them.
 
-    pub fn add_bookmark(&self, key: &str, path: &str, time: f64, label: &str) {
-        let _ = self.db.execute(
+    /// Returns false if it couldn't be written.
+    #[must_use]
+    pub fn add_bookmark(&self, key: &str, path: &str, time: f64, label: &str) -> bool {
+        self.db.execute(
             "INSERT INTO bookmarks (key, path, time, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![key, path, time, label, now_secs()],
-        );
+        ).is_ok()
     }
 
     pub fn bookmarks(&self, key: &str) -> Vec<Bookmark> {
@@ -374,11 +427,12 @@ impl Store {
         self.db.query_row("SELECT v FROM settings WHERE k = ?1", [k], |r| r.get(0)).optional().ok().flatten()
     }
 
-    pub fn set_value(&self, k: &str, v: &str) {
-        let _ = self.db.execute(
+    /// Returns false if it couldn't be written.
+    pub fn set_value(&self, k: &str, v: &str) -> bool {
+        self.db.execute(
             "INSERT INTO settings (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2",
             params![k, v],
-        );
+        ).is_ok()
     }
 
     // ---- Resume positions ----
@@ -395,32 +449,54 @@ impl Store {
             .flatten()
     }
 
+    /// Writes what `all` says, all of it or nothing, waiting at most `wait`.
+    /// Returns the new replay counts of each one that adds to them.
+    pub fn save_progress(&self, all: &[Progress], wait: Duration) -> Result<Vec<Option<Vec<u16>>>, NotWritten> {
+        self.write(wait, |tx| {
+            all.iter().map(|p| {
+                if let Some((event, secs)) = p.watched {
+                    tx.execute("UPDATE play_events SET watched_secs = ?2 WHERE id = ?1", params![event, secs])?;
+                }
+                match p.position {
+                    Saved::Keep => {}
+                    Saved::Forget => {
+                        tx.execute("DELETE FROM history WHERE key = ?1", [&p.key])?;
+                    }
+                    Saved::At { position, duration } => {
+                        tx.execute(
+                            "INSERT INTO history (key, path, title, position, duration, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(key) DO UPDATE SET path = ?2, title = ?3, position = ?4,
+                                                            duration = ?5, updated_at = ?6",
+                            params![p.key, p.path, p.title, position, duration, p.at],
+                        )?;
+                    }
+                }
+                if p.passes.is_empty() { Ok(None) } else { self.write_passes(&p.key, &p.passes).map(Some) }
+            }).collect()
+        })
+    }
+
+    #[cfg(test)]
     pub fn save_position(&self, key: &str, path: &str, title: &str, position: f64, duration: f64) {
-        let _ = self.db.execute(
-            "INSERT INTO history (key, path, title, position, duration, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(key) DO UPDATE SET path = ?2, title = ?3, position = ?4,
-                                            duration = ?5, updated_at = ?6",
-            params![key, path, title, position, duration, now_secs()],
-        );
+        let progress = Progress {
+            key: key.into(), path: path.into(), title: title.into(),
+            position: Saved::At { position, duration }, watched: None, passes: Vec::new(), at: now_secs(),
+        };
+        self.save_progress(&[progress], BUSY_TIMEOUT).unwrap();
     }
 
-    pub fn forget(&self, key: &str) {
-        let _ = self.db.execute("DELETE FROM history WHERE key = ?1", [key]);
-    }
-
-    /// Most recently watched files that still exist, newest first.
+    /// Most recently watched files, newest first. Some may be gone; see [`still_there`].
     pub fn recent(&self, limit: usize) -> Vec<Entry> {
         let Ok(mut stmt) = self.db.prepare(
             "SELECT path, title, position, duration FROM history WHERE path != '' ORDER BY updated_at DESC LIMIT ?1",
         ) else {
             return Vec::new();
         };
-        let rows = stmt.query_map([limit as i64 * 2], |r| {
+        let rows = stmt.query_map([limit as i64], |r| {
             Ok(Entry { path: r.get(0)?, title: r.get(1)?, position: r.get(2)?, duration: r.get(3)? })
         });
-        rows.map(|it| it.flatten().filter(|e| Path::new(&e.path).exists()).take(limit).collect())
-            .unwrap_or_default()
+        rows.map(|it| it.flatten().collect()).unwrap_or_default()
     }
 
     pub fn history_count(&self) -> i64 {
@@ -428,43 +504,31 @@ impl Store {
     }
 
     /// Clears resume positions and the recent list. Play counts are kept.
-    pub fn clear_history(&self) {
-        let _ = self.db.execute("DELETE FROM history", []);
+    /// Returns false if it couldn't.
+    pub fn clear_history(&self) -> bool {
+        self.db.execute("DELETE FROM history", []).is_ok()
     }
 
     // ---- Play counts ----
 
     /// Records a play unless the same file was already counted within
     /// [`DEDUPE_SECS`]. Returns the event row to update later, or None.
-    pub fn record_play(&self, key: &str, path: &str, started_at: i64) -> Option<i64> {
-        let recent: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT id FROM play_events WHERE key = ?1 AND started_at > ?2
-                 ORDER BY started_at DESC LIMIT 1",
+    pub fn record_play(&self, key: &str, path: &str, started_at: i64) -> Result<Option<i64>, NotWritten> {
+        self.write(UI_WAIT, |tx| {
+            let recent: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM play_events WHERE key = ?1 AND started_at > ?2)",
                 params![key, started_at - DEDUPE_SECS],
                 |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        if recent.is_some() {
-            return None;
-        }
-        self.db
-            .execute(
+            )?;
+            if recent {
+                return Ok(None);
+            }
+            tx.execute(
                 "INSERT INTO play_events (key, path, started_at) VALUES (?1, ?2, ?3)",
                 params![key, path, started_at],
-            )
-            .ok()?;
-        Some(self.db.last_insert_rowid())
-    }
-
-    pub fn update_watched(&self, event_id: i64, watched_secs: f64) {
-        let _ = self.db.execute(
-            "UPDATE play_events SET watched_secs = ?2 WHERE id = ?1",
-            params![event_id, watched_secs],
-        );
+            )?;
+            Ok(Some(tx.last_insert_rowid()))
+        })
     }
 
     pub fn play_count(&self, key: &str) -> i64 {
@@ -478,9 +542,12 @@ impl Store {
     }
 
     /// Clears play counts, and with them which parts were played how often.
-    pub fn clear_play_stats(&self) {
-        let _ = self.db.execute("DELETE FROM play_events", []);
-        let _ = self.db.execute("DELETE FROM replays", []);
+    /// Returns false if it couldn't.
+    pub fn clear_play_stats(&self) -> bool {
+        self.write(BUSY_TIMEOUT, |tx| {
+            tx.execute("DELETE FROM play_events", [])?;
+            tx.execute("DELETE FROM replays", [])
+        }).is_ok()
     }
 
     // ---- Replays ----
@@ -495,35 +562,40 @@ impl Store {
     }
 
     /// Adds passes to what is saved, which another window may have added to
-    /// meanwhile. Returns the new counts, or None if nothing was written.
-    pub fn add_replays(&self, key: &str, added: &[f32]) -> Option<Vec<u16>> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate).ok()?;
+    /// meanwhile, inside a write that has begun. Returns the new counts.
+    fn write_passes(&self, key: &str, added: &[f32]) -> rusqlite::Result<Vec<u16>> {
         let mut counts = self.replays(key);
         counts.resize(replays::BINS, 0);
         replays::add_passes(&mut counts, added);
-        tx.execute(
+        self.db.execute(
             "INSERT INTO replays (key, passes) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET passes = ?2",
             params![key, replays::encode(&counts)],
-        )
-        .ok()?;
-        tx.commit().ok()?;
-        Some(counts)
+        )?;
+        Ok(counts)
+    }
+
+    #[cfg(test)]
+    pub fn add_replays(&self, key: &str, added: &[f32]) -> Option<Vec<u16>> {
+        self.write(BUSY_TIMEOUT, |_| self.write_passes(key, added)).ok()
     }
 
     // ---- Watch time ----
 
-    /// Adds `secs` to the local day and hour of `at` (unix seconds).
-    /// False when the database stayed busy.
-    pub fn add_watch_time(&self, at: i64, secs: f64) -> bool {
-        self.db
-            .execute(
-                "INSERT INTO watch_time (day, hour, secs)
-                 VALUES (date(?1, 'unixepoch', 'localtime'),
-                         CAST(strftime('%H', ?1, 'unixepoch', 'localtime') AS INTEGER), ?2)
-                 ON CONFLICT (day, hour) DO UPDATE SET secs = secs + excluded.secs",
-                params![at, secs],
-            )
-            .is_ok()
+    /// Adds seconds watched to the local day and hour of each time (unix
+    /// seconds), all or none of them. False when the database stayed busy.
+    pub fn add_watch_time(&self, times: impl IntoIterator<Item = (i64, f64)>, wait: Duration) -> bool {
+        self.write(wait, |tx| {
+            for (at, secs) in times {
+                tx.execute(
+                    "INSERT INTO watch_time (day, hour, secs)
+                     VALUES (date(?1, 'unixepoch', 'localtime'),
+                             CAST(strftime('%H', ?1, 'unixepoch', 'localtime') AS INTEGER), ?2)
+                     ON CONFLICT (day, hour) DO UPDATE SET secs = secs + excluded.secs",
+                    params![at, secs],
+                )?;
+            }
+            Ok(())
+        }).is_ok()
     }
 
     /// The local date of `at` (unix seconds), "YYYY-MM-DD".
@@ -571,11 +643,11 @@ mod tests {
 
         let other = Connection::open(&db).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        assert!(!s.save_settings(&changed, SETTINGS_WAIT));
+        assert!(!s.save_settings(&changed, UI_WAIT));
         other.execute_batch("COMMIT").unwrap();
         assert!(!Store::open(&db).unwrap().load_settings().shuffle);
 
-        assert!(s.save_settings(&changed, SETTINGS_WAIT));
+        assert!(s.save_settings(&changed, UI_WAIT));
         assert!(Store::open(&db).unwrap().load_settings().shuffle);
     }
 
@@ -585,10 +657,8 @@ mod tests {
         // Mid-June: no daylight-saving change within the week in any zone.
         let now = 1_781_524_800; // 2026-06-15 12:00 UTC
         assert_eq!(s.first_watch_day(), None);
-        assert!(s.add_watch_time(now, 30.0));
-        assert!(s.add_watch_time(now, 45.0));
-        assert!(s.add_watch_time(now - 3 * 86_400, 600.0));
-        assert!(s.add_watch_time(now - 40 * 86_400, 999.0));
+        assert!(s.add_watch_time([(now, 30.0)], UI_WAIT));
+        assert!(s.add_watch_time([(now, 45.0), (now - 3 * 86_400, 600.0), (now - 40 * 86_400, 999.0)], UI_WAIT));
 
         let today = s.local_date(now).unwrap();
         let earlier = s.local_date(now - 3 * 86_400).unwrap();
@@ -680,7 +750,7 @@ mod tests {
     fn clear_history_keeps_play_counts() {
         let s = mem();
         s.save_position("k", "/a.mp4", "a", 42.0, 600.0);
-        s.record_play("k", "/a.mp4", 1_000);
+        s.record_play("k", "/a.mp4", 1_000).unwrap();
         s.clear_history();
         assert!(s.position("k").is_none());
         assert_eq!(s.play_count("k"), 1);
@@ -722,9 +792,9 @@ mod tests {
     #[test]
     fn bookmarks_are_per_file_ordered_and_survive_clearing_history() {
         let s = mem();
-        s.add_bookmark("k", "/a.mp4", 90.0, "");
-        s.add_bookmark("k", "/a.mp4", 30.0, "Chapter 1");
-        s.add_bookmark("other", "/b.mp4", 10.0, "");
+        assert!(s.add_bookmark("k", "/a.mp4", 90.0, ""));
+        assert!(s.add_bookmark("k", "/a.mp4", 30.0, "Chapter 1"));
+        assert!(s.add_bookmark("other", "/b.mp4", 10.0, ""));
         s.clear_history();
         let marks = s.bookmarks("k");
         assert_eq!(marks.iter().map(|b| b.time).collect::<Vec<_>>(), [30.0, 90.0]);
@@ -737,9 +807,9 @@ mod tests {
     #[test]
     fn plays_within_window_are_deduped() {
         let s = mem();
-        assert!(s.record_play("k", "/a.mp4", 10_000).is_some());
-        assert!(s.record_play("k", "/a.mp4", 10_000 + 60).is_none());
-        assert!(s.record_play("k", "/a.mp4", 10_000 + DEDUPE_SECS + 1).is_some());
+        assert!(s.record_play("k", "/a.mp4", 10_000).unwrap().is_some());
+        assert!(s.record_play("k", "/a.mp4", 10_000 + 60).unwrap().is_none());
+        assert!(s.record_play("k", "/a.mp4", 10_000 + DEDUPE_SECS + 1).unwrap().is_some());
         assert_eq!(s.play_count("k"), 2);
     }
 }

@@ -160,6 +160,14 @@ Remove tag	移除标签
 Show in Finder	在访达中显示
 Show in Explorer	在资源管理器中显示
 Remove from library (keeps the file)	从媒体库移除（不删除文件）
+Put back in the library	放回媒体库
+Removed	已移除
+Removed from the library	已从媒体库移除
+Remove "{}" from the library?	从媒体库移除“{}”？
+{} videos leave the library. The files stay on disk.	{} 个视频会离开媒体库，文件仍留在磁盘上。
+{} videos lose their tags and favorites. Adding the folder again doesn't bring those back.	{} 个视频的标签和收藏会被删除，重新添加这个文件夹也找不回来。
+Couldn't remove the folder. Try again in a moment.	没能移除文件夹，请稍后再试。
+Remove folder	移除文件夹
  · watched {}/{}	 · 看完 {}/{}
 Open	打开
 Bookmark	书签
@@ -348,7 +356,10 @@ Wrong password	密码不对
 Enter the library password	输入媒体库密码
 Password	密码
 Open library	进入媒体库
+Unlock	解锁
 Forgot password	忘记密码
+The recycle bin is locked with the library	媒体库已上锁，回收站也需要密码
+Enter password…	输入密码…
 Set a library password	设置媒体库密码
 Password, at least 4 characters	密码，至少 4 位
 Enter it again	再输入一次
@@ -414,6 +425,7 @@ Move to Trash	移到废纸篓
 Clear selection	取消选择
 {} possible groups, {} marked, {} to free	{} 组可能重复，已标记 {} 个，可释放 {}
 Handle marked	处理已标记
+Still comparing. Try again when it's done	还在比较，完成后再试
 Mark videos for the Trash first	先把要处理的视频标记为移到废纸篓
 No possible duplicates found	没有发现可能重复的视频
 Choose at least one test	至少选一个比较条件
@@ -439,6 +451,12 @@ Create set	创建集合
 Search folders	搜索目标文件夹
 Loading folders…	正在加载文件夹…
 Couldn't list folders	无法列出文件夹
+Couldn't open the history. Progress and settings won't be saved.	打不开观看记录，这次的进度和设置不会保存。
+No videos or music in this folder	这个文件夹里没有视频或音乐
+Couldn't open {}. Going on to the next one	打不开 {}，接着播放下一个
+Couldn't save the screenshot	没能保存截图
+Couldn't load the subtitles	没能加载字幕
+Couldn't save that. Try again in a moment.	没能保存，请稍后再试。
 This is another disk: files are copied and checked before the originals go	目标在另一块磁盘，要先复制并校验，再删除原文件
 A file with this name exists. Both are kept and the new one is renamed.	目标已有同名文件，将保留两者并自动改名
 Move here	剪切到这里
@@ -448,6 +466,7 @@ Move {} videos to the Trash?	把 {} 个视频移到废纸篓？
 {} in total. You can restore them from the Trash; space is freed when it's emptied.	共 {}。可以从系统废纸篓恢复，清空废纸篓后才释放空间。
 {} moved to the Trash, {} failed	已移到废纸篓 {} 个，{} 个失败
 Moved {} videos to the Trash	已将 {} 个视频移到废纸篓
+Moving to the Trash: {} of {}	正在移到废纸篓：第 {} 个，共 {} 个
 Moving {} of {}	正在剪切 {} / {}
 Checking the copy	正在校验复制结果
 Undo	撤销

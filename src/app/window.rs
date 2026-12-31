@@ -19,6 +19,8 @@ pub(super) struct NativeWindow {
     pub(super) frameless: bool,
     pub(super) always_on_top: bool,
     title: String,
+    /// The place it opened at has been checked.
+    placed: bool,
 }
 
 impl Default for NativeWindow {
@@ -29,6 +31,7 @@ impl Default for NativeWindow {
             frameless: false,
             always_on_top: false,
             title: "TinyPlayer".into(),
+            placed: false,
         }
     }
 }
@@ -51,6 +54,28 @@ pub(super) fn pip_fit(size: egui::Vec2, monitor: egui::Vec2) -> egui::Vec2 {
 }
 
 impl App {
+    /// Once, at the start: a window that opened on a screen that isn't there
+    /// any more comes to one that is.
+    pub(super) fn bring_on_screen(&mut self, ctx: &egui::Context) {
+        if self.window.placed {
+            return;
+        }
+        let (outer, inner, special) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.outer_rect, vp.inner_rect, [vp.maximized, vp.fullscreen, vp.minimized].contains(&Some(true)))
+        });
+        let (Some(outer), Some(inner)) = (outer, inner) else { return };
+        self.window.placed = true;
+        if special {
+            return;
+        }
+        if let Some(to) = screens::brought_back(outer, &screens::list(ctx.pixels_per_point())) {
+            let frame = outer.size() - inner.size();
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize((to.size() - frame).max(NORMAL_MIN_SIZE.into())));
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(to.min));
+        }
+    }
+
     /// The title bar goes away in picture-in-picture and, when that's on,
     /// during playback. It comes back for the library, which needs it, and
     /// for full screen, which manages the window by itself.
@@ -85,7 +110,7 @@ impl App {
     }
 
     /// Shrinks the window to a borderless, always-on-top video in the corner
-    /// of the screen, or puts it back where it was.
+    /// of the screen it's on, or puts it back where it was.
     pub(super) fn toggle_pip(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
             self.show_osd(ctx, tr("Exit full screen first"));
@@ -102,14 +127,18 @@ impl App {
             self.speed_menu = false;
             self.quick.close();
             let (w, h) = self.player.as_ref().map_or((0, 0), |p| (p.state.width, p.state.height));
-            let monitor = ctx.input(|i| i.viewport().monitor_size);
-            let size = monitor.map_or(pip_size(w, h, self.window.pip.side), |m| pip_fit(pip_size(w, h, self.window.pip.side), m));
+            let (outer, monitor) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().monitor_size));
+            let room = outer
+                .and_then(|window| screens::of(window, &screens::list(ctx.pixels_per_point())))
+                .map(|screen| screen.work)
+                .or(monitor.map(|size| Rect::from_min_size(egui::Pos2::ZERO, size)));
+            let size = pip_size(w, h, self.window.pip.side);
+            let size = room.map_or(size, |room| pip_fit(size, room.size()));
             ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(PIP_MIN_SIZE.into()));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-            if let Some(monitor) = monitor {
-                let corner = (monitor - size - vec2(PIP_MARGIN, PIP_MARGIN)).to_pos2();
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(corner));
+            if let Some(room) = room {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(screens::corner(room, size, PIP_MARGIN)));
             }
         } else {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(NORMAL_MIN_SIZE.into()));

@@ -23,6 +23,9 @@ const REPORT_EVERY: Duration = Duration::from_millis(250);
 const COMMIT_EVERY: Duration = Duration::from_secs(1);
 const RELOAD_EVERY: Duration = Duration::from_secs(5);
 const WRITE_BATCH: usize = 500;
+/// Unused thumbnails this new are left for a later scan: another window may
+/// be about to record them.
+const THUMB_GRACE: Duration = Duration::from_secs(60 * 60);
 
 pub enum Cmd {
     ScanAll,
@@ -143,6 +146,7 @@ fn worker(cmds: Receiver<Cmd>, out: Sender<Msg>, ctx: egui::Context, quit: Arc<A
             }
             send(Msg::Changed);
         }
+        lib.delete_unused_thumbs(THUMB_GRACE);
         send(Msg::Idle);
     }
 }

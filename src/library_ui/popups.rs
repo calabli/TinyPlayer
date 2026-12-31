@@ -1,8 +1,18 @@
-//! The tag editor and the collection picker popups.
+//! The tag editor, the collection picker, and the question before a folder goes.
 
 use super::*;
 
-/// The tag editor and the collection picker.
+/// Asked before a watched folder leaves the library.
+pub(super) struct FolderRemoval {
+    id: i64,
+    path: String,
+    /// Videos that leave with it, and those that lose tags or favorites.
+    videos: usize,
+    marked: usize,
+    failed: bool,
+}
+
+/// The library page's small windows.
 pub(super) struct Popups {
     /// (video id, text being typed, focus requested yet)
     pub(super) tag_edit: Option<(i64, String, bool)>,
@@ -14,11 +24,12 @@ pub(super) struct Popups {
     pub(super) fav_picker_fresh: bool,
     /// New-collection name typed inside the picker (separate from the nav's).
     pub(super) fav_new_name: String,
+    pub(super) remove_folder: Option<FolderRemoval>,
 }
 
 impl Default for Popups {
     fn default() -> Self {
-        Self { tag_edit: None, tag_edit_pos: pos2(0.0, 0.0), fav_picker: None, fav_picker_fresh: false, fav_new_name: String::new() }
+        Self { tag_edit: None, tag_edit_pos: pos2(0.0, 0.0), fav_picker: None, fav_picker_fresh: false, fav_new_name: String::new(), remove_folder: None }
     }
 }
 
@@ -39,6 +50,55 @@ pub(super) fn toggle_tag(sel: &mut Vec<String>, tag: &str) {
 }
 
 impl LibraryView {
+    /// Asks before a watched folder is removed: tags and favorites can't be
+    /// had back by adding it again.
+    pub(super) fn ask_to_remove_folder(&mut self, id: i64) {
+        let Some(folder) = self.folders.iter().find(|f| f.id == id) else { return };
+        let Some(Ok((videos, marked))) = self.lib.as_ref().map(|l| l.folder_removal(id)) else { return };
+        self.popups.remove_folder = Some(FolderRemoval { id, path: folder.path.clone(), videos, marked, failed: false });
+    }
+
+    pub(super) fn folder_removal_dialog(&mut self, ui: &mut egui::Ui) {
+        let Some(mut ask) = self.popups.remove_folder.take() else { return };
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Modal::new(ui.scope_id().with("remove_folder")).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(tf("Remove \"{}\" from the library?", &[&base_name(&ask.path)]));
+            ui.add_space(4.0);
+            ui.colored_label(theme::text_2(), &ask.path);
+            ui.add_space(4.0);
+            ui.colored_label(theme::text_2(), tf("{} videos leave the library. The files stay on disk.", &[&ask.videos]));
+            if ask.marked > 0 {
+                ui.add_space(4.0);
+                ui.colored_label(library_manage::MARKED, tf("{} videos lose their tags and favorites. Adding the folder again doesn't bring those back.", &[&ask.marked]));
+            }
+            if ask.failed {
+                ui.add_space(4.0);
+                ui.colored_label(library_manage::MARKED, tr("Couldn't remove the folder. Try again in a moment."));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                close |= ui.button(tr("Cancel")).clicked();
+                if ui.button(tr("Remove folder")).clicked() && let Some(lib) = &self.lib {
+                    match lib.remove_folder(ask.id) {
+                        Ok(()) => {
+                            self.dirty = true;
+                            self.rescan = true;
+                            close = true;
+                        }
+                        Err(err) => {
+                            eprintln!("Cannot remove the folder: {err}");
+                            ask.failed = true;
+                        }
+                    }
+                }
+            });
+        });
+        if !close {
+            self.popups.remove_folder = Some(ask);
+        }
+    }
+
     /// Small popup for typing a new tag.
     pub(super) fn tag_editor(&mut self, ui: &mut egui::Ui) {
         let Some((id, mut text, focused)) = self.popups.tag_edit.take() else { return };

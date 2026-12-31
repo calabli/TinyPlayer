@@ -5,6 +5,7 @@
 //! Chinese text, so a two-character word wouldn't match inside a longer title. Filtering a few thousand
 //! rows in memory is well under a frame anyway.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -63,6 +64,8 @@ pub struct Video {
     /// Where it was playing when favorited from the player; playing it from
     /// the favorites starts there.
     pub favorite_at: Option<f64>,
+    /// Taken out of the library by the viewer; it can be put back.
+    pub hidden: bool,
 }
 
 impl Video {
@@ -212,9 +215,13 @@ const VIDEOS_SQL: &str = "SELECT v.id, v.path, v.title, v.folder_id, v.duration,
                       WHERE vt.video_id = v.id),
                     (SELECT GROUP_CONCAT(ci.collection_id) FROM collection_items ci WHERE ci.video_id = v.id),
                     v.size, v.mtime, v.key,
-                    (SELECT MAX(ci.position) FROM collection_items ci WHERE ci.video_id = v.id)
+                    (SELECT MAX(ci.position) FROM collection_items ci WHERE ci.video_id = v.id), v.hidden
              FROM videos v LEFT JOIN history h ON h.key = v.key
-             WHERE v.missing = 0 AND v.folder_id IN (SELECT id FROM folders)";
+             WHERE v.missing = 0 AND v.hidden = ?1 AND v.folder_id IN (SELECT id FROM folders)";
+
+fn file_key_or(path: &str, size: u64) -> String {
+    crate::history::file_key(path).unwrap_or_else(|| format!("{path}|{size}"))
+}
 
 impl Library {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -235,6 +242,8 @@ impl Library {
         // Added in 0.1.54: the moment a video was favorited at. Fails, and is
         // ignored, once the column exists.
         let _ = db.execute("ALTER TABLE collection_items ADD COLUMN position REAL", []);
+        // Added in 0.1.72, the same way: videos taken out of the library.
+        let _ = db.execute("ALTER TABLE videos ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         // Before 0.1.21 the first collection was stored under its Chinese
         // name; it's keyed by its English name now, and translated when shown.
         let _ = db.execute("UPDATE collections SET name = 'Favorites' WHERE name = ?1", ["\u{9ED8}\u{8BA4}\u{6536}\u{85CF}"]);
@@ -306,15 +315,42 @@ impl Library {
         self.db.query_row("SELECT id FROM folders WHERE path = ?1", [&p], |r| r.get(0)).ok()
     }
 
+    /// The watched folders other than `id`, deepest first.
+    fn other_roots(&self, id: i64) -> rusqlite::Result<Vec<(i64, PathBuf)>> {
+        let mut stmt = self.db.prepare("SELECT id, path FROM folders WHERE id != ?1")?;
+        let mut roots = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        roots.sort_by_key(|(_, root)| std::cmp::Reverse(root.components().count()));
+        Ok(roots)
+    }
+
+    /// What removing a folder would take along: how many videos leave the
+    /// library, and how many lose tags or favorites. Those another watched
+    /// folder holds as well stay.
+    pub fn folder_removal(&self, id: i64) -> rusqlite::Result<(usize, usize)> {
+        let roots = self.other_roots(id)?;
+        let mut stmt = self.db.prepare(
+            "SELECT path, missing = 0 AND hidden = 0,
+                    EXISTS(SELECT 1 FROM video_tags t WHERE t.video_id = videos.id)
+                    OR EXISTS(SELECT 1 FROM collection_items c WHERE c.video_id = videos.id)
+             FROM videos WHERE folder_id = ?1",
+        )?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))?;
+        let (mut shown, mut marked) = (0, 0);
+        for row in rows {
+            let (path, visible, has_marks) = row?;
+            if !roots.iter().any(|(_, root)| Path::new(&path).starts_with(root)) {
+                shown += usize::from(visible);
+                marked += usize::from(has_marks);
+            }
+        }
+        Ok((shown, marked))
+    }
+
     /// Removes a folder and its videos from the library (files are untouched).
     pub fn remove_folder(&self, id: i64) -> rusqlite::Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
-        let mut roots = {
-            let mut stmt = tx.prepare("SELECT id, path FROM folders WHERE id != ?1")?;
-            stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        roots.sort_by_key(|(_, root)| std::cmp::Reverse(root.components().count()));
+        let roots = self.other_roots(id)?;
 
         {
             let mut stmt = tx.prepare("SELECT id, path FROM videos WHERE folder_id = ?1")?;
@@ -371,7 +407,7 @@ impl Library {
     }
 
     /// Groups the viewer said aren't duplicates, by `duplicates::Group::key`.
-    pub fn ignored_duplicates(&self) -> std::collections::HashSet<String> {
+    pub fn ignored_duplicates(&self) -> HashSet<String> {
         let Ok(mut stmt) = self.db.prepare("SELECT key FROM dup_ignored") else {
             return Default::default();
         };
@@ -470,8 +506,8 @@ impl Library {
 
     pub fn folders(&self) -> Vec<Folder> {
         let Ok(mut stmt) = self.db.prepare(
-            "SELECT f.id, f.path, (SELECT COUNT(*) FROM videos v WHERE v.folder_id = f.id AND v.missing = 0),
-                    (SELECT COUNT(*) FROM videos v WHERE v.folder_id = f.id AND v.missing = 1)
+            "SELECT f.id, f.path, (SELECT COUNT(*) FROM videos v WHERE v.folder_id = f.id AND v.missing = 0 AND v.hidden = 0),
+                    (SELECT COUNT(*) FROM videos v WHERE v.folder_id = f.id AND v.missing = 1 AND v.hidden = 0)
              FROM folders f ORDER BY f.path",
         ) else {
             return Vec::new();
@@ -487,17 +523,28 @@ impl Library {
 
     // ---- Videos ----
 
+    /// What identifies a file found by the scanner, if the library doesn't
+    /// have it as it is now. Reads the disk, so not while holding a lock.
+    fn new_file_key(&self, path: &Path, size: u64, mtime: i64) -> rusqlite::Result<Option<String>> {
+        let p = display_path(path);
+        let known: Option<(i64, i64)> = self.db
+            .query_row("SELECT size, mtime FROM videos WHERE path = ?1", [&p], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let unchanged = known == Some((size as i64, mtime));
+        Ok((!unchanged).then(|| file_key_or(&p, size)))
+    }
+
     /// Inserts or refreshes a file found by the scanner. Returns true if the
     /// file is new or changed (and so needs probing).
-    fn upsert_file(&self, folder_id: i64, path: &Path, size: u64, mtime: i64) -> rusqlite::Result<bool> {
+    fn write_file(&self, folder_id: i64, path: &Path, size: u64, mtime: i64, key: Option<String>) -> rusqlite::Result<bool> {
         let p = display_path(path);
         // A file waiting in the recycle bin, in a watched folder that holds
         // the bin (such as the user folder): it isn't back until restored.
         if self.db.query_row("SELECT 1 FROM trash WHERE stored = ?1", [&p], |_| Ok(())).optional()?.is_some() {
             return Ok(false);
         }
-        // Reads the disk, so only for files that need it.
-        let key = || crate::history::file_key(&p).unwrap_or_else(|| format!("{p}|{size}"));
+        // Another window changed the row since it was worked out: once more.
+        let key = || key.unwrap_or_else(|| file_key_or(&p, size));
         let existing: Option<(i64, i64, i64, i64, i64)> = self
             .db
             .query_row("SELECT id, size, mtime, missing, folder_id FROM videos WHERE path = ?1", [&p], |r| {
@@ -533,6 +580,11 @@ impl Library {
     /// Writes a complete scan batch, or leaves it untouched for the scanner
     /// to retry. An old scan may finish after its watched folder was removed.
     pub fn write_scan_batch(&self, folder: &Folder, files: &[(PathBuf, u64, i64)]) -> rusqlite::Result<()> {
+        // Before the lock: on a slow disk the whole app would wait for these.
+        let mut keys = Vec::with_capacity(files.len());
+        for (path, size, mtime) in files {
+            keys.push(self.new_file_key(path, *size, *mtime)?);
+        }
         let tx = self.write_transaction(MOVE_WAIT)?;
         let exists = tx.query_row(
             "SELECT 1 FROM folders WHERE id = ?1 AND path = ?2",
@@ -540,15 +592,15 @@ impl Library {
             |_| Ok(()),
         ).optional()?.is_some();
         if exists {
-            for (path, size, mtime) in files {
-                self.upsert_file(folder.id, path, *size, *mtime)?;
+            for ((path, size, mtime), key) in files.iter().zip(keys) {
+                self.write_file(folder.id, path, *size, *mtime, key)?;
             }
         }
         tx.commit()
     }
 
     /// Flags unseen videos as missing while the scan still owns this folder.
-    pub fn mark_missing(&self, folder: &Folder, seen: &std::collections::HashSet<String>) {
+    pub fn mark_missing(&self, folder: &Folder, seen: &HashSet<String>) {
         let Ok(mut stmt) = self.db.prepare("SELECT id, path FROM videos WHERE folder_id = ?1 AND missing = 0") else {
             return;
         };
@@ -626,22 +678,73 @@ impl Library {
     /// No row shows this file, and it is one of ours.
     fn thumb_unused(&self, path: &str) -> bool {
         Path::new(path).parent() == Some(Self::thumbs_dir().as_path())
-            && self.db.query_row("SELECT 1 FROM videos WHERE thumb = ?1", [path], |_| Ok(())).optional().is_ok_and(|r| r.is_none())
+            && self.db.query_row("SELECT 1 FROM videos WHERE thumb = ?1 UNION SELECT 1 FROM trash WHERE thumb = ?1", [path], |_| Ok(())).optional().is_ok_and(|r| r.is_none())
     }
 
-    pub fn remove_video(&self, id: i64) {
-        let _ = self.db.execute("DELETE FROM video_tags WHERE video_id = ?1", [id]);
-        let _ = self.db.execute("DELETE FROM collection_items WHERE video_id = ?1", [id]);
-        let _ = self.db.execute("DELETE FROM videos WHERE id = ?1", [id]);
+    /// Deletes thumbnails no video and nothing in the recycle bin shows any
+    /// more. Files newer than `keep_newer` stay: another window may have
+    /// written one it hasn't recorded yet.
+    pub fn delete_unused_thumbs(&self, keep_newer: Duration) -> usize {
+        self.delete_unused_thumbs_in(&Self::thumbs_dir(), keep_newer)
+    }
+
+    fn delete_unused_thumbs_in(&self, dir: &Path, keep_newer: Duration) -> usize {
+        let used: rusqlite::Result<Vec<String>> = self.db
+            .prepare("SELECT thumb FROM videos WHERE thumb IS NOT NULL UNION SELECT thumb FROM trash WHERE thumb IS NOT NULL")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect());
+        // Not knowing what's in use, nothing may go.
+        let (Ok(used), Ok(files)) = (used, std::fs::read_dir(dir)) else { return 0 };
+        let used: HashSet<&std::ffi::OsStr> = used.iter().filter_map(|p| Path::new(p).file_name()).collect();
+        let mut deleted = 0;
+        for file in files.flatten() {
+            let path = file.path();
+            if used.contains(file.file_name().as_os_str()) || path.extension().is_none_or(|e| e != "jpg") {
+                continue;
+            }
+            // A time in the future counts as new.
+            let age = file.metadata().and_then(|m| m.modified()).ok().map(|at| at.elapsed().unwrap_or_default());
+            if age.is_some_and(|age| age >= keep_newer) && std::fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            }
+        }
+        deleted
+    }
+
+    /// Takes a video out of the library, or puts it back. Its tags and
+    /// favorites stay, and scans leave it alone. Returns false if the
+    /// database was busy.
+    pub fn set_hidden(&self, id: i64, hidden: bool) -> bool {
+        self.db.execute("UPDATE videos SET hidden = ?2 WHERE id = ?1", params![id, hidden]).is_ok()
+    }
+
+    /// Drops the row of a video whose file is gone, in one step. Returns
+    /// false if the database was busy; a scan then finds the file missing.
+    pub fn forget_video(&self, id: i64) -> bool {
+        let forget = || -> rusqlite::Result<()> {
+            let tx = self.write_transaction(BUSY_TIMEOUT)?;
+            for sql in ["DELETE FROM video_tags WHERE video_id = ?1", "DELETE FROM collection_items WHERE video_id = ?1", "DELETE FROM videos WHERE id = ?1"] {
+                tx.execute(sql, [id])?;
+            }
+            tx.commit()
+        };
+        forget().is_ok()
     }
 
     /// Every present video with its tags, resume position and play count.
     pub fn videos(&self) -> Vec<Video> {
-        let Ok(mut stmt) = self.db.prepare(VIDEOS_SQL
-        ) else {
+        self.list_videos(false)
+    }
+
+    /// The videos the viewer took out of the library, as [`Self::videos`].
+    pub fn hidden_videos(&self) -> Vec<Video> {
+        self.list_videos(true)
+    }
+
+    fn list_videos(&self, hidden: bool) -> Vec<Video> {
+        let Ok(mut stmt) = self.db.prepare(VIDEOS_SQL) else {
             return Vec::new();
         };
-        stmt.query_map([], |r| {
+        stmt.query_map([hidden], |r| {
             let tags: Option<String> = r.get(12)?;
             Ok(Video {
                 id: r.get(0)?,
@@ -667,6 +770,7 @@ impl Library {
                 mtime: r.get(15)?,
                 key: r.get(16)?,
                 favorite_at: r.get(17)?,
+                hidden: r.get(18)?,
             })
         })
         .map(|it| it.flatten().collect())
@@ -677,7 +781,7 @@ impl Library {
     pub fn video_id_for_path(&self, path: &str) -> Option<i64> {
         let canon = std::fs::canonicalize(path).ok().map(|p| display_path(&p));
         let p = canon.as_deref().unwrap_or(path);
-        self.db.query_row("SELECT id FROM videos WHERE path = ?1 AND missing = 0", [p], |r| r.get(0)).ok()
+        self.db.query_row("SELECT id FROM videos WHERE path = ?1 AND missing = 0 AND hidden = 0", [p], |r| r.get(0)).ok()
     }
 
     // ---- Collections (favorites) ----
@@ -691,7 +795,7 @@ impl Library {
         let Ok(mut stmt) = self.db.prepare(
             "SELECT c.id, c.name,
                     (SELECT COUNT(*) FROM collection_items ci JOIN videos v ON v.id = ci.video_id
-                      WHERE ci.collection_id = c.id AND v.missing = 0)
+                      WHERE ci.collection_id = c.id AND v.missing = 0 AND v.hidden = 0)
              FROM collections c ORDER BY c.sort_order, c.id",
         ) else {
             return Vec::new();
@@ -805,6 +909,12 @@ mod tests {
     use super::*;
     use crate::test_dir::TestDir;
 
+    impl Library {
+        pub(super) fn upsert_file(&self, folder_id: i64, path: &Path, size: u64, mtime: i64) -> rusqlite::Result<bool> {
+            self.write_file(folder_id, path, size, mtime, None)
+        }
+    }
+
     /// Each per-video lookup in the library's main query has to use an
     /// index: a scan there repeats for every video, and took seconds.
     #[test]
@@ -820,7 +930,7 @@ mod tests {
         }
         let lib = Library::open(&db).unwrap();
         let mut stmt = lib.db.prepare(&format!("EXPLAIN QUERY PLAN {VIDEOS_SQL}")).unwrap();
-        let plan: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap().flatten().collect();
+        let plan: Vec<String> = stmt.query_map([false], |r| r.get::<_, String>(3)).unwrap().flatten().collect();
         let nested = plan.iter().skip_while(|step| !step.contains("SUBQUERY")).filter(|step| step.contains("SCAN")).collect::<Vec<_>>();
         assert!(nested.is_empty(), "{plan:#?}");
         assert!(plan.iter().any(|step| step.contains("collection_items_video")), "{plan:#?}");
@@ -842,8 +952,8 @@ mod tests {
         let old = crate::history::file_key(from.to_str().unwrap()).unwrap();
         let id = lib.videos()[0].id;
         store.save_position(&old, from.to_str().unwrap(), "film", 12.0, 60.0);
-        store.record_play(&old, from.to_str().unwrap(), 1);
-        store.add_bookmark(&old, from.to_str().unwrap(), 3.0, "x");
+        store.record_play(&old, from.to_str().unwrap(), 1).unwrap();
+        assert!(store.add_bookmark(&old, from.to_str().unwrap(), 3.0, "x"));
         store.add_replays(&old, &[1.0]).unwrap();
         store.set_value(&format!("vr:{old}"), "360");
         lib.add_tag(id, "keep");
@@ -916,7 +1026,7 @@ mod tests {
         let id_a = videos.iter().find(|v| v.title == "a").unwrap().id;
         let old = crate::history::file_key(a.to_str().unwrap()).unwrap();
         store.save_position(&old, a.to_str().unwrap(), "a", 20.0, 60.0);
-        store.add_bookmark(&old, a.to_str().unwrap(), 5.0, "m");
+        assert!(store.add_bookmark(&old, a.to_str().unwrap(), 5.0, "m"));
         store.set_value(&format!("vr:{old}"), "180");
 
         // A row for b.mp4 is left over, but the moved file is there now: the
@@ -1108,6 +1218,78 @@ mod tests {
         let new_id = lib.add_folder(child.to_str().unwrap()).unwrap();
         lib.upsert_file(new_id, &child.join("new.mp4"), 2, 2).unwrap();
         assert!(lib.videos()[0].collections.is_empty());
+    }
+
+    #[test]
+    fn a_hidden_video_keeps_its_tags_and_stays_out_until_put_back() {
+        let (dir, lib) = temp_lib("hidden");
+        let media = dir.join("media");
+        let file = media.join("a.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let folder = lib.add_folder(media.to_str().unwrap()).unwrap();
+        let file = file.canonicalize().unwrap();
+        lib.upsert_file(folder, &file, 1, 1).unwrap();
+        let id = lib.videos()[0].id;
+        lib.add_tag(id, "keep");
+        assert!(lib.toggle_favorite(id, None));
+
+        assert!(lib.set_hidden(id, true));
+        // Neither a scan nor a change of the file brings it back.
+        lib.upsert_file(folder, &file, 1, 1).unwrap();
+        lib.upsert_file(folder, &file, 2, 2).unwrap();
+        assert!(lib.videos().is_empty());
+        assert_eq!(lib.video_id_for_path(file.to_str().unwrap()), None);
+        assert_eq!((lib.folders()[0].count, lib.collections()[0].count), (0, 0));
+        assert!(lib.hidden_videos()[0].hidden);
+
+        assert!(lib.set_hidden(id, false));
+        assert!(lib.hidden_videos().is_empty());
+        let video = &lib.videos()[0];
+        assert_eq!((video.id, video.hidden), (id, false));
+        assert_eq!(video.tags, ["keep"]);
+        assert_eq!(video.collections.len(), 1);
+    }
+
+    #[test]
+    fn removing_a_folder_says_what_goes_with_it() {
+        let (dir, lib) = temp_lib("removal");
+        let parent = dir.join("media").canonicalize().unwrap();
+        let child = parent.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let folder = lib.add_folder(parent.to_str().unwrap()).unwrap();
+        for (path, tagged) in [(parent.join("a.mp4"), true), (parent.join("b.mp4"), false), (child.join("c.mp4"), true)] {
+            lib.upsert_file(folder, &path, 1, 1).unwrap();
+            if tagged {
+                lib.add_tag(lib.video_id_for_path(path.to_str().unwrap()).unwrap(), "t");
+            }
+        }
+        assert_eq!(lib.folder_removal(folder).unwrap(), (3, 2));
+        // Its videos move over to the inner folder, tags and all.
+        lib.add_folder(child.to_str().unwrap()).unwrap();
+        assert_eq!(lib.folder_removal(folder).unwrap(), (2, 1));
+        lib.remove_folder(folder).unwrap();
+        assert_eq!(lib.videos().iter().map(|v| v.tags.len()).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn only_thumbnails_nothing_shows_are_deleted() {
+        let (dir, lib) = temp_lib("thumb-sweep");
+        let thumbs = dir.join("thumbs");
+        std::fs::create_dir(&thumbs).unwrap();
+        for name in ["video.jpg", "bin.jpg", "gone.jpg", "notes.txt"] {
+            std::fs::write(thumbs.join(name), b"x").unwrap();
+        }
+        let folder = lib.add_folder(dir.join("media").to_str().unwrap()).unwrap();
+        lib.upsert_file(folder, &dir.join("media/a.mp4"), 1, 1).unwrap();
+        lib.db.execute("UPDATE videos SET thumb = ?1", [thumbs.join("video.jpg").to_str().unwrap()]).unwrap();
+        lib.db.execute("INSERT INTO trash (original, stored, size, thumb, deleted_at) VALUES ('o', 's', 1, ?1, 1)",
+            [thumbs.join("bin.jpg").to_str().unwrap()]).unwrap();
+
+        assert_eq!(lib.delete_unused_thumbs_in(&thumbs, Duration::from_secs(3600)), 0, "too new to be sure about");
+        assert_eq!(lib.delete_unused_thumbs_in(&thumbs, Duration::ZERO), 1);
+        let mut left: Vec<_> = std::fs::read_dir(&thumbs).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["bin.jpg", "notes.txt", "video.jpg"]);
     }
 
     #[test]

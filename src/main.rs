@@ -33,6 +33,8 @@ mod replays;
 mod playlist;
 mod probe;
 mod scanner;
+mod screens;
+mod scrolled;
 mod session;
 mod settings_panel;
 mod single_instance;
@@ -74,8 +76,26 @@ impl WindowPlace {
         let v: Vec<&str> = s.split(',').collect();
         let f = |i: usize| v.get(i)?.parse::<f32>().ok();
         let place = Self { x: f(0)?, y: f(1)?, w: f(2)?, h: f(3)?, maximized: v.get(4) == Some(&"1") };
-        // Ignore nonsense (e.g. a window parked off-screen by a removed monitor).
-        (place.w >= 480.0 && place.h >= 300.0 && place.x > -2000.0 && place.y > -200.0).then_some(place)
+        // Ignore nonsense. A place on a screen that's gone is dealt with later.
+        let sane = [place.x, place.y, place.w, place.h].iter().all(|v| v.is_finite());
+        (sane && place.w >= 480.0 && place.h >= 300.0).then_some(place)
+    }
+
+    fn rect(&self) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(self.x, self.y), egui::vec2(self.w, self.h))
+    }
+
+    /// This place, on a screen that's there. macOS gives a maximized window
+    /// no size at all when it starts on one that isn't. Elsewhere the screens
+    /// aren't told in the right units this early: see `App::bring_on_screen`.
+    fn on_screen(self) -> Self {
+        if !cfg!(target_os = "macos") {
+            return self;
+        }
+        match screens::brought_back(self.rect(), &screens::list(1.0)) {
+            Some(r) => Self { x: r.min.x, y: r.min.y, w: r.width().max(480.0), h: r.height().max(300.0), ..self },
+            None => self,
+        }
     }
 }
 
@@ -125,7 +145,7 @@ fn main() -> eframe::Result {
         Some(WindowPlace { x: p.x + step, y: p.y + step, maximized: false, ..p })
     } else {
         place
-    };
+    }.map(WindowPlace::on_screen);
 
     let viewport_place = |vp: egui::ViewportBuilder| match place {
         Some(p) => vp.with_position([p.x, p.y]).with_maximized(p.maximized),

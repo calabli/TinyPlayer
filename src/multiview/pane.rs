@@ -13,6 +13,8 @@ pub(super) struct Pane {
     /// Opened once the render context exists: mpv's embedded video output
     /// gives up on a file that starts before it has somewhere to draw.
     pub(super) pending: Option<String>,
+    /// The file last asked for.
+    pub(super) path: String,
 }
 
 impl Pane {
@@ -29,6 +31,7 @@ impl Pane {
             tracker: Tracker::for_pane(settings.clone(), incognito),
             error: None,
             pending: Some(path.to_string()),
+            path: path.to_string(),
         })
     }
 
@@ -57,6 +60,7 @@ impl Pane {
 
     /// Opens a file now if the pane can draw, else as soon as it can.
     pub(super) fn open(&mut self, path: &str) {
+        self.path = path.to_string();
         if self.render.is_some() {
             self.player.open(path);
         } else {
@@ -66,7 +70,7 @@ impl Pane {
 
     /// Stops the pane and hands back its video target for the next pane.
     pub(super) fn destroy(mut self, gl: Option<&glow::Context>) -> Option<VideoTarget> {
-        self.tracker.finish();
+        self.tracker.finish_now();
         self.player.stop();
         self.render = None;
         let mut video = self.video.take()?;

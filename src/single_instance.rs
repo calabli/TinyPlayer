@@ -76,9 +76,7 @@ pub fn acquire(files: &[String], several: bool) -> Role {
         let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
         let mut msg = String::from(MAGIC);
         for f in files {
-            // Send absolute paths: the running instance has its own cwd.
-            let abs = std::path::absolute(f).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| f.clone());
-            msg.push_str(&abs);
+            msg.push_str(&from_anywhere(f));
             msg.push('\n');
         }
         if s.write_all(msg.as_bytes()).is_ok() {
@@ -98,13 +96,22 @@ pub fn acquire(files: &[String], several: bool) -> Role {
     Role::Primary(None)
 }
 
+/// `file` as another process finds it, which has its own current folder. A
+/// web address is the same everywhere.
+fn from_anywhere(file: &str) -> String {
+    if file.contains("://") {
+        return file.to_string();
+    }
+    std::path::absolute(file).map_or_else(|_| file.to_string(), |p| p.to_string_lossy().into_owned())
+}
+
 /// Starts another TinyPlayer window, with `files` if any. The new process
 /// reads the same setting and so becomes a window of its own.
 pub fn open_new_window(files: &[String]) {
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = std::process::Command::new(exe);
     for f in files {
-        cmd.arg(std::path::absolute(f).unwrap_or_else(|_| f.into()));
+        cmd.arg(from_anywhere(f));
     }
     let spawned = cmd
         .stdin(std::process::Stdio::null())
@@ -189,6 +196,14 @@ fn accept(listener: &TcpListener, tx: &Sender<Vec<String>>, wake: &dyn Fn()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_are_handed_over_as_they_are_and_files_with_their_folder() {
+        assert_eq!(from_anywhere("https://example.com/a.mp4?t=1"), "https://example.com/a.mp4?t=1");
+        assert_eq!(from_anywhere("rtsp://camera/live"), "rtsp://camera/live");
+        let here = std::env::current_dir().unwrap().join("a.mp4");
+        assert_eq!(from_anywhere("a.mp4"), here.to_string_lossy());
+    }
 
     #[test]
     fn a_window_takes_the_port_over_once_the_first_one_lets_go() {

@@ -17,18 +17,21 @@ use crate::i18n::{tf, tr};
 use crate::library::{Collection, Folder, FolderSet, Library, Video};
 use crate::library_ui::{base_name, elide, nav_item, placeholder_color, reveal_in_file_manager};
 use crate::playlist::natural_cmp;
+use crate::scrolled::scrolled;
 use crate::theme::{self, ACCENT};
 
 mod moves;
 mod videos;
 mod dup_page;
 mod dialogs;
+mod trashing;
 mod widgets;
 use videos::*;
 use dialogs::*;
 use widgets::*;
 use dup_page::Duplicates;
 use moves::Moves;
+use trashing::Trashing;
 
 const ROW_H: f32 = 44.0;
 const BAR_H: f32 = 48.0;
@@ -44,7 +47,7 @@ const TOAST_SECS: f64 = 8.0;
 const MAX_PICKER_DIRS: usize = 3000;
 const MAX_PICKER_DEPTH: usize = 8;
 const MAX_GROUPS_SHOWN: usize = 300;
-const MARKED: Color32 = Color32::from_rgb(0xF0, 0x71, 0x67);
+pub(crate) const MARKED: Color32 = Color32::from_rgb(0xF0, 0x71, 0x67);
 
 const LEVELS: [(Level, &str); 3] = [(Level::Strict, "Strict"), (Level::Normal, "Normal"), (Level::Loose, "Loose")];
 
@@ -57,6 +60,8 @@ impl Data<'_> {
 pub struct Data<'a> {
     pub lib: &'a Library,
     pub videos: &'a [Video],
+    /// Taken out of the library by the viewer. They still move with their folder.
+    pub hidden: &'a [Video],
     pub folders: &'a [Folder],
     pub search: &'a str,
     /// Changes whenever `videos` is reloaded.
@@ -179,6 +184,7 @@ pub struct Manager {
     disks: Disks,
     dialog: Option<Dialog>,
     moves: Moves,
+    trashing: Option<Trashing>,
     undo: Option<Undo>,
     toast: Option<Toast>,
     dup: Duplicates,
@@ -202,6 +208,7 @@ impl Manager {
             disks: Disks::default(),
             dialog: None,
             moves: Moves::default(),
+            trashing: None,
             undo: None,
             toast: None,
             dup: Duplicates::default(),
@@ -263,7 +270,12 @@ impl Manager {
             self.sets_dirty = false;
         }
         p.line_segment([nav.right_top(), nav.right_bottom()], Stroke::new(0.5, theme::line()));
-        let np = ui.painter_at(nav);
+        scrolled(ui, nav, "manage_nav", |ui, nav| self.nav_items(ui, nav, d));
+    }
+
+    /// Everything in the nav, from the top of `nav`. Returns the y after it.
+    fn nav_items(&mut self, ui: &mut egui::Ui, nav: Rect, d: &Data) -> f32 {
+        let np = ui.painter().clone();
         let mut y = nav.top() + 12.0;
         np.text(pos2(nav.left() + 18.0, y + 8.0), Align2::LEFT_CENTER, "FOLDER SETS", FontId::monospace(10.0), theme::text_3());
         let plus = Rect::from_center_size(pos2(nav.right() - 20.0, y + 8.0), vec2(22.0, 22.0));
@@ -312,6 +324,7 @@ impl Manager {
             self.page = Page::Duplicates;
             self.clear_selection();
         }
+        y + 42.0
     }
 
     fn choose_set(&mut self, set: Option<i64>) {
@@ -337,6 +350,7 @@ impl Manager {
         }
         self.dialogs(ui, d);
         self.progress_dialog(ui);
+        self.trash_progress(ui);
         self.draw_toast(ui, p, rect, d);
         out
     }

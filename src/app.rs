@@ -22,11 +22,12 @@ use crate::library_ui::{Action as LibAction, LibraryView, elide};
 use crate::marks::{self, Marks};
 use crate::media_keys::{Cmd as MediaCmd, MediaKeys};
 use crate::scanner::{Msg as ScanMsg, Scanner};
-use crate::mpv::{Event, RenderContext};
+use crate::mpv::RenderContext;
 use crate::multiview::{self, MultiView};
-use crate::player::Player;
+use crate::player::{Player, Signal};
 use crate::quick_panel::{Crop, QuickPanel};
 use crate::playlist::{self, LoopMode, Playlist};
+use crate::screens;
 use crate::session::{Resume, Tracker};
 use crate::update::{self, Dialog, PollResult, Updater};
 use crate::settings_panel::{self, PanelState};
@@ -51,8 +52,10 @@ mod panels;
 mod events;
 mod drop;
 mod now_playing;
+mod opening;
 mod audio;
 use now_playing::{NextStart, NowPlaying, StartFrom};
+use opening::Opening;
 use audio::AudioOutputs;
 use lock::*;
 use controls::*;
@@ -65,6 +68,14 @@ use window::NativeWindow;
 
 const HIDE_AFTER: f64 = 2.0;
 const OSD_SECS: f64 = 1.5;
+/// How long the start says that nothing can be saved this time.
+const STORE_FAILED_SECS: f64 = 8.0;
+/// When the database was too busy to take something the viewer asked for.
+const NOT_SAVED: &str = "Couldn't save that. Try again in a moment.";
+/// How many videos "Continue watching" shows, and how far back it looks for
+/// ones that are still there.
+const RECENT_SHOWN: usize = 5;
+const RECENT_LOOKED_AT: usize = 500;
 /// The "continue from…" prompt disappears after this long.
 const RESUME_PROMPT_SECS: f64 = 10.0;
 const SIDEBAR_W: f32 = 280.0;
@@ -137,6 +148,8 @@ pub struct App {
     tracker: Tracker,
     recent: Vec<Entry>,
     recent_dirty: bool,
+    /// The next `recent`, while a thread checks which files are still there.
+    recent_rx: Option<std::sync::mpsc::Receiver<Vec<Entry>>>,
     playlist: Playlist,
     side: Sidebar,
     was_eof: bool,
@@ -150,6 +163,7 @@ pub struct App {
     /// Results of background folder scans: (playlist generation, playing file name, files).
     fill_tx: std::sync::mpsc::Sender<FolderScan>,
     fill_rx: std::sync::mpsc::Receiver<FolderScan>,
+    opening: Opening,
     quick: QuickPanel,
     /// Current mpv sub-margin-y (raised while the control bar shows).
     sub_margin: i32,
@@ -255,6 +269,7 @@ impl App {
             tracker,
             recent: Vec::new(),
             recent_dirty: true,
+            recent_rx: None,
             playlist,
             side: Sidebar::default(),
             was_eof: false,
@@ -267,6 +282,7 @@ impl App {
             bin: recycle::Bin::default(),
             fill_tx,
             fill_rx,
+            opening: Opening::default(),
             quick: QuickPanel::default(),
             sub_margin: 22,
             instance_rx,
@@ -411,55 +427,17 @@ impl App {
             self.show_osd(ctx, tr("Already bookmarked here"));
             return;
         }
-        let Some(store) = &self.tracker.store else { return };
+        let Some(store) = &self.tracker.store else {
+            self.show_osd(ctx, tr(NOT_SAVED));
+            return;
+        };
         let label = self.now.marks.chapter_at(pos).map_or("", |i| self.now.marks.chapters[i].title.as_str());
-        store.add_bookmark(&key, &path, pos, label);
-        self.now.marks.bookmarks = store.bookmarks(&key);
-        self.show_osd(ctx, tf("Bookmarked  {}", &[&fmt_time(pos)]));
-    }
-
-    /// Replaces the queue with whatever was opened/dropped and starts playing
-    /// right away. The rest of the folder is scanned on a background thread
-    /// and merged into the queue when ready, so opening never waits on disk.
-    fn flush_open(&mut self, ctx: &egui::Context) {
-        if !self.multi_drop.is_empty() {
-            let files = std::mem::take(&mut self.multi_drop);
-            self.drop_into_multi(ctx, files);
-        }
-        if !self.pending_open.is_empty() {
-            self.opening_until = ctx.input(|i| i.time) + OPENING_SECS;
-        }
-        if self.pending_open.is_empty() {
+        if !store.add_bookmark(&key, &path, pos, label) {
+            self.show_osd(ctx, tr(NOT_SAVED));
             return;
         }
-        let paths: Vec<String> = std::mem::take(&mut self.pending_open);
-        let fill = self.tracker.settings.fill_folder;
-        self.side.metadata.reset();
-        if let Some(i) = self.playlist.set_files(&paths, fill) {
-            self.play_index(i);
-        }
-        if let Some((generation, dir, name)) = self.playlist.take_pending_fill() {
-            let tx = self.fill_tx.clone();
-            let wake = ctx.clone();
-            if let Err(err) = std::thread::Builder::new()
-                .name("folder-fill".into())
-                .spawn(move || {
-                    let files = playlist::try_scan_dir(&dir);
-                    let _ = tx.send((generation, name, files));
-                    wake.request_repaint();
-                }) {
-                eprintln!("Folder scan could not start: {err}");
-                self.show_osd(ctx, tr("Couldn't list folders"));
-            }
-        }
-    }
-
-    /// Queues exactly `paths` (no folder auto-fill) and starts the first.
-    fn play_all(&mut self, paths: &[String]) {
-        self.side.metadata.reset();
-        if let Some(i) = self.playlist.set_files(paths, false) {
-            self.play_index(i);
-        }
+        self.now.marks.bookmarks = store.bookmarks(&key);
+        self.show_osd(ctx, tf("Bookmarked  {}", &[&fmt_time(pos)]));
     }
 
     /// Ctrl+D / the player's star: favorite the current file.
@@ -512,8 +490,7 @@ impl App {
             Some(i) if Some(i) == cur && !has_override => {
                 // Repeat one: rewind instead of reloading.
                 if let Some(p) = &self.player {
-                    p.seek_to(0.0, true);
-                    p.mpv.set_flag("pause", false);
+                    p.play();
                 }
             }
             Some(i) => self.play_index(i),
@@ -531,6 +508,102 @@ impl App {
         self.playlist.set_loop_mode(s.loop_mode);
         if self.playlist.shuffle() != s.shuffle {
             self.playlist.set_shuffle(s.shuffle);
+        }
+    }
+}
+
+impl App {
+    fn on_signal(&mut self, ctx: &egui::Context, signal: Signal, now: f64) {
+        match signal {
+            Signal::Loaded => {
+                self.opening.loaded();
+                self.on_file_loaded(now);
+            }
+            Signal::Closed | Signal::Failed(_) => {
+                self.tracker.finish();
+                self.recent_dirty = true;
+                // Progress and play counts shown on cards may have changed.
+                self.library.mark_dirty();
+                if let Signal::Failed(why) = signal {
+                    self.on_open_failed(ctx, &why);
+                }
+            }
+            Signal::Screenshot(true) => self.show_osd(ctx, "SCREENSHOT  → DESKTOP"),
+            Signal::Screenshot(false) => self.show_osd(ctx, tr("Couldn't save the screenshot")),
+            Signal::Subtitles(true) => self.show_osd(ctx, "SUBTITLE  LOADED"),
+            Signal::Subtitles(false) => self.show_osd(ctx, tr("Couldn't load the subtitles")),
+        }
+    }
+
+    /// Keeps everything that depends on what's playing up to date.
+    fn follow_player(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(player) = &mut self.player else { return };
+        // Its reads wait for the core, which waits on rendering while a file opens.
+        if now - self.last_refresh_check > REFRESH_CHECK_SECS && self.now.opening_at_frame.is_none() {
+            self.last_refresh_check = now;
+            player.sync_refresh();
+        }
+        self.tracker.tick(&player.state);
+        if self.tracker.waits_for_database() || self.multi.waits_for_database() {
+            ctx.request_repaint_after_secs(1.0);
+        }
+        let st = &player.state;
+        if !st.idle {
+            self.side.metadata.set_playing_duration(&st.path, st.duration);
+        }
+        let (awake_playing, awake_video) = if self.multi.on {
+            self.multi.playback_state(player)
+        } else {
+            (!st.idle && !st.paused && !st.eof, st.width > 0)
+        };
+        self.keep_awake.set(hold_for(awake_playing, awake_video));
+        if let Some(keys) = &mut self.media_keys {
+            // The video the keys act on.
+            let st = if self.multi.on { &self.multi.focused(player).state } else { st };
+            keys.publish(st, self.tracker.incognito);
+        }
+        let eof = player.state.eof && !player.state.idle;
+        let eof_edge = eof && !self.was_eof;
+        self.was_eof = eof;
+        if !eof {
+            self.deferred_eof = None;
+            self.was_paused = !player.state.idle && player.state.paused;
+        }
+        let idle = player.state.idle;
+        if idle && !self.multi.on {
+            // Stopped: nothing of the last file stays around, its marks included.
+            self.now = NowPlaying::default();
+        }
+        self.tick_sleep_timer(ctx, eof_edge);
+        if idle && self.recent_dirty {
+            self.recent_dirty = false;
+            self.find_recent(ctx);
+        }
+        if let Some(rx) = &self.recent_rx {
+            match rx.try_recv() {
+                Ok(recent) => {
+                    self.recent = recent;
+                    self.recent_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.recent_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// Looks for the latest videos that are still there, on a thread: a disk
+    /// that's asleep or a server that's gone takes its time to say so.
+    fn find_recent(&mut self, ctx: &egui::Context) {
+        let entries = self.tracker.recent(RECENT_LOOKED_AT);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        let spawned = std::thread::Builder::new().name("recent-files".into()).spawn(move || {
+            let _ = tx.send(crate::history::still_there(entries, RECENT_SHOWN));
+            wake.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.recent_rx = Some(rx),
+            Err(err) => eprintln!("Cannot look for recent files: {err}"),
         }
     }
 }
@@ -556,6 +629,7 @@ impl eframe::App for App {
         self.flush_open(&ctx);
 
         let full = ctx.content_rect();
+        self.bring_on_screen(&ctx);
         self.remember_window_place(&ctx, was_pip);
         let painter = ui.painter().clone();
         let playing = self.player.as_ref().is_some_and(|p| !p.state.idle);
@@ -564,7 +638,13 @@ impl eframe::App for App {
         let FrameLayout { stage, now, pointer, frameless, .. } = lay;
 
         if let Some(err) = &self.error {
+            background::set_playing(false);
             draw_error(&painter, full, err);
+            // A new version may well be what fixes it.
+            if self.update_dialog_visible() {
+                self.draw_update_dialog(ui, full);
+            }
+            self.draw_osd_layer(&ctx, &painter, stage);
             return;
         }
         let Some(player) = &self.player else { return };
@@ -644,21 +724,15 @@ impl eframe::App for App {
         if self.side.metadata.poll(ctx, &mut self.playlist) {
             self.side.scroll_to_current = true;
         }
-        self.multi.pump();
-        let Some(player) = &mut self.player else { return };
-        let events = player.pump();
+        if let Some(path) = self.multi.pump(self.player.as_ref()) {
+            self.show_osd(ctx, tf("Couldn't open: {}", &[&crate::library_ui::base_name(&path)]));
+        }
         let now = ctx.input(|i| i.time);
-        for ev in events {
-            match ev {
-                Event::FileLoaded => self.on_file_loaded(now),
-                Event::EndFile => {
-                    self.tracker.finish();
-                    self.recent_dirty = true;
-                    // Progress and play counts shown on cards may have changed.
-                    self.library.mark_dirty();
-                }
-                _ => {}
-            }
+        if std::mem::take(&mut self.tracker.store_failed) {
+            self.osd = Some((tr("Couldn't open the history. Progress and settings won't be saved.").into(), now, STORE_FAILED_SECS));
+        }
+        for signal in self.player.as_mut().map(Player::pump).unwrap_or_default() {
+            self.on_signal(ctx, signal, now);
         }
         let focused = ctx.input(|i| i.focused);
         if focused && !self.focused {
@@ -666,6 +740,7 @@ impl eframe::App for App {
         }
         self.focused = focused;
         self.take_incoming(ctx);
+        self.receive_listed(ctx);
         if self.library.take_rescan() {
             self.scanner.scan();
         }
@@ -680,43 +755,7 @@ impl eframe::App for App {
             }
         }
         self.hover_thumbs.receive(ctx);
-        let Some(player) = &mut self.player else { return };
-        // Its reads wait for the core, which waits on rendering while a file opens.
-        if now - self.last_refresh_check > REFRESH_CHECK_SECS && self.now.opening_at_frame.is_none() {
-            self.last_refresh_check = now;
-            player.sync_refresh();
-        }
-        self.tracker.tick(&player.state);
-        let st = &player.state;
-        if !st.idle {
-            self.side.metadata.set_playing_duration(&st.path, st.duration);
-        }
-        let (awake_playing, awake_video) = if self.multi.on {
-            self.multi.playback_state(player)
-        } else {
-            (!st.idle && !st.paused && !st.eof, st.width > 0)
-        };
-        self.keep_awake.set(hold_for(awake_playing, awake_video));
-        if let Some(keys) = &mut self.media_keys {
-            keys.publish(st, self.tracker.incognito);
-        }
-        let eof = player.state.eof && !player.state.idle;
-        let eof_edge = eof && !self.was_eof;
-        self.was_eof = eof;
-        if !eof {
-            self.deferred_eof = None;
-            self.was_paused = !player.state.idle && player.state.paused;
-        }
-        let idle = player.state.idle;
-        if idle && !self.multi.on {
-            // Stopped: nothing of the last file stays around, its marks included.
-            self.now = NowPlaying::default();
-        }
-        self.tick_sleep_timer(ctx, eof_edge);
-        if idle && self.recent_dirty {
-            self.recent = self.tracker.recent(5);
-            self.recent_dirty = false;
-        }
+        self.follow_player(ctx, now);
         self.auto_update_check(ctx, now);
         if let Some(event) = self.updates.checker.poll(ctx) {
             self.on_update_event(ctx, event);
@@ -762,7 +801,7 @@ impl eframe::App for App {
         self.tracker.shutdown();
         // Release mpv file handles and drain recycle workers under the same
         // shutdown deadline. Interrupted renames are journaled for restart.
-        if let Some(player) = &self.player { player.stop(); }
+        if let Some(player) = &self.player { player.stop_and_wait(); }
         self.settings_overlay.panel.finish_bin();
         self.bin.finish();
         if let (Some(v), Some(gl)) = (self.video.take(), gl) {

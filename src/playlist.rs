@@ -109,18 +109,38 @@ pub fn is_media(path: &Path) -> bool {
         .is_some_and(|e| MEDIA_EXTS.iter().any(|m| m.eq_ignore_ascii_case(e)))
 }
 
-/// `paths` with each folder replaced by the media files in it.
-fn expand(paths: &[String]) -> Vec<String> {
-    let mut items = Vec::new();
+/// What some files and folders hold.
+#[derive(Debug, Default, PartialEq)]
+pub struct Listing {
+    pub files: Vec<String>,
+    /// A folder couldn't be read.
+    pub unreadable: bool,
+}
+
+/// `paths` with each folder replaced by the media files in it. Reads the
+/// disk, so not on the UI thread.
+pub fn expand(paths: &[String]) -> Listing {
+    let mut out = Listing::default();
     for p in paths {
         let path = Path::new(p);
-        if path.is_dir() {
-            items.extend(scan_dir(path));
-        } else {
-            items.push(p.clone());
+        if p.contains("://") || !path.is_dir() {
+            out.files.push(p.clone());
+            continue;
+        }
+        match scan_dir(path) {
+            Ok(files) => out.files.extend(files),
+            Err(err) => {
+                eprintln!("Cannot list an opened folder: {err}");
+                out.unreadable = true;
+            }
         }
     }
-    items
+    out
+}
+
+/// Whether `path` can be played as it is, with no folder to open up.
+pub fn is_one_file(path: &str) -> bool {
+    path.contains("://") || is_media(Path::new(path)) && !Path::new(path).is_dir()
 }
 
 /// What makes two paths the same file in the list: on Windows and macOS
@@ -148,14 +168,7 @@ fn dedup(mut paths: Vec<String>) -> Vec<String> {
 /// Media files directly inside `dir`, in natural order ("Lesson 2" before "Lesson 10").
 /// Uses the directory entry's own file type (no extra stat per file), which
 /// matters on network drives and big folders.
-pub fn scan_dir(dir: &Path) -> Vec<String> {
-    try_scan_dir(dir).unwrap_or_else(|err| {
-        eprintln!("Cannot scan media directory: {err}");
-        Vec::new()
-    })
-}
-
-pub fn try_scan_dir(dir: &Path) -> std::io::Result<Vec<String>> {
+pub fn scan_dir(dir: &Path) -> std::io::Result<Vec<String>> {
     let mut files = Vec::new();
     // An entry that can't be read is left out; the rest still plays.
     for entry in std::fs::read_dir(dir)?.flatten() {
@@ -247,16 +260,13 @@ impl Playlist {
         }
     }
 
-    /// Replaces the queue with `paths` and returns the index to play first.
+    /// Replaces the queue with `files` and returns the index to play first.
     ///
-    /// Never blocks on a folder scan for a single file: the queue starts with
-    /// just that file so playback begins at once, and when `fill_folder` is
-    /// set a scan of its folder is left in [`Self::take_pending_fill`] for the
-    /// caller to run in the background and hand back to [`Self::merge_folder`].
-    /// A folder path is expanded right away (there's nothing to play otherwise).
-    pub fn set_files(&mut self, paths: &[String], fill_folder: bool) -> Option<usize> {
-        let items = expand(paths);
-        if items.is_empty() {
+    /// When `fill_folder` is set, a single file starts by itself, and a scan
+    /// of its folder is left in [`Self::take_pending_fill`] for the caller to
+    /// run in the background and hand back to [`Self::merge_folder`].
+    pub fn set_files(&mut self, files: &[String], fill_folder: bool) -> Option<usize> {
+        if files.is_empty() {
             return None;
         }
         self.edited();
@@ -265,15 +275,15 @@ impl Playlist {
         self.repeat_queue.clear();
         self.next_up = None;
         self.repeat_after_insert = None;
-        if let [single] = paths {
+        if let [single] = files {
             let p = Path::new(single);
-            if fill_folder && !single.contains("://") && !p.is_dir() && is_media(p)
+            if fill_folder && !single.contains("://") && is_media(p)
                 && let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
                     let name = name.to_string_lossy().into_owned();
                     self.pending_fill = Some((self.generation, dir.to_path_buf(), name));
                 }
         }
-        self.items = dedup(items).into_iter().map(Item::new).collect();
+        self.items = dedup(files.to_vec()).into_iter().map(Item::new).collect();
         self.current = Some(0);
         self.reshuffle();
         self.current
@@ -470,11 +480,17 @@ impl Playlist {
         self.order = self.current.into_iter().chain(rest).collect();
     }
 
+    /// New random order for another round. The item that just played doesn't
+    /// come first, so it's never heard twice in a row.
     fn reshuffle_from_scratch(&mut self) {
-        let keep = self.current;
-        self.current = None;
+        let last = self.current.take();
         self.reshuffle();
-        self.current = keep;
+        self.current = last;
+        let n = self.order.len();
+        if n > 1 && self.order.first().copied() == last {
+            let j = 1 + (self.rand() % (n as u64 - 1)) as usize;
+            self.order.swap(0, j);
+        }
     }
 
     fn rand(&mut self) -> u64 {
@@ -672,6 +688,43 @@ mod tests {
     }
 
     #[test]
+    fn another_shuffled_round_never_starts_with_the_item_just_played() {
+        for seed in 1..200 {
+            let mut p = list(3, LoopMode::All);
+            p.rng = seed;
+            p.set_shuffle(true);
+            let mut last = p.current;
+            for _ in 0..12 {
+                let next = p.next(true);
+                assert_ne!(next, last, "seed {seed}");
+                last = next;
+            }
+            assert_eq!(p.order.iter().copied().collect::<HashSet<_>>().len(), 3);
+        }
+        // With a single item there's nothing else to start with.
+        let mut p = list(1, LoopMode::All);
+        p.set_shuffle(true);
+        assert_eq!(p.next(true), Some(0));
+    }
+
+    #[test]
+    fn folders_are_opened_up_in_place() {
+        let dir = TestDir::new("expand");
+        let folder = dir.join("season.mp4");
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["2.mp4", "10.mp4", "notes.txt"] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let url = "https://example.com/a.mp4".to_string();
+        let listing = expand(&["a.mp4".into(), text(&folder), url.clone()]);
+        assert_eq!(listing.files, ["a.mp4".into(), text(&folder.join("2.mp4")), text(&folder.join("10.mp4")), url.clone()]);
+        assert!(!listing.unreadable);
+        assert!(is_one_file(&url) && is_one_file("a.mp4"));
+        assert!(!is_one_file(&text(&folder)), "a folder named like a video");
+    }
+
+    #[test]
     fn folder_fill_is_deferred_and_merged() {
         let dir = TestDir::new("fill");
         for n in ["\u{7B2C}1\u{8BB2}.mp4", "\u{7B2C}2\u{8BB2}.mp4", "\u{7B2C}10\u{8BB2}.mp4", "notes.txt"] {
@@ -686,7 +739,7 @@ mod tests {
         let (generation, folder, name) = p.take_pending_fill().expect("scan requested");
 
         // Background scan result merges in, keeping the playing file current.
-        assert!(p.merge_folder(generation, &name, scan_dir(&folder)));
+        assert!(p.merge_folder(generation, &name, scan_dir(&folder).unwrap()));
         let titles: Vec<_> = p.items.iter().map(|i| i.title.as_str()).collect();
         assert_eq!(titles, ["\u{7B2C}1\u{8BB2}.mp4", "\u{7B2C}2\u{8BB2}.mp4", "\u{7B2C}10\u{8BB2}.mp4"]);
         assert_eq!(p.current, Some(1));
@@ -695,7 +748,7 @@ mod tests {
         p.set_files(std::slice::from_ref(&file), true);
         let (g2, ..) = p.take_pending_fill().unwrap();
         p.set_files(std::slice::from_ref(&file), true);
-        assert!(!p.merge_folder(g2, &name, scan_dir(&folder)));
+        assert!(!p.merge_folder(g2, &name, scan_dir(&folder).unwrap()));
     }
 
     #[test]
@@ -771,7 +824,9 @@ mod tests {
         let dir = TestDir::new("empty");
         let mut p = list(3, LoopMode::Off);
         p.set_shuffle(true);
-        assert_eq!(p.set_files(&[dir.display().to_string()], false), None);
+        let folder = expand(&[dir.display().to_string()]);
+        assert_eq!(folder, Listing::default());
+        assert_eq!(p.set_files(&folder.files, false), None);
         p.insert_after_current(&["extra.mp4".into()]);
         let next = p.next(true).unwrap();
         assert_eq!(p.items[next].path, "extra.mp4");

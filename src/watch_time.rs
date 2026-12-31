@@ -7,14 +7,16 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::history::Store;
+use crate::history::{Store, UI_WAIT};
 
 /// Gaps longer than this between ticks (sleep, a hung frame) aren't counted.
 const MAX_STEP: f64 = 1.0;
 /// Time is written in batches of about this many seconds.
 const FLUSH_SECS: f64 = 30.0;
+/// After the database was busy, a batch waits this long for its next try.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Clock {
@@ -23,11 +25,13 @@ struct Clock {
     last: Option<Instant>,
     /// Counted but not written yet.
     pending: BTreeMap<i64, f64>,
+    /// When a batch last found the database busy.
+    busy_at: Option<Instant>,
 }
 
 impl Clock {
     const fn new() -> Self {
-        Self { playing: 0, last: None, pending: BTreeMap::new() }
+        Self { playing: 0, last: None, pending: BTreeMap::new(), busy_at: None }
     }
 
     fn advance(&mut self, now: Instant, wall_secs: f64) {
@@ -71,7 +75,8 @@ impl Clock {
     }
 
     fn take(&mut self, force: bool) -> BTreeMap<i64, f64> {
-        if force || self.pending.values().sum::<f64>() >= FLUSH_SECS {
+        let waiting = self.busy_at.is_some_and(|at| at.elapsed() < RETRY_AFTER);
+        if force || !waiting && self.pending.values().sum::<f64>() >= FLUSH_SECS {
             std::mem::take(&mut self.pending)
         } else {
             BTreeMap::new()
@@ -99,12 +104,22 @@ impl Watcher {
     /// Call on every tick. Writes a batch to `store` when one is due, or
     /// right away when `flush` is set (pause, file change, exit).
     pub fn tick(&mut self, playing: bool, store: Option<&Store>, flush: bool) {
+        self.report(playing, store, flush, UI_WAIT);
+    }
+
+    /// Stops counting and writes everything, waiting up to `wait` for the
+    /// database: nothing tries again after this.
+    pub fn end(&mut self, store: Option<&Store>, wait: Duration) {
+        self.report(false, store, true, wait);
+    }
+
+    fn report(&mut self, playing: bool, store: Option<&Store>, flush: bool, wait: Duration) {
         clock().report(self.playing, playing, Instant::now(), wall_secs());
         // Stopping writes what's counted; another pane may play on.
         let flush = flush || (self.playing && !playing);
         self.playing = playing;
         if let Some(store) = store {
-            write(store, flush);
+            write(store, flush, wait);
         }
     }
 }
@@ -117,19 +132,25 @@ impl Drop for Watcher {
     }
 }
 
-fn write(store: &Store, force: bool) {
+fn write(store: &Store, force: bool, wait: Duration) {
     let pending = clock().take(force);
-    for (at, secs) in pending {
-        if !store.add_watch_time(at, secs) {
-            // Busy: keep the original timestamp for the next batch.
-            *clock().pending.entry(at).or_default() += secs;
+    if pending.is_empty() {
+        return;
+    }
+    let written = store.add_watch_time(pending.iter().map(|(at, secs)| (*at, *secs)), wait);
+    let mut clock = clock();
+    clock.busy_at = (!written).then(Instant::now);
+    if !written {
+        // Keep the original timestamps for the next batch.
+        for (at, secs) in pending {
+            *clock.pending.entry(at).or_default() += secs;
         }
     }
 }
 
 /// Writes whatever is counted so far, so the stats page is up to date.
 pub fn flush(store: &Store) {
-    write(store, true);
+    write(store, true, UI_WAIT);
 }
 
 /// Forgets what's counted but not written (the stats were just cleared).
@@ -140,7 +161,6 @@ pub fn discard() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn at(t0: Instant, secs: f64) -> Instant {
         t0 + Duration::from_secs_f64(secs)
